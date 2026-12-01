@@ -205,11 +205,15 @@ class PromptIndexer:
         start = 0.0 if self.lookback_days <= 0 else now - self.lookback_days * 86400
         end = now + 60.0
         groups: dict[tuple[str, str], list[_Candidate]] = {}
+        listing_failed = False
         for product, source in _SOURCES.items():
             try:
                 found = source.candidates(roots, None, start, end)
             except OSError:
+                # 中文注释：这一轮看不到该产品的文件。不能把它当成已删除，否则
+                # prune 会清掉全部历史提问。
                 _LOGGER.warning("提问索引列举 %s 会话失败", product, exc_info=True)
+                listing_failed = True
                 continue
             for candidate in found:
                 key = (product, str(candidate.path))
@@ -227,7 +231,7 @@ class PromptIndexer:
         files_total = len(order)
         files_done = unchanged
         read_bytes = 0
-        complete = True
+        complete = not listing_failed
         self._publish(
             complete=False,
             files_seen=files_total,
@@ -257,6 +261,13 @@ class PromptIndexer:
             except sqlite3.DatabaseError:
                 _LOGGER.warning("提问索引清理过期路径失败", exc_info=True)
                 complete = False
+        if listing_failed:
+            last_error: str | None = "OSError"
+        elif complete:
+            last_error = None
+        else:
+            stored_error = self.progress().get("last_error")
+            last_error = stored_error if isinstance(stored_error, str) else None
         return self._publish(
             complete=complete,
             files_seen=files_total,
@@ -264,7 +275,7 @@ class PromptIndexer:
             files_total=files_total,
             mode=self._store.mode,
             read_bytes=read_bytes,
-            last_error=None if complete else self.progress().get("last_error"),
+            last_error=last_error,
         )
 
     def _index_group(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sqlite3
@@ -624,6 +625,61 @@ class PromptIndexTests(unittest.TestCase):
             self.assertEqual(found["results"], [])
             self.assertGreater(time.monotonic() - entered, 0)
 
+    def test_listing_oserror_does_not_drop_indexed_prompts(self) -> None:
+        from a_token_monitor.alert_context.lookup import _AlertSource, _SOURCES
+
+        now = time.time()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            codex = root / "codex"
+            claude = root / "claude"
+            _codex_session(
+                codex,
+                cwd="/home/dev/codex-app",
+                session_id="019ed409-4ff8-7083-98a5-2502125735ce",
+                message=f"codex {_KEYWORD}",
+                when=now - 10,
+            )
+            indexer = PromptIndexer(
+                root / "prompts.sqlite3",
+                AlertContextRoots(
+                    codex_sessions=(codex,),
+                    claude_projects=(claude,),
+                ),
+            )
+            self.addCleanup(indexer.close)
+            first = indexer.index_once()
+            self.assertTrue(first["complete"])
+            _claude_session(
+                claude,
+                cwd="/home/dev/claude-app",
+                session_id="11111111-1111-4111-8111-111111111111",
+                message=f"claude {_KEYWORD}",
+                when=now - 20,
+            )
+            original = _SOURCES["codex"]
+
+            def fail(*_args, **_kwargs):
+                raise OSError("unreadable")
+
+            _SOURCES["codex"] = _AlertSource(
+                candidates=fail,
+                extract=original.extract,
+                session_id=original.session_id,
+            )
+            try:
+                progress = indexer.index_once()
+            finally:
+                _SOURCES["codex"] = original
+            self.assertFalse(progress["complete"])
+            self.assertEqual(progress["last_error"], "OSError")
+            found = indexer.search(
+                keyword=_KEYWORD, days=90, start_worker=False
+            )
+            texts = {item["text"] for item in found["results"]}
+            self.assertIn(f"codex {_KEYWORD}", texts)
+            self.assertIn(f"claude {_KEYWORD}", texts)
+
 
 class PromptCliTests(unittest.TestCase):
     def test_without_flag_prints_no_question_text(self) -> None:
@@ -741,6 +797,106 @@ class PromptCliTests(unittest.TestCase):
                 stat.S_IMODE((state / "prompts.sqlite3").stat().st_mode) & 0o077,
                 0,
             )
+
+    def test_web_codex_home_beats_default_and_duplicate_homes(self) -> None:
+        from a_token_monitor.cli.prompts import _prompt_roots
+        from a_token_monitor.scan_dirs import ScanDirsConfig, default_scan_dirs_path
+
+        now = time.time()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / "state"
+            custom = root / "custom-codex"
+            decoy = root / "decoy-sessions"
+            chosen = root / "session-root"
+            empty = root / "empty-home"
+            empty.mkdir()
+            _codex_session(
+                custom / "sessions",
+                cwd="/home/dev/web-codex",
+                session_id="019ed409-4ff8-7083-98a5-2502125735ce",
+                message=f"web {_KEYWORD}",
+                when=now - 10,
+            )
+            _codex_session(
+                decoy,
+                cwd="/home/dev/decoy-codex",
+                session_id="019ed409-4ff8-7083-98a5-2502125735cf",
+                message=f"decoy {_KEYWORD}",
+                when=now - 12,
+            )
+            ScanDirsConfig(overrides={"codex": (custom, custom)}).save(
+                default_scan_dirs_path(state)
+            )
+            args = argparse.Namespace(state_dir=state, session_root=None)
+            with mock.patch(
+                "a_token_monitor.cli.prompts.default_session_root",
+                return_value=decoy,
+            ):
+                roots = _prompt_roots(args)
+            self.assertEqual(
+                tuple(path.resolve() for path in roots.codex_sessions),
+                ((custom / "sessions").resolve(),),
+            )
+            args.session_root = chosen
+            with mock.patch(
+                "a_token_monitor.cli.prompts.default_session_root",
+                return_value=decoy,
+            ):
+                overridden = _prompt_roots(args)
+            self.assertEqual(
+                tuple(path.resolve() for path in overridden.codex_sessions),
+                (chosen.resolve(),),
+            )
+            ScanDirsConfig(overrides={"codex": ()}).save(
+                default_scan_dirs_path(state)
+            )
+            args.session_root = None
+            with mock.patch(
+                "a_token_monitor.cli.prompts.default_session_root",
+                return_value=decoy,
+            ):
+                fallback = _prompt_roots(args)
+            self.assertEqual(
+                tuple(path.resolve() for path in fallback.codex_sessions),
+                (decoy.resolve(),),
+            )
+            argv = [
+                "--state-dir",
+                str(state),
+                "--lang",
+                "zh",
+                "--no-update-check",
+            ]
+            ScanDirsConfig(overrides={"codex": (custom, custom)}).save(
+                default_scan_dirs_path(state)
+            )
+            for spec in PROVIDER_SPECS.values():
+                if spec.key == "codex":
+                    continue
+                argv.extend([spec.cli_option, str(empty)])
+            argv.extend(
+                [
+                    "prompts",
+                    "search",
+                    "--query",
+                    _KEYWORD,
+                    "--json",
+                    "--alert-context-content",
+                ]
+            )
+            buffer = __import__("io").StringIO()
+            with mock.patch(
+                "a_token_monitor.cli.prompts.default_session_root",
+                return_value=decoy,
+            ):
+                with __import__("contextlib").redirect_stdout(buffer):
+                    code = main(argv)
+            payload = json.loads(buffer.getvalue())
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["total"], 1)
+            self.assertIn("web ", payload["results"][0]["text"])
+            self.assertNotIn("decoy", payload["results"][0]["text"])
 
 
 if __name__ == "__main__":

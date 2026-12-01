@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
+from typing import Sequence
 
 from ..alert_context import configured_alert_context_roots
 from ..discovery import default_session_root
@@ -41,7 +43,8 @@ def _show_prompts(args: argparse.Namespace) -> int:
         while True:
             started = time.monotonic()
             snapshot = indexer.index_once()
-            if snapshot.get("complete"):
+            # 列举失败会把本轮标成未完成，避免误删索引。一次性命令不能因此空转。
+            if snapshot.get("complete") or snapshot.get("last_error"):
                 break
             time.sleep(
                 indexer.idle_delay(snapshot, time.monotonic() - started)
@@ -65,23 +68,45 @@ def _show_prompts(args: argparse.Namespace) -> int:
 
 
 def _prompt_roots(args: argparse.Namespace):
-    """一次性命令的会话根：Codex 用 --session-root，其余用生效的 provider 目录。"""
+    """一次性命令的会话根。
+
+    Codex 优先用 ``--session-root``。否则跟告警一样取生效目录
+    （Web 配置 > 命令行 > 自动探测）下的 ``sessions``。两边都空才回落默认根。
+    """
 
     effective = _effective_scan_dirs(args)
     session_root = getattr(args, "session_root", None)
-    codex_sessions: tuple[Path, ...]
     if session_root is not None:
-        codex_sessions = (Path(session_root),)
+        codex_sessions = _unique_paths((Path(session_root),))
     else:
-        homes = getattr(args, "codex_homes", None) or ()
-        if homes:
-            codex_sessions = tuple(Path(home) / "sessions" for home in homes)
-        else:
+        derived = [
+            Path(home) / "sessions" for home in effective.homes("codex")
+        ]
+        codex_sessions = _unique_paths(derived)
+        if not codex_sessions:
             codex_sessions = (default_session_root(),)
     return configured_alert_context_roots(
         codex_sessions=codex_sessions,
         homes=effective.provider_homes(),
     )
+
+
+def _unique_paths(paths: Sequence[Path]) -> tuple[Path, ...]:
+    """按解析后的路径去重，保留第一次出现的顺序。"""
+
+    ordered: list[Path] = []
+    seen: set[str] = set()
+    for path in paths:
+        expanded = Path(path).expanduser()
+        try:
+            key = os.path.normcase(str(expanded.resolve()))
+        except OSError:
+            key = os.path.normcase(str(expanded.absolute()))
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(expanded)
+    return tuple(ordered)
 
 
 def _write_text(result: dict[str, object]) -> None:
