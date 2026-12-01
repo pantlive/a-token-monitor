@@ -100,6 +100,47 @@ def _usage_search_arguments(raw_query: str) -> dict[str, Any]:
     }
 
 
+def _prompt_search_arguments(raw_query: str) -> dict[str, Any]:
+    """把提问检索查询串解析成 PromptIndexer.search 参数。"""
+
+    params = parse_qs(raw_query)
+
+    def single(name: str) -> str | None:
+        for value in params.get(name) or ():
+            text = value.strip()
+            if text:
+                return text
+        return None
+
+    # 中文注释：days=0 表示不限制时间；缺省和非法值按 90 天。
+    days = 90
+    raw_days = single("days")
+    if raw_days is not None:
+        try:
+            parsed_days = int(raw_days)
+        except ValueError:
+            parsed_days = 90
+        days = parsed_days if 0 <= parsed_days <= 3660 else 90
+    limit = _bounded_int(single("limit"), maximum=200) or 50
+    raw_offset = single("offset")
+    if raw_offset is None:
+        offset = 0
+    else:
+        try:
+            parsed_offset = int(raw_offset)
+        except ValueError:
+            parsed_offset = 0
+        offset = parsed_offset if 0 <= parsed_offset <= 1_000_000 else 0
+    return {
+        "keyword": single("q") or "",
+        "product": single("product"),
+        "days": days,
+        "cwd": single("project") or single("cwd"),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
 def _day_start(value: str | None) -> float | None:
     """把 YYYY-MM-DD 解析为本地当天零点时间戳。"""
 

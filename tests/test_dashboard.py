@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 import zlib
 from pathlib import Path
 from unittest import mock
@@ -6422,6 +6423,157 @@ class QuotaTodaySegmentTests(unittest.TestCase):
         self.assertIn(".quota-today", css)
         self.assertIn("border: 1px solid var(--blue-border);", css)
         self.assertIn("color: var(--blue-text);", css)
+
+
+class PromptSearchDashboardTests(unittest.TestCase):
+    """提问检索页、HEAD，以及内容开关关闭时不返回原文。"""
+
+    def _empty_homes(self) -> dict[str, tuple[Path, ...]]:
+        return {
+            "grok": (),
+            "kimi": (),
+            "dsh": (),
+            "commandcode": (),
+            "claude": (),
+            "opencode": (),
+            "cursor": (),
+            "gemini": (),
+            "qwen": (),
+            "aider": (),
+        }
+
+    def test_prompt_page_and_disabled_search_hide_questions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0, alert_context_content=False),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(base + "/prompts", timeout=2) as response:
+                    page = response.read().decode("utf-8")
+                self.assertEqual(response.status, 200)
+                self.assertIn('id="prompt-search"', page)
+                with urlopen(base + "/prompt-search", timeout=2) as response:
+                    alias = response.read().decode("utf-8")
+                self.assertIn('id="prompt-search"', alias)
+                with urlopen(
+                    base + "/api/prompts/search?q=%E9%85%8D%E9%A2%9D%E7%9C%8B%E6%9D%BF",
+                    timeout=2,
+                ) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                self.assertFalse(payload["available"])
+                self.assertEqual(payload["reason"], "content_disabled")
+                self.assertEqual(payload["results"], [])
+                self.assertIsNone(payload["indexing"])
+                encoded = json.dumps(payload, ensure_ascii=False)
+                self.assertNotIn("配额看板", encoded)
+                self.assertNotIn("excerpt", encoded)
+                head = Request(base + "/api/prompts/search", method="HEAD")
+                with urlopen(head, timeout=2) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"")
+            finally:
+                server.close()
+            self.assertFalse((root / "state" / "prompts.sqlite3").exists())
+
+    def test_enabled_search_returns_indexed_question_without_raw_field(self) -> None:
+        from a_token_monitor.alert_context import AlertContextRoots
+        from a_token_monitor.local_time import to_local
+        from a_token_monitor.prompts import PromptIndexer
+
+        now = time.time()
+        stamp = to_local(now - 5)
+        session_id = "019ed409-4ff8-7083-98a5-2502125735ce"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            codex = root / "codex"
+            path = (
+                codex
+                / stamp.strftime("%Y")
+                / stamp.strftime("%m")
+                / stamp.strftime("%d")
+                / (
+                    "rollout-"
+                    + stamp.strftime("%Y-%m-%dT%H-%M-%S")
+                    + f"-{session_id}.jsonl"
+                )
+            )
+            path.parent.mkdir(parents=True)
+            when = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
+            when = when.replace("+00:00", "Z")
+            path.write_text(
+                "\n".join(
+                    json.dumps(line, ensure_ascii=False)
+                    for line in (
+                        {
+                            "timestamp": when,
+                            "type": "session_meta",
+                            "payload": {
+                                "id": session_id,
+                                "cwd": "/home/dev/codex-app",
+                            },
+                        },
+                        {
+                            "timestamp": when,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "user_message",
+                                "message": "请打开配额看板",
+                            },
+                        },
+                    )
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(path, (now, now))
+            indexer = PromptIndexer(
+                root / "prompts.sqlite3",
+                AlertContextRoots(codex_sessions=(codex,)),
+            )
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    alert_context_content=True,
+                ),
+                homes=self._empty_homes(),
+                prompt_indexer=indexer,
+            )
+            server.start()
+            base = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                payload = {"results": []}
+                deadline = time.time() + 8
+                while time.time() < deadline:
+                    with urlopen(
+                        base + "/api/prompts/search?q=%E9%85%8D%E9%A2%9D%E7%9C%8B%E6%9D%BF",
+                        timeout=2,
+                    ) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    if payload.get("results"):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(payload["available"])
+                self.assertEqual(payload["total"], 1)
+                item = payload["results"][0]
+                self.assertEqual(item["product"], "codex")
+                self.assertEqual(item["session_id"], session_id)
+                self.assertEqual(item["cwd"], "/home/dev/codex-app")
+                self.assertIn("配额看板", item["excerpt"])
+                self.assertNotIn("text", item)
+                head = Request(base + "/api/prompts/search", method="HEAD")
+                with urlopen(head, timeout=2) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"")
+            finally:
+                server.close()
 
 
 if __name__ == "__main__":

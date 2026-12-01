@@ -223,6 +223,50 @@ __UPDATE_PANEL__
       </section>
     </section>
 
+    <section class="page-view" id="prompt-search">
+      <section class="page-hero">
+        <div>
+          <div class="eyebrow">Prompt search</div>
+          <h1>提问检索</h1>
+          <p class="section-description">搜索你以前向各个 agent 提过的问题。原文只在本机、并且打开内容开关后才会显示，展示前已脱敏。</p>
+        </div>
+        <div class="hero-context"><span class="section-count" id="prompt-search-count">等待检索</span><button id="prompt-search-load-button" class="btn primary" type="button">检索</button></div>
+      </section>
+      <section class="panel section-block">
+        <div class="section-body" id="prompt-search-body">
+          <span class="section-summary" id="prompt-search-summary" hidden>展开查看详情</span>
+          <div class="toolbar">
+            <label class="field wide">关键词<input id="prompt-search-keyword" type="search" placeholder="输入关键词，查找你以前向各个 agent 提过的问题。"></label>
+            <label class="field">产品<select id="prompt-search-product">
+              <option value="">全部</option>
+              <option value="codex">Codex CLI</option>
+              <option value="claude">Claude Code</option>
+              <option value="command-code">Command Code</option>
+              <option value="grok">Grok CLI</option>
+              <option value="kimi">Kimi Code</option>
+              <option value="dsh">DeepSeek Harness</option>
+              <option value="opencode">OpenCode</option>
+              <option value="cursor">Cursor Agent</option>
+              <option value="gemini">Gemini CLI</option>
+              <option value="qwen">Qwen Code</option>
+              <option value="aider">Aider</option>
+            </select></label>
+            <label class="field">时间范围<select id="prompt-search-range">
+              <option value="7">近 7 天</option>
+              <option value="30">近 30 天</option>
+              <option value="90" selected>近 90 天</option>
+              <option value="0">全部历史</option>
+            </select></label>
+            <label class="field wide">项目<input id="prompt-search-project" type="search" placeholder="项目路径的一部分"></label>
+            <div class="toolbar-actions">
+              <button id="prompt-search-refresh-button" class="btn" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="prompt-search-content"><div class="empty-state"><span class="empty-title">还没有检索</span><span class="empty-hint">输入关键词，查找你以前向各个 agent 提过的问题。</span></div></div>
+        </div>
+      </section>
+    </section>
+
     <section class="page-view" id="housekeeping">
       <section class="page-hero">
         <div>

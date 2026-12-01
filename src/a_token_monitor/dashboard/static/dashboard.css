@@ -8,7 +8,11 @@
     html[data-page="quota-compare"] #quota-compare,
     html[data-page="alert-history"] #alert-history,
     html[data-page="usage-search"] #usage-search,
+    html[data-page="prompt-search"] #prompt-search,
     html[data-page="housekeeping"] #housekeeping { display: block; }
+    .prompt-hit { padding: 12px 0; border-bottom: 1px solid var(--line-soft); }
+    .prompt-hit .cell-sub { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .prompt-hit mark { padding: 0 2px; border-radius: 3px; background: var(--violet-soft); color: inherit; }
     .page-view > .section-block { margin-top: 0; }
     #account-list, #packages-block, #housekeeping-actions { scroll-margin-top: 88px; }
     .scope-badge { display: inline-flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted-strong); background: var(--panel); font-size: 12px; }

@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
 from typing import Mapping
+
+from ..alert_context import (
+    AlertContextRoots,
+    configured_alert_context_roots,
+)
+from ..discovery import default_session_root
+from ..prompts import PromptIndexer
 
 from .assets import warm_localized_pages
 from ..alerts import (
@@ -119,6 +127,7 @@ class DashboardServer:
         retention: RetentionController | None = None,
         state_dir: Path | str | None = None,
         redact: RedactController | None = None,
+        prompt_indexer: PromptIndexer | None = None,
     ) -> None:
         if registries is not None and registry is not None:
             raise ValueError("registry 和 registries 只能传入一个")
@@ -169,6 +178,20 @@ class DashboardServer:
         # 中文注释：handler 闭包只持有这个容器；扫描目录变化导致账号增减时
         # 由 update_accounts 热替换内容，无需重启 HTTP 服务。
         self._accounts = _AccountSet(self.registries, self.account_metadata)
+        # 中文注释：内容开关关闭时不建索引，也不接管调用方传入的索引器。
+        # 没有状态目录时同样不自动建库，避免测试里的短命服务去扫本机会话。
+        self.prompt_indexer: PromptIndexer | None = None
+        if self.config.alert_context_content:
+            if prompt_indexer is not None:
+                self.prompt_indexer = prompt_indexer
+            elif self.state_dir is not None:
+                try:
+                    self.prompt_indexer = PromptIndexer(
+                        self.state_dir / "prompts.sqlite3",
+                        self._prompt_roots,
+                    )
+                except (OSError, sqlite3.DatabaseError):
+                    self.logger.warning("提问索引不可用，已降级", exc_info=True)
         self._server: _DashboardHTTPServer | None = None
         self._thread: Thread | None = None
         self._update_thread: Thread | None = None
@@ -227,7 +250,10 @@ class DashboardServer:
                 else None
             ),
             writes_enabled=dashboard_writable(self.config.host),
+            prompt_indexer=self.prompt_indexer,
         )
+        if self.prompt_indexer is not None:
+            self.prompt_indexer.ensure()
         server = _DashboardHTTPServer(
             (self.config.host, self.config.port),
             handler,
@@ -297,7 +323,26 @@ class DashboardServer:
             server.server_close()
             if thread is not None:
                 thread.join(timeout=2)
+        if self.prompt_indexer is not None:
+            self.prompt_indexer.close()
         self.usage_aggregator.close()
+
+    def _prompt_roots(self) -> AlertContextRoots:
+        """按当前账号目录生成提问索引的扫描根。热更新后下一轮才会读到新目录。"""
+
+        homes = self._accounts.provider_homes()
+        _, metadata_map = self._accounts.snapshot()
+        codex_roots: list[Path] = []
+        for meta in metadata_map.values():
+            home = (meta or {}).get("codex_home")
+            if home:
+                codex_roots.append(Path(str(home)).expanduser() / "sessions")
+        if self.scan_dirs is None and not codex_roots:
+            codex_roots.append(default_session_root())
+        return configured_alert_context_roots(
+            codex_sessions=tuple(codex_roots),
+            homes=homes,
+        )
 
     def __enter__(self) -> "DashboardServer":
         """进入上下文并启动服务。"""

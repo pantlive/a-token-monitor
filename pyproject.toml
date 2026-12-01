@@ -68,7 +68,9 @@ files = [
     "src/a_token_monitor/usage",
     "src/a_token_monitor/dashboard",
     "src/a_token_monitor/redact",
+    "src/a_token_monitor/prompts",
     "src/a_token_monitor/cli/redact.py",
+    "src/a_token_monitor/cli/prompts.py",
 ]
 follow_imports = "silent"
 warn_unused_ignores = true

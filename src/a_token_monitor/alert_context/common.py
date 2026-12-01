@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,18 @@ _MTIME_SLACK_SECONDS = 300.0
 
 
 _MAX_EVENTS = 60
+
+
+# 中文注释：提问索引要覆盖整段历史，不能被告警窗口的 60 条上限截断。
+# 只在 capture_full_user_text 打开时使用，告警路径保持原上限。
+_PROMPT_CAPTURE_LIMIT = 20_000
+
+
+# 中文注释：提问索引线程打开它时，用户事件额外带上未截断的原文。
+# 告警接口复制事件时会删掉 text，全文也不会进入提取缓存。
+capture_full_user_text: ContextVar[bool] = ContextVar(
+    "capture_full_user_text", default=False
+)
 
 
 # 中文注释：窗口内没有事件时（如 MCP 子进程直接外传），退而展示告警前最近的活动。
@@ -137,6 +150,8 @@ def _copy_event(item: Mapping[str, Any]) -> dict[str, Any]:
             dict(activity) if isinstance(activity, Mapping) else activity
             for activity in activities
         ]
+    # 中文注释：text 只给提问索引用。告警负载永远不带全文，也不改缓存里的原事件。
+    copied.pop("text", None)
     return copied
 
 
@@ -420,6 +435,28 @@ _MapFn = Callable[[Mapping[str, Any], float], list[tuple[dict[str, Any], int, in
 _TsFn = Callable[[Mapping[str, Any]], float | None]
 
 
+def _attach_full_user_text(item: dict[str, Any], text: str) -> dict[str, Any]:
+    """提问索引打开时，把未截断的用户原文挂到事件上。"""
+
+    if capture_full_user_text.get():
+        item["text"] = text
+    return item
+
+
+def _capturing_prompts() -> bool:
+    """当前线程是否在为提问索引提取全文。"""
+
+    return bool(capture_full_user_text.get())
+
+
+def _window_event_limit() -> int:
+    """告警保持 60 条；提问索引只收用户消息，上限放宽。"""
+
+    if _capturing_prompts():
+        return _PROMPT_CAPTURE_LIMIT
+    return _MAX_EVENTS
+
+
 def _scan_parsed(
     records: Iterable[Mapping[str, Any]],
     *,
@@ -436,18 +473,23 @@ def _scan_parsed(
     input_bytes = 0
     output_bytes = 0
     event_count = 0
+    capturing = _capturing_prompts()
+    limit = _window_event_limit()
     for record in records:
         timestamp = parse_ts(record)
         if timestamp is None or timestamp > end:
             continue
         for item, delta_in, delta_out in map_record(record, timestamp):
+            # 中文注释：提问索引只留用户消息，工具输出不再占用条数上限。
+            if capturing and item.get("kind") != "user":
+                continue
             if start is None or timestamp < start:
                 before.append(item)
                 continue
             event_count += 1
             input_bytes += delta_in
             output_bytes += delta_out
-            if len(in_window) >= _MAX_EVENTS:
+            if len(in_window) >= limit:
                 truncated = True
                 continue
             in_window.append(item)
@@ -594,14 +636,17 @@ def _user_item(text: str, timestamp: float) -> tuple[dict[str, Any], int, int] |
         return None
     size = len(text.encode("utf-8", errors="replace"))
     return (
-        {
-            "t": timestamp,
-            "kind": "user",
-            "label": "",
-            "detail": _excerpt(text),
-            "size": size,
-            "activities": [describe_user_text(text)],
-        },
+        _attach_full_user_text(
+            {
+                "t": timestamp,
+                "kind": "user",
+                "label": "",
+                "detail": _excerpt(text),
+                "size": size,
+                "activities": [describe_user_text(text)],
+            },
+            text,
+        ),
         size,
         0,
     )
@@ -688,9 +733,13 @@ def _bucket_items(
     input_bytes = 0
     output_bytes = 0
     event_count = 0
+    capturing = _capturing_prompts()
+    limit = _window_event_limit()
     for item, delta_in, delta_out in items:
         timestamp = float(item["t"])
         if timestamp > end:
+            continue
+        if capturing and item.get("kind") != "user":
             continue
         if timestamp < start:
             before.append(item)
@@ -698,7 +747,7 @@ def _bucket_items(
         event_count += 1
         input_bytes += delta_in
         output_bytes += delta_out
-        if len(in_window) >= _MAX_EVENTS:
+        if len(in_window) >= limit:
             truncated = True
             continue
         in_window.append(item)

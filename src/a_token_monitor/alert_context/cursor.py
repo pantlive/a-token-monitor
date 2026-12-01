@@ -16,10 +16,12 @@ from .common import (
     _FALLBACK_TAIL,
     _MAX_EVENTS,
     _MTIME_SLACK_SECONDS,
+    _PROMPT_CAPTURE_LIMIT,
     _ToolCall,
     _existing_dir,
     _path_slugs,
     _tail_text_lines,
+    capture_full_user_text,
 )
 
 
@@ -79,7 +81,10 @@ def _cursor_candidates(
 def _extract_cursor(path: Path, start: float, end: float) -> _Extraction:
     """行内没有时间戳。文件在窗口内写过，就把尾部当成当时的活动。"""
 
-    tailed = _tail_text_lines(path, _MAX_EVENTS)
+    tail_limit = (
+        _PROMPT_CAPTURE_LIMIT if capture_full_user_text.get() else _MAX_EVENTS
+    )
+    tailed = _tail_text_lines(path, tail_limit)
     if tailed is None:
         return _Extraction(None, False, 0, 0)
     lines, truncated = tailed

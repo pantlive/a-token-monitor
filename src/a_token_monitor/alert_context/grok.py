@@ -15,6 +15,7 @@ from .common import (
     _GROK_MS_THRESHOLD,
     _MTIME_SLACK_SECONDS,
     _ToolCall,
+    _attach_full_user_text,
     _cwd_matches,
     _excerpt,
     _extraction_from_scan,
@@ -141,14 +142,17 @@ def _grok_user_event(
         return None
     size = len(text.encode("utf-8", errors="replace"))
     return (
-        {
-            "t": timestamp,
-            "kind": "user",
-            "label": "",
-            "detail": _excerpt(text),
-            "size": size,
-            "activities": [describe_user_text(text)],
-        },
+        _attach_full_user_text(
+            {
+                "t": timestamp,
+                "kind": "user",
+                "label": "",
+                "detail": _excerpt(text),
+                "size": size,
+                "activities": [describe_user_text(text)],
+            },
+            text,
+        ),
         size,
         0,
     )

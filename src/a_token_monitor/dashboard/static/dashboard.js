@@ -354,6 +354,7 @@
   const sectionLoaders = {
     'alert-history': () => refreshAlertHistory(),
     'usage-search': () => refreshUsageSearch(),
+    'prompt-search': () => refreshPromptSearch(),
     housekeeping: () => refreshHousekeeping()
   };
   const dashboardPages = window.__dashboardPages || { paths: {}, titles: {}, canonical: {}, aliases: {} };
@@ -2899,6 +2900,135 @@
   });
   document.getElementById('alert-ack-all-button')?.addEventListener('click', () => mutateAlerts('ack', { all: true }));
   document.getElementById('alert-clear-button')?.addEventListener('click', clearAlertHistory);
+  let promptSearchPage = 0;
+  const promptSearchLimit = 50;
+  const promptSearchValue = (id) => {
+    const element = document.getElementById(id);
+    return element ? String(element.value || '') : '';
+  };
+  const promptSearchQuery = () => {
+    const params = new URLSearchParams();
+    const keyword = promptSearchValue('prompt-search-keyword').trim();
+    if (keyword) params.set('q', keyword);
+    const product = promptSearchValue('prompt-search-product');
+    if (product) params.set('product', product);
+    params.set('days', promptSearchValue('prompt-search-range') || '90');
+    const project = promptSearchValue('prompt-search-project').trim();
+    if (project) params.set('project', project);
+    params.set('limit', String(promptSearchLimit));
+    params.set('offset', String(promptSearchPage * promptSearchLimit));
+    return params.toString();
+  };
+  const promptExcerptHtml = (excerpt, highlights) => {
+    const text = String(excerpt || '');
+    const ranges = (Array.isArray(highlights) ? highlights : [])
+      .map((item) => (Array.isArray(item) ? [Number(item[0]), Number(item[1])] : null))
+      .filter((item) => item && item[1] > item[0] && item[0] >= 0 && item[0] < text.length)
+      .sort((left, right) => left[0] - right[0]);
+    let html = '';
+    let cursor = 0;
+    ranges.forEach((range) => {
+      const start = Math.max(range[0], cursor);
+      const end = Math.min(range[1], text.length);
+      if (end <= start) return;
+      html += escapeHtml(text.slice(cursor, start));
+      html += `<mark>${escapeHtml(text.slice(start, end))}</mark>`;
+      cursor = end;
+    });
+    html += escapeHtml(text.slice(cursor));
+    return html;
+  };
+  const renderPromptSearch = (payload) => {
+    const container = document.getElementById('prompt-search-content');
+    const countLabel = document.getElementById('prompt-search-count');
+    if (!container) return;
+    if (!payload || payload.available === false) {
+      const disabled = payload && payload.reason === 'content_disabled';
+      const title = disabled ? '内容开关未打开' : '提问索引还不可用';
+      const hint = disabled
+        ? '提问原文只在本机、并且打开内容开关后才会显示，展示前已脱敏。'
+        : '请确认本机状态目录可用。';
+      container.innerHTML = `<div class="empty-state"><span class="empty-title">${title}</span><span class="empty-hint">${hint}</span></div>`;
+      if (countLabel) countLabel.textContent = title;
+      return;
+    }
+    const results = Array.isArray(payload.results) ? payload.results : [];
+    const total = Number(payload.total || 0);
+    if (countLabel) countLabel.textContent = formatNumber(total) + ' 条提问';
+    const indexing = payload.indexing || {};
+    const progress = indexing.complete === false ? '索引进行中' : '';
+    const totalPages = Math.max(1, Math.ceil(total / promptSearchLimit));
+    if (results.length === 0 && promptSearchPage > 0 && total > 0) {
+      promptSearchPage = totalPages - 1;
+      refreshPromptSearch();
+      return;
+    }
+    if (results.length === 0) {
+      container.innerHTML = '<div class="empty-state"><span class="empty-title">没有符合条件的提问</span><span class="empty-hint">换一个关键词，或等索引写完后再检索。</span></div>';
+      return;
+    }
+    const rows = results.map((item) => {
+      const when = formatTime(item.ts);
+      const project = item.cwd || '';
+      const session = item.session_id || '';
+      const label = item.product_label || item.product || '';
+      return `<article class="prompt-hit"><div class="cell-main">${promptExcerptHtml(item.excerpt, item.highlights)}</div><div class="cell-sub"><span class="chip">${escapeHtml(label)}</span><span class="mono">${escapeHtml(when)}</span><span>${escapeHtml(project)}</span><span class="mono muted">${escapeHtml(session)}</span></div></article>`;
+    }).join('');
+    const pager = totalPages > 1
+      ? `<div class="table-actions"><button class="btn" type="button" data-prompt-page="prev" ${promptSearchPage <= 0 ? 'disabled' : ''}>上一页</button><button class="btn" type="button" data-prompt-page="next" ${promptSearchPage + 1 >= totalPages ? 'disabled' : ''}>下一页</button></div>`
+      : '';
+    const banner = progress ? `<div class="empty-hint">${progress}</div>` : '';
+    container.innerHTML = banner + rows + pager;
+    container.querySelectorAll('[data-prompt-page]').forEach((button) => {
+      button.addEventListener('click', () => {
+        if (button.dataset.promptPage === 'prev') promptSearchPage = Math.max(0, promptSearchPage - 1);
+        else promptSearchPage += 1;
+        refreshPromptSearch();
+      });
+    });
+  };
+  const refreshPromptSearch = async () => {
+    const container = document.getElementById('prompt-search-content');
+    const button = document.getElementById('prompt-search-load-button');
+    if (button) {
+      button.disabled = true;
+      button.classList.add('is-spinning');
+    }
+    try {
+      const response = await fetch(`/api/prompts/search?${promptSearchQuery()}`, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      renderPromptSearch(await response.json());
+    } catch (error) {
+      if (container) container.innerHTML = `<div class="empty-state">提问检索失败：${escapeHtml(error.message)}</div>`;
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.classList.remove('is-spinning');
+      }
+    }
+  };
+  document.getElementById('prompt-search-load-button')?.addEventListener('click', () => {
+    promptSearchPage = 0;
+    refreshPromptSearch();
+  });
+  document.getElementById('prompt-search-refresh-button')?.addEventListener('click', () => {
+    promptSearchPage = 0;
+    refreshPromptSearch();
+  });
+  ['prompt-search-range', 'prompt-search-product'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', () => {
+      promptSearchPage = 0;
+      refreshPromptSearch();
+    });
+  });
+  ['prompt-search-keyword', 'prompt-search-project'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        promptSearchPage = 0;
+        refreshPromptSearch();
+      }
+    });
+  });
   document.getElementById('usage-search-load-button')?.addEventListener('click', () => {
     usageSearchPage = 0;
     refreshUsageSearch();
