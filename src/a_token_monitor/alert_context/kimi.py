@@ -13,8 +13,11 @@ from .common import (
     _FALLBACK_TAIL,
     _MAX_EVENTS,
     _MTIME_SLACK_SECONDS,
+    _PROMPT_CAPTURE_LIMIT,
+    _attach_full_user_text,
     _cwd_matches,
     _excerpt,
+    capture_full_user_text,
     _image_event,
     _is_readable,
     _scan_session,
@@ -119,14 +122,17 @@ def _kimi_map(
         size = len(text.encode("utf-8", errors="replace"))
         return [
             (
-                {
-                    "t": timestamp,
-                    "kind": "user",
-                    "label": "",
-                    "detail": _excerpt(text),
-                    "size": size,
-                    "activities": [describe_user_text(text)],
-                },
+                _attach_full_user_text(
+                    {
+                        "t": timestamp,
+                        "kind": "user",
+                        "label": "",
+                        "detail": _excerpt(text),
+                        "size": size,
+                        "activities": [describe_user_text(text)],
+                    },
+                    text,
+                ),
                 size,
                 0,
             )
@@ -221,9 +227,14 @@ def _extract_kimi(session_dir: Path, start: float, end: float) -> _Extraction:
         return _Extraction(None, False, 0, 0)
     if combined:
         combined.sort(key=lambda item: item["t"])
-        truncated = truncated or len(combined) > _MAX_EVENTS
+        limit = (
+            _PROMPT_CAPTURE_LIMIT
+            if capture_full_user_text.get()
+            else _MAX_EVENTS
+        )
+        truncated = truncated or len(combined) > limit
         return _Extraction(
-            tuple(combined[:_MAX_EVENTS]),
+            tuple(combined[:limit]),
             truncated,
             input_bytes,
             output_bytes,

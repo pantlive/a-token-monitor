@@ -20,6 +20,7 @@ from .common import (
     _Request,
     _ToolCall,
     _WINDOW_TRAIL_SECONDS,
+    _attach_full_user_text,
     _cwd_matches,
     _excerpt,
     _finish,
@@ -173,14 +174,17 @@ def _codex_user_events(
             size = len(text.encode("utf-8", errors="replace"))
             result.append(
                 (
-                    {
-                        "t": timestamp,
-                        "kind": "user",
-                        "label": "",
-                        "detail": _excerpt(text),
-                        "size": size,
-                        "activities": [describe_user_text(text)],
-                    },
+                    _attach_full_user_text(
+                        {
+                            "t": timestamp,
+                            "kind": "user",
+                            "label": "",
+                            "detail": _excerpt(text),
+                            "size": size,
+                            "activities": [describe_user_text(text)],
+                        },
+                        text,
+                    ),
                     size,
                     0,
                 )

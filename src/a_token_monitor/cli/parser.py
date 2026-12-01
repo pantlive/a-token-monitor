@@ -562,6 +562,62 @@ def build_parser() -> argparse.ArgumentParser:
         help="按已保存配置在前台运行（供 systemd / launchd 调用）",
     )
 
+    prompts_parser = subparsers.add_parser(
+        "prompts",
+        parents=[shared_options],
+        help="搜索以前向各个 agent 提过的问题",
+    )
+    prompts_actions = prompts_parser.add_subparsers(
+        dest="prompts_command", required=True
+    )
+    prompts_search = prompts_actions.add_parser(
+        "search",
+        help="按关键词搜索已索引的历史提问",
+    )
+    prompts_search.add_argument(
+        "--query",
+        default=None,
+        help="提问里的关键词",
+    )
+    prompts_search.add_argument(
+        "--product",
+        default=None,
+        help="只搜索指定 agent，例如 codex、claude、grok、command-code",
+    )
+    prompts_search.add_argument(
+        "--days",
+        type=_non_negative_float,
+        default=90,
+        help="只搜索最近 N 天的提问，0 表示全部已索引的历史（默认: 90）",
+    )
+    prompts_search.add_argument(
+        "--project",
+        default=None,
+        help="只保留项目路径包含该文字的提问",
+    )
+    prompts_search.add_argument(
+        "--limit",
+        type=_non_negative_float,
+        default=50,
+        help="最多返回的提问条数（默认: 50，上限 200）",
+    )
+    prompts_search.add_argument(
+        "--offset",
+        type=_non_negative_float,
+        default=0,
+        help="跳过前 N 条提问（默认: 0）",
+    )
+    prompts_search.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 输出提问检索结果",
+    )
+    prompts_search.add_argument(
+        "--alert-context-content",
+        action="store_true",
+        help="显示脱敏后的提问原文（仅在本机使用）",
+    )
+
     from .redact import add_redact_parser
 
     add_redact_parser(subparsers, shared_options, _port)

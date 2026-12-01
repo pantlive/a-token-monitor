@@ -43,6 +43,7 @@ from ..scan_dirs import PROVIDER_SPECS, ScanDirsController, ScanDirsError
 from ..speed import SpeedTracker
 from ..traffic import TrafficMonitor
 from ..updates import UpdateChecker
+from ..prompts import PromptIndexer, content_disabled_payload, indexer_unavailable_payload
 from ..usage import (
     SessionSwitchThresholds,
     UsageAggregator,
@@ -68,6 +69,7 @@ from .payloads import (
     _housekeeping_arguments,
     _insights_window,
     _readyz_payload,
+    _prompt_search_arguments,
     _usage_search_arguments,
     empty_alert_history_payload,
     empty_housekeeping_payload,
@@ -102,6 +104,8 @@ _DASHBOARD_PAGE_PATHS: tuple[str, ...] = (
     "/disk",
     "/alert-history",
     "/usage-search",
+    "/prompts",
+    "/prompt-search",
     "/housekeeping",
 )
 
@@ -117,6 +121,7 @@ class _DashboardContext:
     accounts: _AccountSet
     logger: logging.Logger
     usage_aggregator: UsageAggregator | None = None
+    prompt_indexer: PromptIndexer | None = None
     budget_usd: float | None = None
     alert_context_content: bool = False
     traffic_monitor: TrafficMonitor | None = None
@@ -274,6 +279,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/history": "_get_history",
         "/api/usage": "_get_usage",
         "/api/usage/search": "_get_usage_search",
+        "/api/prompts/search": "_get_prompt_search",
         "/api/housekeeping": "_get_housekeeping",
         "/api/insights": "_get_insights",
         "/api/quota-compare": "_get_quota_compare",
@@ -293,6 +299,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/history": "_head_history",
         "/api/usage": "_head_usage",
         "/api/usage/search": "_head_usage_search",
+        "/api/prompts/search": "_head_prompt_search",
         "/api/housekeeping": "_head_housekeeping",
         "/api/insights": "_head_insights",
         "/api/quota-compare": "_head_quota_compare",
@@ -679,6 +686,24 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 "facets": facets,
             },
         )
+
+
+    def _get_prompt_search(self) -> None:
+        """GET /api/prompts/search：检索已索引的历史提问。"""
+
+        ctx = self.context
+        if not ctx.alert_context_content:
+            self._send_json(status=200, payload=content_disabled_payload())
+            return
+        if ctx.prompt_indexer is None:
+            self._send_json(status=200, payload=indexer_unavailable_payload())
+            return
+        arguments = _prompt_search_arguments(self._query)
+        result = ctx.prompt_indexer.search(**arguments)
+        for item in result.get("results") or ():
+            if isinstance(item, dict):
+                item.pop("text", None)
+        self._send_json(status=200, payload=result)
 
 
     def _get_housekeeping(self) -> None:
@@ -1113,6 +1138,27 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             },
             include_body=False,
         )
+
+
+    def _head_prompt_search(self) -> None:
+        """HEAD /api/prompts/search：只回响应头，不查询也不返回提问。"""
+
+        ctx = self.context
+        if not ctx.alert_context_content:
+            payload: dict[str, Any] = content_disabled_payload()
+        elif ctx.prompt_indexer is None:
+            payload = indexer_unavailable_payload()
+        else:
+            payload = {
+                "available": True,
+                "reason": None,
+                "total": 0,
+                "limit": 0,
+                "offset": 0,
+                "results": [],
+                "indexing": None,
+            }
+        self._send_json(status=200, payload=payload, include_body=False)
 
 
     def _head_housekeeping(self) -> None:
@@ -1825,6 +1871,7 @@ def _make_handler(
     state_dir: Path | None = None,
     usage_index: Path | None = None,
     writes_enabled: bool = False,
+    prompt_indexer: PromptIndexer | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """为一个 Dashboard 服务创建绑定了依赖的请求处理器类型。"""
 
@@ -1835,6 +1882,7 @@ def _make_handler(
         accounts=accounts,
         logger=logger,
         usage_aggregator=usage_aggregator,
+        prompt_indexer=prompt_indexer if alert_context_content else None,
         budget_usd=budget_usd,
         alert_context_content=alert_context_content,
         traffic_monitor=traffic_monitor,

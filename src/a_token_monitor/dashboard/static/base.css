@@ -364,6 +364,7 @@
     html[data-page="insights"] .sidebar-link[data-nav-target="insights"],
     html[data-page="alert-history"] .sidebar-link[data-nav-target="alert-history"],
     html[data-page="usage-search"] .sidebar-link[data-nav-target="usage-search"],
+    html[data-page="prompt-search"] .sidebar-link[data-nav-target="prompt-search"],
     html[data-page="housekeeping"] .sidebar-link[data-nav-target="housekeeping"],
     html[data-page="settings"] .sidebar-link[data-nav-target="settings"] {
       border-color: var(--violet-border-active);
@@ -378,6 +379,7 @@
     html[data-page="insights"] .sidebar-link[data-nav-target="insights"] svg,
     html[data-page="alert-history"] .sidebar-link[data-nav-target="alert-history"] svg,
     html[data-page="usage-search"] .sidebar-link[data-nav-target="usage-search"] svg,
+    html[data-page="prompt-search"] .sidebar-link[data-nav-target="prompt-search"] svg,
     html[data-page="housekeeping"] .sidebar-link[data-nav-target="housekeeping"] svg,
     html[data-page="settings"] .sidebar-link[data-nav-target="settings"] svg {
       color: var(--violet-text);

@@ -45,6 +45,7 @@ from .common import (
     _excerpt,
     _existing_homes,
     _session_id_from_name,
+    capture_full_user_text,
 )
 from .cursor import (
     _cursor_candidates,
@@ -192,6 +193,9 @@ def _cached_extract(
 ) -> _Extraction:
     """按文件大小、修改时间和时间窗缓存提取结果，含不可读。"""
 
+    # 中文注释：全文只存在于提问索引线程。放进 LRU 会让随后的告警请求读到原文。
+    if capture_full_user_text.get():
+        return _dispatch_extract(product, candidate, start, end)
     key = (
         product,
         str(candidate.path),

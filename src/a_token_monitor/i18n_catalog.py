@@ -1296,3 +1296,33 @@ EN.update({
     "少": "Less",
     "多": "More",
 })
+
+EN.update({
+    # 中文注释：提问检索。页面、帮助和 CLI 提示都走这里。
+    "提问检索": "Prompt search",
+    "搜索以前向各个 agent 提过的问题": "Search questions you asked each agent",
+    "按关键词搜索已索引的历史提问": "Search indexed questions by keyword",
+    "提问里的关键词": "Keyword in the question",
+    "只搜索指定 agent，例如 codex、claude、grok、command-code": "Only search one agent, for example codex, claude, grok or command-code",
+    "只搜索最近 N 天的提问，0 表示全部已索引的历史（默认: 90）": "Only search questions from the last N days; 0 means all indexed history (default: 90)",
+    "只保留项目路径包含该文字的提问": "Keep questions whose project path contains this text",
+    "最多返回的提问条数（默认: 50，上限 200）": "Maximum number of questions to return (default: 50, cap 200)",
+    "跳过前 N 条提问（默认: 0）": "Skip the first N questions (default: 0)",
+    "以 JSON 输出提问检索结果": "Print the prompt search result as JSON",
+    "显示脱敏后的提问原文（仅在本机使用）": "Show redacted question text (localhost use only)",
+    "提问原文已关闭。加上 --alert-context-content 后才在本机显示脱敏后的提问。": "Question text is off. Pass --alert-context-content to show redacted questions on this machine.",
+    "没有符合条件的提问": "No matching questions",
+    "未知的 prompts 子命令": "Unknown prompts subcommand",
+    "搜索你以前向各个 agent 提过的问题。原文只在本机、并且打开内容开关后才会显示，展示前已脱敏。": "Search questions you asked each agent. The text is shown only on this machine after the content switch is on, and it is redacted first.",
+    "输入关键词，查找你以前向各个 agent 提过的问题。": "Enter a keyword to find questions you asked each agent.",
+    "项目路径的一部分": "Part of a project path",
+    "产品": "Product",
+    "内容开关未打开": "Content switch is off",
+    "提问索引还不可用": "Prompt index is not available",
+    "提问原文只在本机、并且打开内容开关后才会显示，展示前已脱敏。": "Question text is shown only on this machine after the content switch is on, and it is redacted first.",
+    "请确认本机状态目录可用。": "Check that the local state directory is available.",
+    "条提问": "questions",
+    "索引进行中": "Indexing",
+    "换一个关键词，或等索引写完后再检索。": "Try another keyword, or search again after indexing finishes.",
+    "提问检索失败：": "Prompt search failed: ",
+})

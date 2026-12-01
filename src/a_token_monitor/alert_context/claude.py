@@ -13,6 +13,7 @@ from .common import (
     _MTIME_SLACK_SECONDS,
     _Request,
     _ToolCall,
+    _attach_full_user_text,
     _claude_slug,
     _excerpt,
     _finish,
@@ -102,14 +103,17 @@ def _claude_map(
             size = len(content.encode("utf-8", errors="replace"))
             items.append(
                 (
-                    {
-                        "t": timestamp,
-                        "kind": "user",
-                        "label": "",
-                        "detail": _excerpt(content),
-                        "size": size,
-                        "activities": [describe_user_text(content)],
-                    },
+                    _attach_full_user_text(
+                        {
+                            "t": timestamp,
+                            "kind": "user",
+                            "label": "",
+                            "detail": _excerpt(content),
+                            "size": size,
+                            "activities": [describe_user_text(content)],
+                        },
+                        content,
+                    ),
                     size,
                     0,
                 )
@@ -126,14 +130,17 @@ def _claude_map(
                     size = len(text.encode("utf-8", errors="replace"))
                     items.append(
                         (
-                            {
-                                "t": timestamp,
-                                "kind": "user",
-                                "label": "",
-                                "detail": _excerpt(text),
-                                "size": size,
-                                "activities": [describe_user_text(text)],
-                            },
+                            _attach_full_user_text(
+                                {
+                                    "t": timestamp,
+                                    "kind": "user",
+                                    "label": "",
+                                    "detail": _excerpt(text),
+                                    "size": size,
+                                    "activities": [describe_user_text(text)],
+                                },
+                                text,
+                            ),
                             size,
                             0,
                         )

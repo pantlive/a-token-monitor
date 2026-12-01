@@ -6,7 +6,7 @@
 * ``common``  子命令共用的账号、扫描目录、格式化与日志工具
 * ``main``    入口：解析参数并分派到子命令
 * 每个子命令一个模块：``status``、``quota``、``sessions``、``traffic``、
-  ``alerts``、``usage``、``disk``、``daemon``、``service``
+  ``alerts``、``usage``、``prompts``、``disk``、``daemon``、``service``
 
 ``a-token-monitor`` 控制台脚本与 ``python -m a_token_monitor`` 都指向这里的 ``main``。
 """

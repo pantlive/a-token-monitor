@@ -59,6 +59,9 @@ from .status import (
 from .traffic import (
     _show_traffic,
 )
+from .prompts import (
+    _show_prompts,
+)
 from .usage import (
     _show_usage_search,
 )
@@ -108,6 +111,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return _show_alerts(args)
     if args.command == "usage":
         return _show_usage_search(args)
+    if args.command == "prompts":
+        return _show_prompts(args)
     if args.command == "disk":
         return _show_disk(args)
     if args.command == "update":
