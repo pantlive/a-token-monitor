@@ -4136,6 +4136,11 @@ class UsageSearchDashboardTests(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertIn(marker, html)
         self.assertNotIn("cdn.", html)
+        # 中文注释：横轴起点由后端下发的 history_since 决定，宽度按容器
+        # clientWidth 计算，不能再退回写死的 480 像素画布。
+        self.assertIn("history_since", html)
+        self.assertIn("clientWidth", html)
+        self.assertNotIn("const width = 480", html)
         for library in ("chart.js", "d3.js", "echarts", "plotly", "highcharts"):
             with self.subTest(library=library):
                 self.assertNotIn(library, html.lower())
