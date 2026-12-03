@@ -348,6 +348,8 @@
   let insightsPollSuspended = false;
   let insightsPeriodDays = '';
   let quotaComparePeriod = '5h';
+  let lastQuotaComparePayload = null;
+  let quotaResizeTimer = 0;
   let mainRefreshTimer = 0;
   // 功能页：打开对应页面时才拉告警历史 / 用量检索 / 磁盘明细。
   const loadedSections = new Set();
@@ -3180,58 +3182,123 @@
     if (period === 'week') groups.push(quotaBarGroup(comparable, colors, 'payback_multiple', '回本倍数', (value) => `${value.toFixed(2)}x`, 1));
     return `<div class="quota-chart"><h3 class="quota-chart-title">性价比</h3><div class="quota-value-groups">${groups.join('')}</div></div>`;
   };
-  const quotaHistoryChart = (cycles, colors, period) => {
+  const quotaHistoryChart = (cycles, colors, period, payload) => {
     const title = period === '5h' ? '最近 12 个 5 小时窗口' : '最近 8 周';
     if (!cycles.length) {
       return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3><div class="empty-state">还没有历史周期</div></div>`;
     }
-    const width = 480;
-    const height = 230;
-    const left = 40;
+    // 中文注释：SVG 的 viewBox 直接使用容器实际像素宽度，避免宽屏下整张图
+    // 被等比放大，连带坐标字、圆点和线宽一起变粗。
+    const compact = typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 720px)').matches;
+    const host = document.getElementById('quota-compare-history');
+    const hostWidth = host && Number(host.clientWidth) > 0 ? Number(host.clientWidth) : 0;
+    const chartPadding = compact ? 26 : 34;
+    const width = Math.max(320, hostWidth ? hostWidth - chartPadding : (compact ? 320 : 640));
+    const height = compact ? 180 : 210;
+    const left = compact ? 36 : 40;
     const right = 12;
-    const top = 12;
-    const bottom = 26;
-    const plotW = width - left - right;
-    const plotH = height - top - bottom;
+    const top = compact ? 10 : 12;
+    const bottom = compact ? 22 : 26;
+    const plotW = Math.max(1, width - left - right);
+    const plotH = Math.max(1, height - top - bottom);
+    const rawSince = payload ? payload.history_since : null;
+    const rawUpdated = payload ? payload.updated_at : null;
+    const historySince = quotaHasValue(rawSince) && Number.isFinite(Number(rawSince))
+      ? Number(rawSince) : NaN;
+    const updatedAt = quotaHasValue(rawUpdated) && Number.isFinite(Number(rawUpdated))
+      ? Number(rawUpdated) : NaN;
+    if (Number.isFinite(historySince) || Number.isFinite(updatedAt)) {
+      // 中文注释：后端已经卡过时间下限；前端再按同一区间兜底过滤一次，
+      // 避免旧缓存 payload 里 8 周以前的账号把横轴重新拉长。
+      cycles = cycles.filter((item) => {
+        const value = Number(item.cycle_start);
+        if (!Number.isFinite(value)) return false;
+        if (Number.isFinite(historySince) && value < historySince) return false;
+        if (Number.isFinite(updatedAt) && value > updatedAt + 1) return false;
+        return true;
+      });
+      if (!cycles.length) {
+        return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3><div class="empty-state">还没有历史周期</div></div>`;
+      }
+    }
     const times = cycles.map((item) => Number(item.cycle_start)).filter((value) => Number.isFinite(value));
     if (!times.length) {
       return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3><div class="empty-state">还没有历史周期</div></div>`;
     }
-    const minT = Math.min(...times);
-    const maxT = Math.max(...times);
+    const dataMin = Math.min(...times);
+    const dataMax = Math.max(...times);
+    let minT = Number.isFinite(historySince) ? historySince : dataMin;
+    let maxT = Number.isFinite(updatedAt) && updatedAt > minT ? updatedAt : dataMax;
+    if (maxT < minT) {
+      minT = dataMin;
+      maxT = dataMax;
+    }
     const xOf = (value) => (maxT === minT ? left + plotW / 2 : left + (Number(value) - minT) / (maxT - minT) * plotW);
     const yOf = (value) => top + plotH - quotaClamp(value) / 100 * plotH;
     const grid = [0, 25, 50, 75, 100].map((tick) => `<line class="quota-hline" x1="${left}" x2="${width - right}" y1="${yOf(tick)}" y2="${yOf(tick)}"/><text class="quota-axis" x="${left - 6}" y="${yOf(tick) + 3.5}" text-anchor="end">${tick}%</text>`).join('');
-    const tickCount = maxT === minT ? 1 : 4;
-    const xTicks = Array.from({ length: tickCount + 1 }, (_, index) => minT + (maxT - minT) * index / tickCount)
-      .filter((value, index) => maxT !== minT || index === 0)
-      .map((value, index, list) => `<text class="quota-axis" x="${xOf(value)}" y="${height - 8}" text-anchor="${list.length === 1 ? 'middle' : index === 0 ? 'start' : index === list.length - 1 ? 'end' : 'middle'}">${escapeHtml(quotaShortTime(value, period))}</text>`).join('');
+    let tickValues = [];
+    if (maxT === minT) {
+      tickValues = [minT];
+    } else if (period === '5h') {
+      const labelCount = Math.max(4, Math.min(6, Math.floor(plotW / 110)));
+      tickValues = Array.from({ length: labelCount }, (_, index) => (
+        minT + (maxT - minT) * index / (labelCount - 1)
+      ));
+    } else {
+      // 中文注释：周视图按 7 天对齐刻度；标签会重叠时隔一个显示。
+      const weekly = [];
+      for (let value = minT; value <= maxT + 1; value += 7 * 86400) weekly.push(value);
+      if (!weekly.length) weekly.push(minT);
+      const maxLabels = Math.max(3, Math.floor(plotW / 46));
+      const stride = Math.max(1, Math.ceil(weekly.length / maxLabels));
+      tickValues = weekly.filter((value, index) => index % stride === 0);
+    }
+    const xTicks = tickValues.map((value, index, list) => `<text class="quota-axis" x="${xOf(value).toFixed(1)}" y="${height - 7}" text-anchor="${list.length === 1 ? 'middle' : index === 0 ? 'start' : index === list.length - 1 ? 'end' : 'middle'}">${escapeHtml(quotaShortTime(value, period))}</text>`).join('');
     const groups = new Map();
     cycles.forEach((item) => {
       const id = quotaAccountId(item);
       if (!groups.has(id)) groups.set(id, { name: quotaAccountName(item), points: [] });
       groups.get(id).points.push(item);
     });
+    const periodSeconds = period === '5h' ? 5 * 3600 : 7 * 86400;
     const series = [...groups.entries()].map(([id, group]) => {
       const color = colors.get(id) || QUOTA_PALETTE[0];
       const points = group.points
         .filter((item) => Number.isFinite(Number(item.cycle_start)))
         .sort((a, b) => Number(a.cycle_start) - Number(b.cycle_start));
-      const path = points.map((item) => `${xOf(item.cycle_start).toFixed(1)},${yOf(item.max_used_percent).toFixed(1)}`).join(' ');
-      const line = points.length > 1 ? `<polyline class="quota-line" style="stroke:${color}" points="${path}"/>` : '';
+      // 中文注释：同一账号中间断档超过 1.5 个周期时拆成多段，不跨空白连线。
+      const segments = [];
+      let segment = [];
+      points.forEach((item) => {
+        if (segment.length) {
+          const previous = Number(segment[segment.length - 1].cycle_start);
+          if (Number(item.cycle_start) - previous > periodSeconds * 1.5) {
+            segments.push(segment);
+            segment = [];
+          }
+        }
+        segment.push(item);
+      });
+      if (segment.length) segments.push(segment);
+      const lines = segments.filter((items) => items.length > 1).map((items) => {
+        const path = items.map((item) => `${xOf(item.cycle_start).toFixed(1)},${yOf(item.max_used_percent).toFixed(1)}`).join(' ');
+        return `<polyline class="quota-line" style="stroke:${color}" points="${path}"/>`;
+      }).join('');
       const dots = points.map((item) => {
         const hollow = item.incomplete || item.settled === 'pending';
         const flags = [item.incomplete ? '采样不完整' : '', item.settled === 'pending' ? '待结算' : '', quotaSourceLabels[item.source] || ''].filter(Boolean).join(' · ');
         const cost = quotaHasValue(item.cost_usd) ? formatUsdCompact(item.cost_usd) : '—';
         const tip = `${group.name}\n${formatTime(item.cycle_start)} · ${quotaPercent(item.max_used_percent)} · ${cost}${flags ? `\n${flags}` : ''}`;
-        return `<circle class="quota-dot${hollow ? ' hollow' : ''}" cx="${xOf(item.cycle_start).toFixed(1)}" cy="${yOf(item.max_used_percent).toFixed(1)}" r="4" style="${hollow ? 'fill:var(--panel);' : `fill:${color};`}stroke:${color}"><title>${escapeHtml(tip)}</title></circle>`;
+        return `<circle class="quota-dot${hollow ? ' hollow' : ''}" cx="${xOf(item.cycle_start).toFixed(1)}" cy="${yOf(item.max_used_percent).toFixed(1)}" r="3" style="${hollow ? 'fill:var(--panel);' : `fill:${color};`}stroke:${color}"><title>${escapeHtml(tip)}</title></circle>`;
       }).join('');
-      return line + dots;
+      return lines + dots;
     }).join('');
-    const legend = [...groups.entries()].map(([id, group]) => `<span><i class="quota-swatch" style="background:${colors.get(id) || QUOTA_PALETTE[0]}"></i>${escapeHtml(group.name)}</span>`).join('');
+    const entries = [...groups.entries()];
+    const legend = entries.map(([id, group]) => `<span title="${escapeHtml(group.name)}"><i class="quota-swatch" style="background:${colors.get(id) || QUOTA_PALETTE[0]}"></i><span class="quota-legend-label">${escapeHtml(group.name)}</span></span>`).join('');
+    const legendClass = entries.length > 4 ? 'quota-legend quota-legend-dense' : 'quota-legend';
     return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3>
-      <div class="quota-legend">${legend}<span><i class="quota-swatch hollow"></i>空心点表示采样不完整或待结算</span></div>
-      <svg class="quota-history-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${title}">${grid}${xTicks}${series}</svg></div>`;
+      <div class="${legendClass}">${legend}<span><i class="quota-swatch hollow"></i><span class="quota-legend-label">空心＝采样不完整/待结算</span></span></div>
+      <svg class="quota-history-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${title}">${grid}${xTicks}${series}</svg></div>`;
   };
   const quotaDetailTable = (rows, openState) => {
     const body = rows.map((row) => {
@@ -3266,6 +3333,7 @@
     const rows = Array.isArray(payload && payload.rows) ? payload.rows : [];
     const cycles = Array.isArray(payload && payload.history) ? payload.history : [];
     const period = payload && payload.period === 'week' ? 'week' : '5h';
+    lastQuotaComparePayload = payload;
     if (countLabel) countLabel.textContent = `${rows.length} 个账号`;
     const colors = quotaColorMap(rows, cycles);
     const wasOpen = Boolean(detail && detail.querySelector('details[open]'));
@@ -3278,8 +3346,27 @@
       if (charts) charts.innerHTML = quotaValueChart(rows, colors, period);
       if (detail) detail.innerHTML = quotaDetailTable(rows, wasOpen);
     }
-    history.innerHTML = quotaHistoryChart(cycles, colors, period);
+    history.innerHTML = quotaHistoryChart(cycles, colors, period, payload);
   };
+  const redrawQuotaHistory = () => {
+    const history = document.getElementById('quota-compare-history');
+    const payload = lastQuotaComparePayload;
+    if (!history || !payload) return;
+    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    const cycles = Array.isArray(payload.history) ? payload.history : [];
+    const period = payload.period === 'week' ? 'week' : '5h';
+    history.innerHTML = quotaHistoryChart(cycles, quotaColorMap(rows, cycles), period, payload);
+  };
+  // 中文注释：窗口宽度变化后按实际像素重画历史图；只在额度对比页可见时
+  // 触发，150ms 防抖，避免拖动窗口时反复重排。
+  window.addEventListener('resize', () => {
+    if (quotaResizeTimer) window.clearTimeout(quotaResizeTimer);
+    quotaResizeTimer = window.setTimeout(() => {
+      quotaResizeTimer = 0;
+      if (document.hidden || currentPageId() !== 'quota-compare' || !lastQuotaComparePayload) return;
+      redrawQuotaHistory();
+    }, 150);
+  });
   const refreshQuotaCompare = async () => {
     const current = document.getElementById('quota-compare-current');
     try {

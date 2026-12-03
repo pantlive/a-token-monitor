@@ -1018,6 +1018,7 @@ EN: dict[str, str] = {
     '性价比': 'Value for money',
     '回本线': 'Payback line',
     '空心点表示采样不完整或待结算': 'Hollow dots mean an incomplete sample or pending settlement',
+    '空心＝采样不完整/待结算': 'Hollow = incomplete sample or pending settlement',
     '查看明细表': 'Show detail table',
     '未知套餐，请填写月费': 'Unknown plan, enter a monthly price',
     '网页版和 App 也会消耗额度': 'The web app and mobile app also consume quota',

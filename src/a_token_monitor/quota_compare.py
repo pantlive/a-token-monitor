@@ -2,7 +2,7 @@
 
 当前窗口同时给出性价比（每 1% 额度的 API 等价美元、用满窗口的美元、
 周窗口的回本倍数）和消耗速度。历史来自周期表，5 小时看最近 12 个周期，
-周窗口看最近 8 周。
+周窗口看最近 8 周；超出这个时间范围的历史周期不再返回。
 """
 
 from __future__ import annotations
@@ -80,20 +80,26 @@ def build_quota_compare(
         (str(item["product"]), str(item["account_key"])): str(item["display_name"])
         for item in rows
     }
+    limit = _HISTORY_LIMIT[normalized]
+    history_since = moment - limit * _DEFAULT_MINUTES[normalized] * 60.0
     history: list[dict[str, object]] = []
     if cycle_store is not None:
-        limit = _HISTORY_LIMIT[normalized]
         for cycle in cycle_store.recent(normalized, limit):
             if cycle.product not in COMPARE_PRODUCTS:
                 continue
             if normalized == PERIOD_FIVE_HOURS and cycle.product == "grok":
+                continue
+            # 中文注释：每个账号各自保留 limit 条会让早已不用的账号把横轴拉到
+            # 8 周以外；这里再按周期长度卡一道时间下限，图只覆盖最近一段。
+            if cycle.cycle_start < history_since:
                 continue
             history.append(_history_row(cycle, names))
     return {
         "period": period_api_name(normalized),
         "period_key": normalized,
         "updated_at": moment,
-        "history_limit": _HISTORY_LIMIT[normalized],
+        "history_limit": limit,
+        "history_since": history_since,
         "rows": rows,
         "history": history,
     }

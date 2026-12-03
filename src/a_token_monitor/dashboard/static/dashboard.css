@@ -344,11 +344,15 @@
     .quota-value-num { min-width: 52px; color: var(--text); font-size: 12px; font-weight: 650; text-align: right; }
     .quota-value-ref { position: absolute; top: -4px; bottom: -4px; width: 0; border-left: 1px dashed var(--yellow); }
     .quota-value-ref em { position: absolute; top: -13px; left: 3px; color: var(--yellow-text); font-size: 9px; font-style: normal; white-space: nowrap; }
-    .quota-history-svg { display: block; width: 100%; height: auto; max-width: 100%; }
+    .quota-history-svg { display: block; max-width: 100%; }
+    .quota-legend-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .quota-legend-dense { flex-wrap: nowrap; overflow: hidden; }
+    .quota-legend-dense > span { flex: 0 1 auto; max-width: 240px; }
     .quota-hline { stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 3; }
     .quota-axis { fill: var(--muted); font-size: 11px; }
-    .quota-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; opacity: .85; }
-    .quota-dot { stroke-width: 2; }
+    .quota-line { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; opacity: .85; }
+    .quota-dot { stroke-width: 2; transition: r .12s ease, stroke-width .12s ease; }
+    .quota-dot:hover { r: 5; stroke-width: 2.75; }
     .quota-dot.hollow { stroke-dasharray: 2 1.5; }
     .quota-detail { margin-top: 18px; }
     .quota-detail summary { width: fit-content; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted-strong); background: var(--surface-raised); cursor: pointer; font-size: 12px; }
