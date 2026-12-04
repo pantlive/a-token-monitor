@@ -1109,6 +1109,23 @@ assert.ok(!card.innerHTML.includes('分钟前'));
             "context-recommendation",
         ):
             self.assertIn(marker, html)
+        # 习惯分析默认按「今天」分析：选中 tab 与脚本初始值要一致，否则首屏会按全部历史请求。
+        self.assertIn("insightsPeriodDays = 'today'", html)
+        self.assertIn(
+            '<button class="usage-tab selected" type="button" data-insights-days="today">今天</button>',
+            html,
+        )
+        self.assertNotIn(
+            '<button class="usage-tab selected" type="button" data-insights-days="">全部</button>',
+            html,
+        )
+        self.assertIn(
+            '<button class="usage-tab" type="button" data-insights-days="">全部</button>',
+            html,
+        )
+        # tab 顺序与用量页一致：「今天」排在最前，「全部」排在最后。
+        tab_order = re.findall(r'data-insights-days="([^"]*)"', html)
+        self.assertEqual(tab_order, ["today", "7", "30", ""])
 
     def test_state_includes_budget_and_kimi_booster_metadata(self) -> None:
         """预算和 Kimi booster 真实扣费字段应出现在 Dashboard 状态里。"""
