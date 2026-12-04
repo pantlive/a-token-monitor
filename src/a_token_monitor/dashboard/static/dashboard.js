@@ -329,11 +329,12 @@
     { key: 'requests', label: '请求', value: (day) => Number(day && day.requests || 0) },
     { key: 'cost', label: '费用', value: (day) => Number(day && day.estimated_cost_usd || 0) },
   ];
-  // 用量统计维度：账号 / 模型 / 项目共用同一份叶子聚合，只切换分组方式。
-  const usageDimensions = [['account', '按账号'], ['model', '按模型'], ['project', '按项目']];
-  const usageDimensionLabels = { account: '按账号', model: '按模型', project: '按项目' };
+  // 用量统计维度共用同一份叶子聚合，只切换分组方式。
+  const usageDimensions = [['account', '按账号'], ['agent', '按 Agent'], ['model', '按模型'], ['project', '按项目']];
+  const usageDimensionLabels = Object.fromEntries(usageDimensions);
   let selectedUsageDimension = 'account';
   let selectedUsageAccount = '';
+  let selectedUsageAgent = '';
   // 中文注释：一个账号可能用了几十个模型，全部铺开会把行撑得非常高；
   // 默认只列用量最大的前几个，展开状态记录在 Set 里（重新渲染后保持）。
   const USAGE_MODEL_PREVIEW = 3;
@@ -448,19 +449,24 @@
     )).map((model) => model.model));
     return summary;
   };
-  // 把当前筛选条件（账号 / 模型 / 项目）应用到账号列表上，并把模型级条目
-  // 摊平成叶子：按账号、按模型、按项目三种维度都从同一份叶子聚合，
-  // 保证任何维度的合计都等于账号合计，不会出现口径不一致。
+  // 从 Agent 的项目中提取模型，旧快照沿用账号项目中的模型。
   const usageLeafModels = (account) => {
     const leaves = [];
-    const projects = Array.isArray(account.projects) && account.projects.length
-      ? account.projects
-      : [{ project: '', models: account.models || [] }];
-    projects.forEach((project) => {
-      if (selectedUsageProject && (project.project || '') !== selectedUsageProject) return;
-      (project.models || []).forEach((model) => {
-        if (selectedUsageModel && model.model !== selectedUsageModel) return;
-        leaves.push({ model, project: project.project || '' });
+    const agents = Array.isArray(account.agents) ? account.agents : [account];
+    agents.forEach((agent) => {
+      const product = agent === account ? '' : agent.product;
+      const productLabel = agent === account ? '' : agent.product_label;
+      if (selectedUsageAgent && product !== selectedUsageAgent) return;
+      const projects = Array.isArray(agent.projects) && agent.projects.length
+        ? agent.projects
+        : [{ project: '', models: agent.models || [] }];
+      projects.forEach((project) => {
+        const projectName = project.project || '';
+        if (selectedUsageProject && projectName !== selectedUsageProject) return;
+        (project.models || []).forEach((model) => {
+          if (selectedUsageModel && model.model !== selectedUsageModel) return;
+          leaves.push({ model, project: projectName, product, productLabel });
+        });
       });
     });
     return leaves;
@@ -471,14 +477,13 @@
   );
   const usageGroups = (accounts, dimension) => {
     const groups = new Map();
-    (accounts || []).forEach((account) => {
+    accounts.forEach(({ account, leaves }) => {
       const name = usageAccountName(account);
-      usageLeafModels(account).forEach((leaf) => {
-        const key = dimension === 'model'
-          ? (leaf.model.model || '未知模型')
-          : dimension === 'project'
-            ? (leaf.project || '未知项目')
-            : name;
+      leaves.forEach((leaf) => {
+        let key = name;
+        if (dimension === 'agent') key = leaf.productLabel || '未知 Agent';
+        if (dimension === 'model') key = leaf.model.model || '未知模型';
+        if (dimension === 'project') key = leaf.project || '未知项目';
         let group = groups.get(key);
         if (!group) {
           group = {
@@ -495,7 +500,8 @@
         group.models.push(leaf.model);
         group.accounts.set(name, (group.accounts.get(name) || 0) + Number(leaf.model.total_tokens || 0));
         (account.profiles || []).forEach((profile) => group.profiles.add(profile));
-        (account.products || []).forEach((product) => group.products.add(product));
+        const products = leaf.productLabel ? [leaf.productLabel] : account.products || [];
+        products.forEach((product) => group.products.add(product));
       });
     });
     return [...groups.values()].map((group) => ({
@@ -589,13 +595,25 @@
     const models = distinctSorted(periods.flatMap((period) => (period.accounts || []).flatMap((account) => (account.models || []).map((model) => model.model))));
     const projects = distinctSorted(periods.flatMap((period) => (period.accounts || []).flatMap((account) => (account.projects || []).map((project) => project.project))));
     const accounts = distinctSorted(periods.flatMap((period) => (period.accounts || []).map((account) => account.account || account.account_id)));
+    // 选项显示产品名，筛选值使用产品 ID。
+    const agents = new Map(periods.flatMap((period) => (
+      (period.accounts || []).flatMap((account) => (
+        (account.agents || []).map((agent) => [agent.product, agent.product_label])
+      ))
+    )));
     if (!models.includes(selectedUsageModel)) selectedUsageModel = '';
     if (!projects.includes(selectedUsageProject)) selectedUsageProject = '';
     if (!accounts.includes(selectedUsageAccount)) selectedUsageAccount = '';
+    if (!agents.has(selectedUsageAgent)) selectedUsageAgent = '';
+    const agentOptions = ['<option value="">全部 Agent</option>', ...[...agents]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([product, label]) => `<option value="${escapeHtml(product)}"${product === selectedUsageAgent ? ' selected' : ''}>${escapeHtml(label)}</option>`)
+    ].join('');
     const modelOptions = [`<option value="">全部模型</option>`, ...models.map((model) => `<option value="${escapeHtml(model)}"${model === selectedUsageModel ? ' selected' : ''}>${escapeHtml(model)}</option>`)].join('');
     const projectOptions = [`<option value="">全部项目</option>`, ...projects.map((project) => `<option value="${escapeHtml(project)}"${project === selectedUsageProject ? ' selected' : ''}>${escapeHtml(project)}</option>`)].join('');
     const accountOptions = [`<option value="">全部账号</option>`, ...accounts.map((account) => `<option value="${escapeHtml(account)}"${account === selectedUsageAccount ? ' selected' : ''}>${escapeHtml(account)}</option>`)].join('');
     return `<div class="usage-filters">
+      <label class="usage-filter">Agent<select id="usage-agent-filter">${agentOptions}</select></label>
       <label class="usage-filter">账号<select id="usage-account-filter">${accountOptions}</select></label>
       <label class="usage-filter">模型<select id="usage-model-filter">${modelOptions}</select></label>
       <label class="usage-filter">项目 / 工作目录<select id="usage-project-filter">${projectOptions}</select></label>
@@ -913,12 +931,15 @@
       ? usage.pricing.note
       : '金额为估算值，不代表 Plus 实际扣款。';
     const indexingNote = duplicateNote ? `${duplicateNote} ` : '';
-    const filteredAccounts = accounts.filter(usageAccountMatches);
+    // 每次渲染只应用一次筛选，表格、统计和排行共用匹配的模型条目。
+    const filteredAccounts = accounts.filter(usageAccountMatches)
+      .map((account) => ({ account, leaves: usageLeafModels(account) }))
+      .filter(({ leaves }) => leaves.length > 0);
     const dimensionTabs = usageDimensions.map(([key, label]) => {
       const selected = key === selectedUsageDimension;
       return `<button class="usage-tab${selected ? ' selected' : ''}" type="button" aria-pressed="${selected ? 'true' : 'false'}" data-usage-dimension="${escapeHtml(key)}">${escapeHtml(label)}</button>`;
     }).join('');
-    // 三种维度共用同一份叶子聚合结果：合计始终等于账号合计，切换维度不会变化。
+    // 各维度从相同的模型条目计算合计。
     const groups = usageSortByCost(usageGroups(filteredAccounts, selectedUsageDimension));
     const statsList = groups.map((group) => group.stats);
     const totalTokens = statsList.reduce((sum, stats) => sum + Number(stats.total_tokens || 0), 0);
@@ -944,6 +965,7 @@
     </div>`;
     const dimensionHeaders = {
       account: '<tr><th>订阅 / 账号 ID</th><th>调用模型</th><th>输入 token</th><th>缓存输入</th><th>缓存写入</th><th>输出 token</th><th>推理输出</th><th>总 token</th><th>Plus credits（不可反推）</th><th>API 等价金额</th><th>占比</th></tr>',
+      agent: '<tr><th>Agent</th><th>使用账号</th><th>输入 token</th><th>缓存输入</th><th>缓存写入</th><th>输出 token</th><th>推理输出</th><th>总 token</th><th>Plus credits（不可反推）</th><th>API 等价金额</th><th>占比</th></tr>',
       model: '<tr><th>模型</th><th>使用账号</th><th>输入 token</th><th>缓存输入</th><th>缓存写入</th><th>输出 token</th><th>推理输出</th><th>总 token</th><th>Plus credits（不可反推）</th><th>API 等价金额</th><th>占比</th></tr>',
       project: '<tr><th>项目 / 工作目录</th><th>账号</th><th>输入 token</th><th>缓存输入</th><th>缓存写入</th><th>输出 token</th><th>推理输出</th><th>总 token</th><th>Plus credits（不可反推）</th><th>API 等价金额</th><th>占比</th></tr>',
     };
@@ -953,31 +975,35 @@
       if (cost === null || cost === undefined) return '—';
       return `${((Number(cost) / totalUsd) * 100).toFixed(1)}%`;
     };
-    const groupsByAccount = usageGroups(filteredAccounts, 'account');
-    const accountGroupByKey = new Map(groupsByAccount.map((group) => [group.key, group]));
+    const groupsFor = (dimension) => dimension === selectedUsageDimension
+      ? groups
+      : usageGroups(filteredAccounts, dimension);
     // 订阅（产品 · 套餐）从 /api/state 取一次，表格与排行共用同一份标签。
     const accountSubscriptions = usageAccountSubscriptions();
     const accountLabel = (group) => usageAccountRankingLabel(group, accountSubscriptions);
     const rows = groups.map((group) => {
       const stats = group.stats;
-      const accountGroup = accountGroupByKey.get(group.key) || group;
-      // 模型按 token 用量倒序，折叠时优先露出来的就是大头。
-      const modelItems = (stats.models || []).slice().sort((left, right) => Number(right.total_tokens || 0) - Number(left.total_tokens || 0));
+      // 账号下跨 Agent、跨项目的同名模型在预览中汇合为一项。
+      const tokensByModel = new Map();
+      if (selectedUsageDimension === 'account') {
+        stats.models.forEach((model) => {
+          tokensByModel.set(model.model, (tokensByModel.get(model.model) || 0) + Number(model.total_tokens || 0));
+        });
+      }
+      const modelItems = [...tokensByModel].sort((left, right) => right[1] - left[1]);
       const modelsExpanded = expandedUsageModelLists.has(group.key);
       const visibleModels = modelsExpanded ? modelItems : modelItems.slice(0, USAGE_MODEL_PREVIEW);
       const hiddenModels = modelItems.length - visibleModels.length;
-      const models = visibleModels.map((model) => `<div><span class="usage-model">${escapeHtml(model.model)}</span> · <span title="${escapeHtml(formatNumber(model.total_tokens))}">${formatTokens(model.total_tokens)}</span> tokens</div>`).join('');
+      const models = visibleModels.map(([model, tokens]) => `<div><span class="usage-model">${escapeHtml(model)}</span> · <span title="${escapeHtml(formatNumber(tokens))}">${formatTokens(tokens)}</span> tokens</div>`).join('');
       const modelsToggle = modelItems.length > USAGE_MODEL_PREVIEW
         ? `<button class="chip-button usage-models-toggle" type="button" data-usage-models="${escapeHtml(group.key)}" aria-expanded="${modelsExpanded ? 'true' : 'false'}">${modelsExpanded ? '收起模型' : `另有 ${hiddenModels} 个模型`}</button>`
         : '';
-      const profiles = usageTagLine(accountGroup.profiles, '未知 profile');
+      const profiles = usageTagLine(group.profiles, '未知 profile');
       const pricingWarning = stats.unpriced_models && stats.unpriced_models.length
         ? `<div class="muted">未定价（未计入金额）：${escapeHtml(stats.unpriced_models.join(', '))}</div>`
         : '';
       let labelCell;
-      if (selectedUsageDimension === 'model') {
-        labelCell = `<td><div>${escapeHtml(group.key)}</div><div class="muted">${escapeHtml(usageContributorLabel(group) || '未知账号')}</div></td>`;
-      } else if (selectedUsageDimension === 'project') {
+      if (selectedUsageDimension !== 'account') {
         labelCell = `<td><div>${escapeHtml(group.key)}</div><div class="muted">${escapeHtml(usageContributorLabel(group) || '未知账号')}</div></td>`;
       } else {
         // 中文注释：与账号成本排行同一份标签（产品 · 套餐/账号 ID），
@@ -1016,10 +1042,16 @@
         <td class="usage-number">${totalUsd && totalUsd > 0 ? '100.0%' : '—'}</td>
       </tr></tfoot>`
       : '';
+    const agentRanking = renderUsageRanking(
+      'Agent 成本排行',
+      '当前筛选 · 占比为筛选内合计',
+      groupsFor('agent'),
+      (group) => escapeHtml(group.key),
+    );
     const accountRanking = renderUsageRanking(
       '账号成本排行',
       '当前筛选 · 占比为筛选内合计',
-      groupsByAccount,
+      groupsFor('account'),
       accountLabel,
     );
     const projectLabel = (group) => {
@@ -1029,21 +1061,21 @@
     const projectRanking = renderUsageRanking(
       '项目成本排行',
       '当前筛选 · 按 API 等价金额',
-      usageGroups(filteredAccounts, 'project'),
+      groupsFor('project'),
       projectLabel,
     );
-    // 中文注释：两个排行并排两列；只有一个有数据时（例如全是未定价模型）
-    // 让剩下那个占满整行，避免半张空栏。
-    const rankingBlocks = [accountRanking, projectRanking].filter(Boolean);
+    // 根据有价格数据的排行数量选择列数。
+    const rankingBlocks = [agentRanking, accountRanking, projectRanking].filter(Boolean);
+    const rankingLayout = { 1: ' single', 3: ' triple' };
     const rankings = rankingBlocks.length
-      ? `<div class="usage-rankings${rankingBlocks.length === 1 ? ' single' : ''}">${rankingBlocks.join('')}</div>`
+      ? `<div class="usage-rankings${rankingLayout[rankingBlocks.length] || ''}">${rankingBlocks.join('')}</div>`
       : '';
     container.innerHTML = `${renderUsageHeatmap(usage.heatmap)}${renderTrend(usage.daily)}
       <div class="usage-tabs">${tabs}<span class="usage-tabs-divider" aria-hidden="true"></span>${dimensionTabs}</div>
       ${filterControls}${summary}${rankings}<div class="usage-note">${indexingNote}${escapeHtml(note)} 统计维度：${escapeHtml(usageDimensionLabels[selectedUsageDimension] || '按账号')} · 时间范围：${escapeHtml(formatTime(period.start_at))} 至 ${escapeHtml(formatTime(period.end_at))} · credits：${escapeHtml(formatCredits(totalCredits))}</div>${renderKimiReconciliation(periods)}${renderCommandCodeReconciliation(periods)}
       <div class="table-wrap usage-table"><table>
         <thead>${dimensionHeaders[selectedUsageDimension] || dimensionHeaders.account}</thead>
-        <tbody>${rows || '<tr><td colspan="11" class="empty-state">这个时间范围没有匹配的账号、模型或项目</td></tr>'}</tbody>
+        <tbody>${rows || '<tr><td colspan="11" class="empty-state">这个时间范围没有匹配的用量记录</td></tr>'}</tbody>
         ${totalsRow}
       </table></div>`;
     container.querySelectorAll('[data-usage-period]').forEach((button) => {
@@ -1075,9 +1107,16 @@
         renderUsage(state);
       });
     });
+    const agentFilter = document.getElementById('usage-agent-filter');
     const accountFilter = document.getElementById('usage-account-filter');
     const modelFilter = document.getElementById('usage-model-filter');
     const projectFilter = document.getElementById('usage-project-filter');
+    if (agentFilter) {
+      agentFilter.addEventListener('change', () => {
+        selectedUsageAgent = agentFilter.value;
+        renderUsage(state);
+      });
+    }
     if (accountFilter) {
       accountFilter.addEventListener('change', () => {
         selectedUsageAccount = accountFilter.value;

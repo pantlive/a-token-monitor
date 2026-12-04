@@ -218,6 +218,7 @@
     /* 中文注释：账号 / 项目成本排行并排两列；只有一个有数据时占满整行。 */
     .usage-rankings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
     .usage-rankings.single { grid-template-columns: minmax(0, 1fr); }
+    .usage-rankings.triple { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .usage-rankings .usage-top-projects { margin: 0; min-width: 0; }
     .usage-trend-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; color: var(--muted-strong); font-size: 12px; font-weight: 650; }
     .trend-chart { display: flex; align-items: flex-end; gap: 2px; height: 72px; }

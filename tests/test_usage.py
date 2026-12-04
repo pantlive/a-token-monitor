@@ -24,6 +24,7 @@ from a_token_monitor.usage import (
     _estimate_usage,
     _lookup_pricing,
     _UsageIndexStore,
+    _UsageSource,
     search_since_days,
 )
 
@@ -2055,6 +2056,79 @@ class UsageAccountGroupingTests(unittest.TestCase):
         # 累计快照产生的增量：personal 1k + 2k，work 5k。
         self.assertEqual(accounts["account-personal"]["total_tokens"], 3_000)
         self.assertEqual(accounts["account-work"]["total_tokens"], 5_000)
+
+    def test_period_splits_shared_account_usage_by_agent(self) -> None:
+        now = _timestamp("2026-08-27T12:00:00Z")
+        codex = Path("/synthetic/codex.jsonl")
+        dsh = Path("/synthetic/dsh.jsonl")
+        sources = {
+            codex: _UsageSource(
+                "codex", "shared-account", None, "/workspace/shared", "codex",
+            ),
+            dsh: _UsageSource(
+                "dsh", "shared-account", None, "/workspace/shared", "dsh",
+            ),
+        }
+        # 同账号、同项目、同模型的用量也必须按来源拆开。
+        deltas = {
+            codex: (
+                UsageDelta(
+                    now - 300, "gpt-5.6-luna",
+                    TokenUsage(input_tokens=10_000, total_tokens=10_000),
+                ),
+            ),
+            dsh: (
+                UsageDelta(
+                    now - 200, "gpt-5.6-luna",
+                    TokenUsage(input_tokens=20_000, total_tokens=20_000),
+                ),
+                UsageDelta(
+                    now - 100,
+                    "gpt-5.6-sol",
+                    TokenUsage(input_tokens=30_000, total_tokens=30_000),
+                    project="/workspace/extra",
+                ),
+            ),
+        }
+        with closing(UsageAggregator()) as aggregator:
+            period = aggregator._build_period(
+                "seven_days", "近 7 天", "seven_days", now, sources, deltas, {},
+            )
+
+        account, = period["accounts"]
+        agents = account["agents"]
+        self.assertEqual(account["account"], "shared-account")
+        self.assertEqual(account["total_tokens"], 60_000)
+        self.assertEqual(
+            [(agent["product"], agent["product_label"]) for agent in agents],
+            [("codex", "Codex CLI"), ("dsh", "DeepSeek Harness")],
+        )
+        self.assertEqual([agent["total_tokens"] for agent in agents], [10_000, 50_000])
+        self.assertGreater(account["estimated_cost_usd"], 0)
+        self.assertAlmostEqual(
+            sum(agent["estimated_cost_usd"] for agent in agents),
+            account["estimated_cost_usd"],
+        )
+        self.assertEqual(
+            [
+                [
+                    (
+                        project["project"],
+                        project["total_tokens"],
+                        project["models"][0]["model"],
+                    )
+                    for project in agent["projects"]
+                ]
+                for agent in agents
+            ],
+            [
+                [("/workspace/shared", 10_000, "gpt-5.6-luna")],
+                [
+                    ("/workspace/extra", 30_000, "gpt-5.6-sol"),
+                    ("/workspace/shared", 20_000, "gpt-5.6-luna"),
+                ],
+            ],
+        )
 
     def test_groups_by_account(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

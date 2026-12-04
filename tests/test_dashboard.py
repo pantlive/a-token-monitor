@@ -3743,15 +3743,15 @@ class FaviconTests(unittest.TestCase):
         self.assertIn(".usage-models-toggle { justify-self: start;", page)
 
     def test_cost_rankings_share_one_row(self) -> None:
-        """账号成本排行与项目成本排行并排两列，窄屏堆叠，没数据时整块不渲染。"""
+        """成本排行按有效榜单数并排，窄屏堆叠。"""
 
         page = _DASHBOARD_HTML
         self.assertIn(
-            "const rankingBlocks = [accountRanking, projectRanking].filter(Boolean);",
+            "const rankingBlocks = [agentRanking, accountRanking, projectRanking].filter(Boolean);",
             page,
         )
         self.assertIn(
-            """`<div class="usage-rankings${rankingBlocks.length === 1 ? ' single' : ''}">${rankingBlocks.join('')}</div>`""",
+            """`<div class="usage-rankings${rankingLayout[rankingBlocks.length] || ''}">${rankingBlocks.join('')}</div>`""",
             page,
         )
         self.assertIn(
@@ -3759,10 +3759,11 @@ class FaviconTests(unittest.TestCase):
             page,
         )
         self.assertIn(".usage-rankings.single { grid-template-columns: minmax(0, 1fr); }", page)
+        self.assertIn(".usage-rankings.triple { grid-template-columns: repeat(3, minmax(0, 1fr)); }", page)
         self.assertIn(".usage-rankings .usage-top-projects { margin: 0; min-width: 0; }", page)
         self.assertIsNotNone(
             re.search(
-                r"@media \(max-width: 900px\) \{\n      \.usage-rankings \{ grid-template-columns: minmax\(0, 1fr\); \}",
+                r"@media \(max-width: 900px\) \{\n      \.usage-rankings, \.usage-rankings\.triple \{ grid-template-columns: minmax\(0, 1fr\); \}",
                 page,
             )
         )
@@ -4169,6 +4170,14 @@ class UsageSearchDashboardTests(unittest.TestCase):
         self.assertIn('id="usage-account-filter"', html)
         self.assertIn("账号成本排行", html)
         self.assertIn("匹配账号", html)
+
+    def test_usage_section_supports_agent_dimension(self) -> None:
+        """用量页提供 Agent 维度、筛选和排行。"""
+
+        self.assertIn("['agent', '按 Agent']", _DASHBOARD_HTML)
+        self.assertIn('id="usage-agent-filter"', _DASHBOARD_HTML)
+        self.assertIn("Agent 成本排行", _DASHBOARD_HTML)
+        self.assertIn("selectedUsageAgent", _DASHBOARD_HTML)
 
 
 class HousekeepingDashboardTests(unittest.TestCase):

@@ -6,7 +6,7 @@
       .kpi-grid { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
     }
     @media (max-width: 900px) {
-      .usage-rankings { grid-template-columns: minmax(0, 1fr); }
+      .usage-rankings, .usage-rankings.triple { grid-template-columns: minmax(0, 1fr); }
       .app-shell { display: block; }
       .sidebar { position: static; width: auto; height: auto; padding: 14px 16px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
       .sidebar-brand { padding: 0 4px 14px; }
