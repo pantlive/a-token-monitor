@@ -347,7 +347,7 @@
   let latestInsightsState = null;
   let insightsPollTimer = 0;
   let insightsPollSuspended = false;
-  let insightsPeriodDays = '';
+  let insightsPeriodDays = 'today';
   let quotaComparePeriod = '5h';
   let lastQuotaComparePayload = null;
   let quotaResizeTimer = 0;
