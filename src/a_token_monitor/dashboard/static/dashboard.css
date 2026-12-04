@@ -112,6 +112,8 @@
     .quota-row.absent .quota-bar > span { width: 0 !important; }
     .quota-bar { margin: 0; }
     .quota-badge { padding: 1px 6px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font-size: 10px; font-weight: 600; white-space: nowrap; }
+    .quota-badge.warn { border-color: var(--yellow-border); color: var(--yellow-text); background: var(--yellow-soft); }
+    .quota-badge.danger { border-color: var(--red-border); color: var(--red-text); background: var(--red-soft); }
     /* 中文注释：今日新增段叠加在原有绿/黄/红底色上，统一用蓝色区分「今天消耗」；
        右端保留圆角，左端与基线位置对齐。 */
     .quota-bar > .today { position: absolute; top: 0; bottom: 0; border-radius: 0 99px 99px 0; background: var(--blue); }

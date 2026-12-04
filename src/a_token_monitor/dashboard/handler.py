@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Lock
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from .. import __version__
@@ -31,13 +31,22 @@ from ..providers import ProviderHomes, clear_quota_caches, home_keys
 from ..redact.control import RedactControlError, RedactController
 from ..registry import RegistryError
 from ..provider_quota_baseline import ProviderQuotaBaselineStore
-from ..quota_compare import _prepare_accounts, build_quota_compare
+from ..quota_compare import _account_key, _prepare_accounts, build_quota_compare
 from ..quota_cycles import QuotaCycleError, QuotaCycleStore, normalize_period
 from ..subscription_pricing import (
     SubscriptionPriceError,
     save_override,
     snapshot as subscription_snapshot,
 )
+from ..banked_resets import (
+    BankedResetError,
+    add_reset as add_banked_reset,
+    load_entries as load_banked_resets,
+    remove_reset as remove_banked_reset,
+    snapshot as banked_resets_snapshot,
+    summarize as summarize_banked_resets,
+)
+from ..local_time import to_local
 from ..retention import HistoryDataManager, RetentionController, RetentionError
 from ..scan_dirs import PROVIDER_SPECS, ScanDirsController, ScanDirsError
 from ..speed import SpeedTracker
@@ -245,11 +254,36 @@ class _DashboardContext:
             state["update"] = (
                 self.updates.snapshot() if self.updates is not None else None
             )
+            self._attach_banked_resets(state)
             # 中文注释：TTL 从构建完成后计算，慢查询也不会使排队请求重复扫描。
             self.state_cache.update(
                 revision=revision, expires=time.monotonic() + 2, payload=state
             )
             return state
+
+    def _attach_banked_resets(self, state: dict[str, Any]) -> None:
+        """给每个账号挂上重置卡摘要；读取失败只记日志，不影响整个状态。"""
+
+        if self.state_dir is None:
+            return
+        accounts = state.get("accounts")
+        if not isinstance(accounts, list):
+            return
+        try:
+            entries = load_banked_resets(self.state_dir)
+        except BankedResetError:
+            self.logger.exception("读取重置卡摘要失败")
+            return
+        today = to_local(time.time()).date()
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            product = str(account.get("product") or "codex")
+            account_key = _account_key(account)
+            if not account_key:
+                continue
+            items = entries.get((product, account_key), [])
+            account["banked_resets"] = summarize_banked_resets(items, today)
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
@@ -284,6 +318,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/insights": "_get_insights",
         "/api/quota-compare": "_get_quota_compare",
         "/api/subscription-prices": "_get_subscription_prices",
+        "/api/banked-resets": "_get_banked_resets",
         "/api/update": "_get_update",
         "/api/packages": "_get_packages",
         "/api/redact": "_get_redact",
@@ -304,6 +339,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/insights": "_head_insights",
         "/api/quota-compare": "_head_quota_compare",
         "/api/subscription-prices": "_head_subscription_prices",
+        "/api/banked-resets": "_head_banked_resets",
         "/api/update": "_head_update",
         "/api/packages": "_head_packages",
         "/api/redact": "_head_redact",
@@ -317,6 +353,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/packages": "_post_packages",
         "/api/redact": "_post_redact",
         "/api/subscription-prices": "_post_subscription_prices",
+        "/api/banked-resets": "_post_banked_resets",
     }
 
     def do_GET(self) -> None:
@@ -1000,6 +1037,130 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(status=200, payload={"ok": True, **payload})
 
+    def _reset_accounts(self) -> list[dict[str, object]]:
+        """从当前面板状态抽出全部账号，供重置卡表单使用（不限于三家订阅产品）。"""
+
+        ctx = self.context
+        try:
+            state = ctx.state_payload(force=False)
+        except Exception:
+            ctx.logger.exception("读取重置卡账号失败")
+            return []
+        accounts = state.get("accounts") if isinstance(state, dict) else None
+        if not isinstance(accounts, list):
+            return []
+        rows: list[dict[str, object]] = []
+        for item in accounts:
+            if not isinstance(item, Mapping):
+                continue
+            product = item.get("product")
+            if not isinstance(product, str) or not product.strip():
+                product = "codex"
+            account_key = _account_key(item)
+            if not account_key:
+                continue
+            display = item.get("name") or item.get("display_name") or account_key
+            rows.append(
+                {
+                    "product": product.strip(),
+                    "account_key": account_key,
+                    "display_name": str(display),
+                }
+            )
+        return rows
+
+    def _get_banked_resets(self) -> None:
+        """GET /api/banked-resets：按账号列出已录入的重置卡和是否可写。"""
+
+        ctx = self.context
+        try:
+            payload = banked_resets_snapshot(
+                ctx.state_dir,
+                self._reset_accounts() if ctx.state_dir is not None else [],
+                writable=ctx.writes_enabled,
+            )
+        except BankedResetError as error:
+            self._send_json(
+                status=503,
+                payload={
+                    "error": "banked_resets_unavailable",
+                    "message": str(error),
+                },
+            )
+            return
+        self._send_json(status=200, payload=payload)
+
+    def _head_banked_resets(self) -> None:
+        """HEAD /api/banked-resets：只回响应头，不读账号状态。"""
+
+        self._send_json(
+            status=200,
+            payload={
+                "available": self.context.state_dir is not None,
+                "accounts": [],
+            },
+            include_body=False,
+        )
+
+    def _post_banked_resets(self) -> None:
+        """POST /api/banked-resets：按账号新增或删除一张重置卡。"""
+
+        ctx = self.context
+        if ctx.state_dir is None:
+            self._send_json(
+                status=503,
+                payload={
+                    "error": "banked_resets_unavailable",
+                    "message": "该运行模式没有状态目录，不能保存重置卡",
+                },
+            )
+            return
+        if not ctx.writes_enabled:
+            self._send_json(
+                status=403,
+                payload={
+                    "error": "read_only",
+                    "message": "Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。",
+                },
+            )
+            return
+        try:
+            body = self._read_json_body()
+            action = str(body.get("action") or "")
+            product = str(body.get("product") or "")
+            account_key = str(body.get("account_key") or "")
+            if action == "add":
+                add_banked_reset(
+                    ctx.state_dir,
+                    product=product,
+                    account_key=account_key,
+                    expires_at=str(body.get("expires_at") or ""),
+                    note=body.get("note"),
+                )
+            elif action == "remove":
+                remove_banked_reset(
+                    ctx.state_dir,
+                    product=product,
+                    account_key=account_key,
+                    reset_id=str(body.get("id") or ""),
+                )
+            else:
+                raise BankedResetError(f"不支持的操作: {action}")
+            payload = banked_resets_snapshot(
+                ctx.state_dir,
+                self._reset_accounts(),
+                writable=True,
+            )
+        except BankedResetError as error:
+            self._send_json(
+                status=400,
+                payload={
+                    "error": "invalid_banked_reset",
+                    "message": str(error),
+                },
+            )
+            return
+        self._send_json(status=200, payload={"ok": True, **payload})
 
     def _head_alerts(self) -> None:
         """HEAD /api/alerts：只回响应头，不做实际查询。"""

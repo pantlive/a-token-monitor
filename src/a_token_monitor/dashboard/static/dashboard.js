@@ -740,6 +740,21 @@
         link: '查看会话'
       });
     });
+    const configuredAccounts = (latestState && Array.isArray(latestState.accounts)) ? latestState.accounts : [];
+    configuredAccounts.forEach((account) => {
+      const reset = account && account.banked_resets;
+      if (!reset || (reset.level !== 'warn' && reset.level !== 'expired')) return;
+      const name = account.name || account.account_id || '账号';
+      alerts.push({
+        level: reset.level === 'expired' ? 'danger' : 'warn',
+        title: reset.level === 'expired'
+          ? `${name} 的重置卡已过期`
+          : `${name} 的重置卡即将过期`,
+        detail: reset.nearest_expires_at ? `最近一张 ${reset.nearest_expires_at} 过期 · 共 ${reset.count} 张` : '',
+        href: '/#account-list',
+        link: '查看账号'
+      });
+    });
     if (alerts.length === 0) {
       container.innerHTML = '';
       return;
@@ -2560,15 +2575,31 @@
       const activeCount = accountCounts.active ?? accountSessions.length;
       const accountSource = accountQuotas.map((quota) => quota.source).filter((source) => source).join(' · ');
       const speedNoteText = speedNote(account.speed);
+      const bankedReset = account.banked_resets;
+      const bankedResetExpiry = bankedReset && bankedReset.nearest_expires_at
+        ? bankedReset.nearest_expires_at.replace(/^\d{4}-0?(\d{1,2})-0?(\d{1,2})$/, '$1-$2')
+        : '';
+      const bankedResetText = bankedReset && bankedReset.count
+        ? `重置卡 ${bankedReset.count} 张${bankedResetExpiry ? ` · 最近 ${bankedResetExpiry} 过期` : ''}`
+        : '';
+      const bankedResetBadgeClass = bankedReset && (bankedReset.level === 'warn' || bankedReset.level === 'expired')
+        ? ` quota-badge ${bankedReset.level === 'expired' ? 'danger' : 'warn'}`
+        : '';
+      const bankedResetMeta = bankedResetText
+        ? ` · <span class="${bankedResetBadgeClass.trim() || 'muted'}">${escapeHtml(bankedResetText)}</span>`
+        : '';
       return `<article class="account-block">
         <div class="account-heading">
-          <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono">${escapeHtml(accountId)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}</div></div></div>
+          <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono">${escapeHtml(accountId)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}${bankedResetMeta}</div></div></div>
           <div class="account-side">
             <div class="account-actions">${speedBadge(account.speed)}${accountRefreshButton()}</div>
             <span class="account-speed-note" title="${escapeHtml(speedNoteText)}">${escapeHtml(speedNoteText)}</span>
             <span class="account-activity">${escapeHtml(activeCount)} 个活动</span>
           </div>
         </div>
+        ${bankedReset && (bankedReset.level === 'warn' || bankedReset.level === 'expired')
+          ? `<div class="alert-banner ${bankedReset.level === 'expired' ? 'danger' : 'warn'}">${bankedReset.level === 'expired' ? '重置卡已过期' : '重置卡即将过期'}：最近一张 ${escapeHtml(bankedReset.nearest_expires_at || '')} 过期，共 ${escapeHtml(bankedReset.count)} 张，请在设置页处理。</div>`
+          : ''}
         <div class="account-subtitle"><span>额度窗口 ${quotaStaleBadge(accountQuotas)}</span><span class="muted">${accountQuotas.length} 个窗口</span></div>
         <div class="quota-rows-block">${renderQuotaRows(accountQuotas)}</div>
         <div class="account-subtitle"><span>活动会话</span><span class="muted">${activeCount} 个活动</span></div>
