@@ -1,4 +1,4 @@
-"""按账号、模型、项目和时间桶累计用量与成本的中间结构。"""
+"""按账号、Agent、模型、项目和时间桶累计用量与成本的中间结构。"""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ class _ModelCost:
 
 @dataclass
 class _UsageAggregate:
-    """一个账号或模型的可变汇总。"""
+    """一个账号、Agent 或项目的可变汇总。"""
 
     usage: TokenUsage = field(default_factory=TokenUsage)
     profiles: set[str] = field(default_factory=set)
@@ -92,6 +92,7 @@ class _UsageAggregate:
     models: dict[str, TokenUsage] = field(default_factory=dict)
     model_costs: dict[str, _ModelCost] = field(default_factory=dict)
     projects: dict[str, "_UsageAggregate"] = field(default_factory=dict)
+    agents: dict[str, "_UsageAggregate"] = field(default_factory=dict)
 
     def add(
         self,
@@ -101,19 +102,40 @@ class _UsageAggregate:
     ) -> None:
         """合并一次 JSONL 增量。"""
 
-        self._add_totals(source, delta, estimate)
+        # 同一笔请求在各层共用一次估价，保留请求级缓存和长上下文计价。
+        if estimate is None:
+            estimate = _estimate_usage(
+                delta.billing_usage or delta.usage, delta.model, delta.timestamp,
+            )
         project = delta.project or source.project or _UNKNOWN_PROJECT
-        project_aggregate = self.projects.setdefault(
-            project,
-            _UsageAggregate(),
-        )
+        self._add_project_totals(source, delta, estimate, project)
+
+        product = source.product or "unknown"
+        agent = self.agents.get(product)
+        if agent is None:
+            agent = self.agents[product] = _UsageAggregate()
+        agent._add_project_totals(source, delta, estimate, project)
+
+    def _add_project_totals(
+        self,
+        source: _UsageSource,
+        delta: UsageDelta,
+        estimate: Mapping[str, Any],
+        project: str,
+    ) -> None:
+        """更新当前层级和所属项目，不创建 Agent 子层。"""
+
+        self._add_totals(source, delta, estimate)
+        project_aggregate = self.projects.get(project)
+        if project_aggregate is None:
+            project_aggregate = self.projects[project] = _UsageAggregate()
         project_aggregate._add_totals(source, delta, estimate)
 
     def _add_totals(
         self,
         source: _UsageSource,
         delta: UsageDelta,
-        estimate: Mapping[str, Any] | None = None,
+        estimate: Mapping[str, Any],
     ) -> None:
         """只更新当前层级的 token 和模型统计，不递归创建项目。"""
 
@@ -124,11 +146,7 @@ class _UsageAggregate:
         previous = self.models.get(delta.model, TokenUsage())
         self.models[delta.model] = previous.add(delta.usage)
         cost = self.model_costs.setdefault(delta.model, _ModelCost())
-        cost.add(
-            estimate
-            if estimate is not None
-            else _estimate_usage(delta.billing_usage or delta.usage, delta.model, delta.timestamp)
-        )
+        cost.add(estimate)
 
 
 @dataclass
@@ -266,14 +284,6 @@ def _aggregate_to_dict(
 ) -> dict[str, Any]:
     """把内部汇总转换成不包含原始 JSONL 的 API 数据。"""
 
-    totals = _usage_totals_to_dict(aggregate)
-    projects = [
-        {
-            "project": project,
-            **_usage_totals_to_dict(project_aggregate),
-        }
-        for project, project_aggregate in sorted(aggregate.projects.items())
-    ]
     return {
         "account": account_name,
         "account_id": account_id,
@@ -281,13 +291,33 @@ def _aggregate_to_dict(
         # 中文注释：账号口径沿用「真实账号 ID 优先」，这里只标注产品来源，
         # 供面板显示 Codex / Grok / Kimi 等标签，不参与归组。
         "products": sorted({product_label(item) for item in aggregate.products}),
-        **totals,
-        "projects": projects,
+        **_usage_totals_to_dict(aggregate),
+        "projects": _usage_projects_to_list(aggregate),
+        "agents": [
+            {
+                "product": product,
+                "product_label": (
+                    "未知 Agent" if product == "unknown" else product_label(product)
+                ),
+                **_usage_totals_to_dict(agent),
+                "projects": _usage_projects_to_list(agent),
+            }
+            for product, agent in sorted(aggregate.agents.items())
+        ],
     }
 
 
+def _usage_projects_to_list(aggregate: _UsageAggregate) -> list[dict[str, Any]]:
+    """账号和 Agent 共用项目字段及排序规则。"""
+
+    return [
+        {"project": project, **_usage_totals_to_dict(project_aggregate)}
+        for project, project_aggregate in sorted(aggregate.projects.items())
+    ]
+
+
 def _usage_totals_to_dict(aggregate: _UsageAggregate) -> dict[str, Any]:
-    """把一个账号或项目层级的 token、模型和费用转换成 API 数据。"""
+    """把当前层级的 token、模型和费用转换成 API 数据。"""
 
     model_items: list[dict[str, Any]] = []
     total_credits = 0.0
