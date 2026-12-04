@@ -496,6 +496,90 @@ class GrokQuotaTests(unittest.TestCase):
         self.assertEqual(window.used_percent, 67.0)
         self.assertEqual(snapshot.source, "grok-billing-api")
 
+    def test_missing_usage_fields_with_current_period_reads_as_zero(self) -> None:
+        """周期刚重置、接口省略用量字段时按已用 0% 处理。"""
+
+        payload = {
+            "config": {
+                "onDemandUsed": {"val": 0},
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-08-21T02:14:01+00:00",
+                    "end": "2026-08-28T02:14:01+00:00",
+                },
+                "billingPeriodStart": "2026-08-21T02:14:01+00:00",
+                "billingPeriodEnd": "2026-08-28T02:14:01+00:00",
+            },
+            "subscriptionTier": "SuperGrok",
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            grok_home = Path(temporary_directory) / ".grok"
+            _write_grok_auth(grok_home)
+            snapshot = read_grok_quota(
+                grok_home,
+                http_get_json=lambda url, headers, timeout: (200, payload),
+            )
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot.source, "grok-billing-api")
+        window = snapshot.window("grok", "weekly")
+        assert window is not None
+        self.assertEqual(window.used_percent, 0.0)
+        self.assertEqual(window.window_minutes, 10_080.0)
+        self.assertEqual(window.resets_at, _timestamp("2026-08-28T02:14:01+00:00"))
+
+    def test_missing_usage_uses_billing_period_end(self) -> None:
+        """没有 currentPeriod 时用外层 billingPeriodEnd 当重置时间。"""
+
+        payload = {
+            "config": {
+                "onDemandUsed": {"val": 0},
+                "billingPeriodStart": "2026-08-21T02:14:01+00:00",
+                "billingPeriodEnd": "2026-08-28T02:14:01+00:00",
+            },
+            "billingPeriodEnd": "2026-08-28T02:14:01+00:00",
+            "subscriptionTier": "SuperGrok",
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            grok_home = Path(temporary_directory) / ".grok"
+            _write_grok_auth(grok_home)
+            snapshot = read_grok_quota(
+                grok_home,
+                http_get_json=lambda url, headers, timeout: (200, payload),
+            )
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot.source, "grok-billing-api")
+        window = snapshot.window("grok", "weekly")
+        assert window is not None
+        self.assertEqual(window.used_percent, 0.0)
+        self.assertEqual(window.resets_at, _timestamp("2026-08-28T02:14:01+00:00"))
+
+    def test_missing_usage_and_period_falls_back_to_log(self) -> None:
+        """既没有用量字段也没有周期时不能凭空编 0%，要退回日志。"""
+
+        payload = {
+            "config": {"onDemandUsed": {"val": 0}},
+            "subscriptionTier": "SuperGrok",
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            grok_home = Path(temporary_directory) / ".grok"
+            _write_grok_auth(grok_home)
+            _write_billing_log(grok_home, used_percent=42.5)
+            snapshot = read_grok_quota(
+                grok_home,
+                http_get_json=lambda url, headers, timeout: (200, payload),
+            )
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot.source, "grok-unified-log")
+        window = snapshot.window("grok", "weekly")
+        assert window is not None
+        self.assertEqual(window.used_percent, 42.5)
+
     def test_real_http_layer_results_are_cached_until_cleared(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             grok_home = Path(temporary_directory) / ".grok"
