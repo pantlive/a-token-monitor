@@ -457,6 +457,56 @@ class UsageAggregatorTests(unittest.TestCase):
         self.assertIsNotNone(_lookup_pricing("gpt-6.1-sol-2026-09-29"))
         self.assertIsNotNone(_lookup_pricing("GPT-6-Luna"))
 
+    def test_applies_gpt_6_2_api_pricing(self) -> None:
+        """GPT-6.2 的 sol / astra 也要能算出 API 等价金额。"""
+
+        small = TokenUsage(
+            input_tokens=100_000,
+            cached_input_tokens=20_000,
+            output_tokens=5_000,
+            total_tokens=105_000,
+        )
+        # 官方单价（每百万 token）：sol $2/$0.1/$10，astra $8/$0.4/$40。
+        # sol：uncached 80k×2 + cached 20k×0.1 + output 5k×10 = 0.16+0.002+0.05
+        self.assertAlmostEqual(
+            _estimate_usage(small, "gpt-6.2-sol")["estimated_cost_usd"],
+            0.212,
+        )
+        # astra：0.64+0.008+0.2
+        self.assertAlmostEqual(
+            _estimate_usage(small, "gpt-6.2-astra")["estimated_cost_usd"],
+            0.848,
+        )
+        self.assertTrue(
+            _estimate_usage(small, "gpt-6.2-sol")["api_pricing_known"],
+        )
+        self.assertTrue(
+            _estimate_usage(small, "gpt-6.2-astra")["api_pricing_known"],
+        )
+        # 长上下文规则沿用 GPT-6 系列：>272K 输入时输入与缓存 2x、输出 1.5x。
+        long_usage = TokenUsage(
+            input_tokens=300_000,
+            cached_input_tokens=20_000,
+            output_tokens=5_000,
+            total_tokens=305_000,
+        )
+        # sol：uncached 280k×2×2 + cached 20k×0.1×2 + output 5k×10×1.5
+        self.assertAlmostEqual(
+            _estimate_usage(long_usage, "gpt-6.2-sol")["estimated_cost_usd"],
+            1.199,
+        )
+        # astra：280k×8×2 + 20k×0.4×2 + 5k×40×1.5
+        self.assertAlmostEqual(
+            _estimate_usage(long_usage, "gpt-6.2-astra")["estimated_cost_usd"],
+            4.796,
+        )
+        # 快照后缀、聚合商前缀与大小写都要能命中同一份价格。
+        self.assertIsNotNone(_lookup_pricing("gpt-6.2-sol-2026-10-01"))
+        self.assertIsNotNone(_lookup_pricing("gpt-6.2-astra-2026-10-01"))
+        self.assertIsNotNone(_lookup_pricing("openai/gpt-6.2-astra"))
+        self.assertIsNotNone(_lookup_pricing("openai/gpt-6.2-sol"))
+        self.assertIsNotNone(_lookup_pricing("GPT-6.2-SOL"))
+
     def test_applies_glm_and_step_api_pricing(self) -> None:
         """GLM-5.3 系列与阶跃 Step-5-Preview 也要能算出 API 等价金额。"""
 
