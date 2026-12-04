@@ -6607,5 +6607,185 @@ class PromptSearchDashboardTests(unittest.TestCase):
                 server.close()
 
 
+class BankedResetDashboardTests(unittest.TestCase):
+    """重置卡 GET/POST 接口和 state 挂载的测试。"""
+
+    def _empty_homes(self) -> dict[str, tuple[Path, ...]]:
+        return {
+            "grok": (),
+            "kimi": (),
+            "dsh": (),
+            "commandcode": (),
+            "claude": (),
+            "opencode": (),
+            "cursor": (),
+            "gemini": (),
+            "qwen": (),
+            "aider": (),
+        }
+
+    @staticmethod
+    def _post(url: str, payload: object):
+        request = Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return urlopen(request, timeout=5)
+
+    def test_get_and_post_endpoints_work(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "monitor")
+            registry.save_quota(
+                QuotaSnapshot(
+                    observed_at=100,
+                    plan_type="plus",
+                    source="app-server",
+                    windows=(
+                        QuotaWindow(
+                            limit_id="codex",
+                            name="primary",
+                            used_percent=10,
+                            window_minutes=300,
+                            resets_at=200,
+                        ),
+                    ),
+                )
+            )
+            server = DashboardServer(
+                registry=registry,
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/banked-resets", timeout=5) as response:
+                    payload = json.load(response)
+                self.assertTrue(payload["available"])
+                self.assertTrue(payload["writable"])
+                self.assertEqual(len(payload["accounts"]), 1)
+                account = payload["accounts"][0]
+                self.assertEqual(account["items"], [])
+
+                with self._post(
+                    f"{base_url}/api/banked-resets",
+                    {
+                        "action": "add",
+                        "product": account["product"],
+                        "account_key": account["account_key"],
+                        "expires_at": "2026-12-10",
+                        "note": "测试重置卡",
+                    },
+                ) as response:
+                    added = json.load(response)
+                self.assertTrue(added["ok"])
+                item = added["accounts"][0]["items"][0]
+                self.assertEqual(item["expires_at"], "2026-12-10")
+                self.assertEqual(item["note"], "测试重置卡")
+
+                with urlopen(f"{base_url}/api/state?refresh=1", timeout=5) as response:
+                    state = json.load(response)
+                state_account = state["accounts"][0]
+                self.assertIn("banked_resets", state_account)
+                self.assertEqual(state_account["banked_resets"]["count"], 1)
+
+                with self._post(
+                    f"{base_url}/api/banked-resets",
+                    {
+                        "action": "remove",
+                        "product": account["product"],
+                        "account_key": account["account_key"],
+                        "id": item["id"],
+                    },
+                ) as response:
+                    removed = json.load(response)
+                self.assertTrue(removed["ok"])
+                self.assertEqual(removed["accounts"][0]["items"], [])
+
+                head = Request(f"{base_url}/api/banked-resets", method="HEAD")
+                with urlopen(head, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"")
+            finally:
+                server.close()
+
+    def test_read_only_mode_rejects_post_with_403(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temporary_directory,
+            mock.patch(
+                "a_token_monitor.dashboard.server.dashboard_writable",
+                return_value=False,
+            ),
+        ):
+            root = Path(temporary_directory)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/banked-resets", timeout=5) as response:
+                    payload = json.load(response)
+                self.assertFalse(payload["writable"])
+                with self.assertRaises(HTTPError) as context:
+                    self._post(
+                        f"{base_url}/api/banked-resets",
+                        {
+                            "action": "add",
+                            "product": "codex",
+                            "account_key": "account-1",
+                            "expires_at": "2026-12-10",
+                        },
+                    )
+                self.assertEqual(context.exception.code, 403)
+            finally:
+                server.close()
+
+    def test_without_state_dir_reports_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/banked-resets", timeout=5) as response:
+                    payload = json.load(response)
+                self.assertFalse(payload["available"])
+                with self.assertRaises(HTTPError) as context:
+                    self._post(
+                        f"{base_url}/api/banked-resets",
+                        {
+                            "action": "add",
+                            "product": "codex",
+                            "account_key": "account-1",
+                            "expires_at": "2026-12-10",
+                        },
+                    )
+                self.assertEqual(context.exception.code, 503)
+            finally:
+                server.close()
+
+    def test_frontend_sources_render_banked_reset_sections(self) -> None:
+        """前端源码里有重置卡的渲染与请求函数（参照账号卡片测试的断言方式）。"""
+
+        page = _DASHBOARD_HTML
+        self.assertIn("account.banked_resets", page)
+        self.assertIn("bankedReset.level", page)
+        settings_page = _SETTINGS_HTML
+        self.assertIn('id="banked-reset-content"', settings_page)
+        self.assertIn('id="banked-resets"', settings_page)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,312 @@
+"""重置卡（Banked Reset）：按账号手动录入已知的额度重置次数，支持过期提醒。
+
+CLI 协议没有暴露这类字段（已核实 Codex/Claude/Grok/Kimi 的本机安装目录都没有
+``banked`` 相关字段），所以重置卡只能由用户在设置页手动录入，再按到期日做
+提醒。存储照搬 ``subscription_pricing.py``：写进状态目录的 ``settings.json``，
+使用独立的键，保留文件里已有的其它键（订阅月费、保留期配置等）。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from datetime import date
+from pathlib import Path
+from typing import Mapping, Sequence
+
+from .retention import SETTINGS_FILENAME, RetentionSettings
+
+
+SETTINGS_KEY = "banked_resets"
+MAX_NOTE_LENGTH = 80
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class BankedResetError(ValueError):
+    """重置卡配置不合法。"""
+
+
+def _settings_path(state_dir: Path) -> Path:
+    return state_dir.expanduser() / SETTINGS_FILENAME
+
+
+def _read_document(path: Path) -> dict[str, object]:
+    try:
+        raw_payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BankedResetError("无法读取重置卡配置") from error
+    if not isinstance(raw_payload, dict):
+        raise BankedResetError("无法读取重置卡配置")
+    return dict(raw_payload)
+
+
+def _write_document(path: Path, document: Mapping[str, object]) -> None:
+    """原子写入并限制为当前用户可读写，保留调用方已经放进 document 的键。"""
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)
+    temporary_path = path.with_suffix(".json.tmp")
+    temporary_path.write_text(f"{payload}\n", encoding="utf-8")
+    temporary_path.chmod(0o600)
+    temporary_path.replace(path)
+    path.chmod(0o600)
+
+
+def _validate_date(expires_at: object) -> str:
+    text = str(expires_at).strip()
+    if not _DATE_RE.match(text):
+        raise BankedResetError("过期日期格式必须是 YYYY-MM-DD")
+    try:
+        date.fromisoformat(text)
+    except ValueError as error:
+        raise BankedResetError("过期日期不合法") from error
+    return text
+
+
+def _validate_note(note: object) -> str:
+    text = "" if note is None else str(note).strip()
+    if len(text) > MAX_NOTE_LENGTH:
+        raise BankedResetError(f"备注最多 {MAX_NOTE_LENGTH} 个字")
+    return text
+
+
+def _account_entries(document: Mapping[str, object]) -> list[dict[str, object]]:
+    raw = document.get(SETTINGS_KEY)
+    if not isinstance(raw, Mapping):
+        return []
+    raw_accounts = raw.get("accounts")
+    if not isinstance(raw_accounts, list):
+        return []
+    entries: list[dict[str, object]] = []
+    for item in raw_accounts:
+        if not isinstance(item, Mapping):
+            continue
+        product = item.get("product")
+        account_key = item.get("account_key")
+        if not isinstance(product, str) or not product.strip():
+            continue
+        if not isinstance(account_key, str) or not account_key.strip():
+            continue
+        raw_items = item.get("items")
+        items: list[dict[str, object]] = []
+        if isinstance(raw_items, list):
+            for entry in raw_items:
+                if not isinstance(entry, Mapping):
+                    continue
+                reset_id = entry.get("id")
+                expires_at = entry.get("expires_at")
+                note = entry.get("note")
+                if not isinstance(reset_id, str) or not reset_id.strip():
+                    continue
+                if not isinstance(expires_at, str):
+                    continue
+                try:
+                    expires_at = _validate_date(expires_at)
+                except BankedResetError:
+                    continue
+                items.append(
+                    {
+                        "id": reset_id.strip(),
+                        "expires_at": expires_at,
+                        "note": str(note).strip() if isinstance(note, str) else "",
+                    }
+                )
+        if not items:
+            continue
+        entries.append(
+            {
+                "product": product.strip(),
+                "account_key": account_key.strip(),
+                "items": items,
+            }
+        )
+    return entries
+
+
+def load_entries(
+    state_dir: Path | None,
+) -> dict[tuple[str, str], list[dict[str, object]]]:
+    """按账号读取重置卡；文件不存在时视为没有数据。"""
+
+    if state_dir is None:
+        return {}
+    document = _read_document(_settings_path(state_dir))
+    found: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for entry in _account_entries(document):
+        found[(str(entry["product"]), str(entry["account_key"]))] = list(
+            entry["items"]
+        )
+    return found
+
+
+def add_reset(
+    state_dir: Path,
+    *,
+    product: str,
+    account_key: str,
+    expires_at: str,
+    note: str | None = None,
+) -> dict[str, object]:
+    """新增一张重置卡，返回保存后的记录。"""
+
+    product_value = str(product).strip()
+    key = str(account_key).strip()
+    if not product_value:
+        raise BankedResetError("产品不能为空")
+    if not key:
+        raise BankedResetError("账号不能为空")
+    expires_value = _validate_date(expires_at)
+    note_value = _validate_note(note)
+    path = _settings_path(state_dir)
+    document = _read_document(path)
+    if "schema_version" not in document:
+        document["schema_version"] = RetentionSettings.SCHEMA_VERSION
+    entries = _account_entries(document)
+    record = {
+        "id": uuid.uuid4().hex,
+        "expires_at": expires_value,
+        "note": note_value,
+    }
+    matched = False
+    for entry in entries:
+        if (entry["product"], entry["account_key"]) == (product_value, key):
+            entry["items"] = list(entry["items"]) + [record]
+            matched = True
+            break
+    if not matched:
+        entries.append(
+            {
+                "product": product_value,
+                "account_key": key,
+                "items": [record],
+            }
+        )
+    entries.sort(key=lambda item: (str(item["product"]), str(item["account_key"])))
+    document[SETTINGS_KEY] = {"accounts": entries}
+    _write_document(path, document)
+    return record
+
+
+def remove_reset(
+    state_dir: Path,
+    *,
+    product: str,
+    account_key: str,
+    reset_id: str,
+) -> None:
+    """删除一张重置卡；该账号没有重置卡时整行也被删除。"""
+
+    product_value = str(product).strip()
+    key = str(account_key).strip()
+    target_id = str(reset_id).strip()
+    if not target_id:
+        raise BankedResetError("重置卡 ID 不能为空")
+    path = _settings_path(state_dir)
+    document = _read_document(path)
+    entries = _account_entries(document)
+    new_entries: list[dict[str, object]] = []
+    for entry in entries:
+        if (entry["product"], entry["account_key"]) == (product_value, key):
+            remaining = [
+                item for item in entry["items"] if item["id"] != target_id
+            ]
+            if remaining:
+                new_entries.append({**entry, "items": remaining})
+        else:
+            new_entries.append(entry)
+    new_entries.sort(key=lambda item: (str(item["product"]), str(item["account_key"])))
+    document[SETTINGS_KEY] = {"accounts": new_entries}
+    _write_document(path, document)
+
+
+def summarize(
+    items: Sequence[Mapping[str, object]],
+    today: date,
+    warn_days: int = 3,
+) -> dict[str, object]:
+    """汇总可用张数、最近过期日、剩余天数和告警级别。
+
+    ``level``：``ok``（正常）、``warn``（``warn_days`` 天内过期，含刚好
+    ``warn_days`` 天的边界）、``expired``（已过期）。
+    """
+
+    count = len(items)
+    if count == 0:
+        return {
+            "count": 0,
+            "nearest_expires_at": None,
+            "days_left": None,
+            "level": "ok",
+        }
+    dates = sorted(date.fromisoformat(str(item["expires_at"])) for item in items)
+    nearest = dates[0]
+    days_left = (nearest - today).days
+    if days_left < 0:
+        level = "expired"
+    elif days_left <= warn_days:
+        level = "warn"
+    else:
+        level = "ok"
+    return {
+        "count": count,
+        "nearest_expires_at": nearest.isoformat(),
+        "days_left": days_left,
+        "level": level,
+    }
+
+
+def snapshot(
+    state_dir: Path | None,
+    accounts: Sequence[Mapping[str, object]],
+    *,
+    writable: bool,
+) -> dict[str, object]:
+    """设置页用的重置卡列表和是否允许写入。"""
+
+    entries = load_entries(state_dir) if state_dir is not None else {}
+    rows: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+    for account in accounts:
+        product = str(account.get("product") or "")
+        account_key = str(account.get("account_key") or "")
+        if not product or not account_key:
+            continue
+        identity = (product, account_key)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        items = entries.get(identity, [])
+        rows.append(
+            {
+                "product": product,
+                "account_key": account_key,
+                "display_name": account.get("display_name") or account_key,
+                "items": items,
+            }
+        )
+    for identity, items in sorted(entries.items()):
+        if identity in seen:
+            continue
+        product, account_key = identity
+        rows.append(
+            {
+                "product": product,
+                "account_key": account_key,
+                "display_name": account_key,
+                "items": items,
+            }
+        )
+    rows.sort(
+        key=lambda item: (
+            str(item["display_name"]).lower(),
+            str(item["account_key"]),
+        )
+    )
+    return {
+        "available": state_dir is not None,
+        "writable": bool(writable and state_dir is not None),
+        "accounts": rows,
+    }
