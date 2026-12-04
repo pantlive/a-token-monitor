@@ -123,6 +123,20 @@ _MODEL_PRICING: dict[str, ModelPricing] = {
         output_usd=10,
         long_context_threshold=272_000,
     ),
+    # 官方文档：$2 / $0.1 / $10；长上下文规则沿用 GPT-6 系列（>272K），官方价格页未列出，未经确认。
+    "gpt-6.2-sol": ModelPricing(
+        input_usd=2,
+        cached_input_usd=0.1,
+        output_usd=10,
+        long_context_threshold=272_000,
+    ),
+    # 官方文档：$8 / $0.4 / $40；长上下文规则沿用 GPT-6 系列（>272K），官方价格页未列出，未经确认。
+    "gpt-6.2-astra": ModelPricing(
+        input_usd=8,
+        cached_input_usd=0.4,
+        output_usd=40,
+        long_context_threshold=272_000,
+    ),
     # 官方文档：$0.1 / $0.01 / $0.5，长上下文加价规则同上。
     "gpt-6-luna": ModelPricing(
         input_usd=0.1,
