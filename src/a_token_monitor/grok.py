@@ -510,6 +510,10 @@ def read_grok_quota(
 ) -> QuotaSnapshot | None:
     """优先从官方 billing 接口读取 Grok 额度，失败时回溯本地日志。
 
+    接口在本周期一次都没用过（用量为 0）时会省略 ``creditUsagePercent`` 与
+    ``productUsage``，只要还带有效的周期（``currentPeriod`` 或
+    ``billingPeriodEnd``）就按已用 0% 处理，重置时间取 ``currentPeriod.end``。
+
     任何网络、凭据或解析问题都不会抛出。使用真实 HTTP 时结果带缓存（成功
     60 秒、失败 15 秒），避免 Dashboard 轮询反复请求接口。token 只用于鉴权，
     不会出现在返回值、日志或异常消息中。不刷新 access token，以免和 Grok CLI
@@ -604,7 +608,11 @@ def _quota_from_unified_log(
     grok_home: Path,
     now: float | None = None,
 ) -> QuotaSnapshot | None:
-    """从 unified.jsonl 向前回溯最近一次 Grok 额度配置。"""
+    """从 unified.jsonl 向前回溯最近一次 Grok 额度配置。
+
+    ``billing: fetched credits config`` 这条日志只有旧版 Grok CLI 会写；新版 CLI
+    不再落盘，只能靠 billing 接口。所以这里只是接口失败时的后备。
+    """
 
     log_path = grok_unified_log(grok_home)
     try:
@@ -637,6 +645,9 @@ def read_grok_billing_snapshots(
     只消费完整行，返回 ``(快照, 下次偏移)``。半行留到文件继续追加后再解析，
     避免把写到一半的日志当成一次采样。``maximum_bytes`` 用来分块回填，
     避免一次把整份历史日志读进内存。
+
+    中文注释：``billing: fetched credits config`` 日志只有旧版 Grok CLI 会写，
+    新版 Grok CLI 不再落盘这条记录，只能靠 billing 接口取额度。
     """
 
     if offset < 0:
@@ -709,6 +720,9 @@ def _latest_billing_event(
     ``handle`` 必须是二进制只读文件。返回 ``(ctx, timestamp)``；找不到或日志
     超出回溯上限时返回 ``(None, None)``。分块边界上的半行会留到下一块拼接，
     不会因为长行恰好跨块而漏掉事件。
+
+    中文注释：``billing: fetched credits config`` 只有旧版 Grok CLI 会写，
+    新版 CLI 不再写这条日志，这个后备在新版上通常读不到东西。
     """
 
     scan_start = max(0, size - _MAX_BILLING_LOOKBACK_BYTES)
@@ -758,7 +772,12 @@ def _quota_from_api(
     payload: Any,
     observed_at: float,
 ) -> QuotaSnapshot | None:
-    """把 billing 接口响应转换成额度窗口，兼容 ``{"config": ...}`` 与直接 config。"""
+    """把 billing 接口响应转换成额度窗口，兼容 ``{"config": ...}`` 与直接 config。
+
+    接口在「本周期用量为 0」时会直接省略 ``creditUsagePercent`` 与
+    ``productUsage``，只留下周期信息。这种情况下按已用 0% 处理，重置时间取
+    ``currentPeriod.end``；没有周期信息时才返回 ``None``，交回日志后备。
+    """
 
     if not isinstance(payload, Mapping):
         return None
@@ -770,6 +789,8 @@ def _quota_from_api(
         subscription_tier=payload.get("subscriptionTier"),
         source="grok-billing-api",
         freshness="live billing api",
+        assume_zero_when_missing=True,
+        fallback_period_end=payload.get("billingPeriodEnd"),
     )
     if snapshot is None:
         return None
@@ -783,7 +804,11 @@ def _quota_from_billing(
     ctx: Mapping[str, Any],
     observed_at: float,
 ) -> QuotaSnapshot | None:
-    """把 Grok credits 日志配置转换成额度窗口。"""
+    """把 Grok credits 日志配置转换成额度窗口。
+
+    旧版 Grok CLI 写的日志一直带 ``creditUsagePercent``，这里不做「缺失即 0」
+    的推断，保持日志后备的原有行为。
+    """
 
     config = ctx.get("config")
     if not isinstance(config, Mapping):
@@ -804,8 +829,19 @@ def _quota_from_config(
     subscription_tier: Any,
     source: str,
     freshness: str,
+    assume_zero_when_missing: bool = False,
+    fallback_period_end: Any = None,
 ) -> QuotaSnapshot | None:
-    """把一份 credits config 转成额度快照；日志与接口共用。"""
+    """把一份 credits config 转成额度快照；日志与接口共用。
+
+    ``assume_zero_when_missing`` 只给接口用：Grok billing 接口在本周期用量为 0
+    时会省略 ``creditUsagePercent`` 与 ``productUsage``，此时按已用 0% 处理，
+    但必须能拿到有效的周期（``currentPeriod.end``、``billingPeriodEnd``），
+    否则宁可返回 ``None`` 退回日志，也不凭空编一个 0%。
+    ``fallback_period_end`` 用于传入外层 payload 的 ``billingPeriodEnd``。
+    缺省为 False 时（日志路径）行为与原来完全一致：不推断 0%，重置时间只认
+    ``currentPeriod.end``。
+    """
 
     used_percent = _number(config.get("creditUsagePercent"))
     if used_percent is None:
@@ -816,6 +852,15 @@ def _quota_from_config(
     if isinstance(period, Mapping):
         period_end = _timestamp(period.get("end"))
         period_type = _text(period.get("type"))
+    if assume_zero_when_missing:
+        # 中文注释：接口路径才做「缺失即 0」的推断。没有 currentPeriod 时依次
+        # 找 config 与外层 payload 的 billingPeriodEnd 当重置时间。
+        if period_end is None:
+            period_end = _timestamp(config.get("billingPeriodEnd"))
+        if period_end is None:
+            period_end = _timestamp(fallback_period_end)
+        if used_percent is None and period_end is not None:
+            used_percent = 0.0
     window_minutes = 10_080.0 if period_type and "WEEKLY" in period_type else None
     plan = _text(subscription_tier) or _text(config.get("subscriptionTier"))
     window = QuotaWindow(
