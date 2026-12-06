@@ -29,6 +29,7 @@ from a_token_monitor.claude import (
     resolve_sidechain_policy,
     subagent_transcripts,
 )
+from a_token_monitor.quota_cycles import QuotaCycleStore
 from a_token_monitor.registry import MultiSessionRegistry
 from a_token_monitor.usage import TokenUsage, UsageAggregator, _estimate_usage, _lookup_pricing
 
@@ -1005,6 +1006,155 @@ class ClaudeQuotaTest(unittest.TestCase):
         assert snapshot is not None
         self.assertEqual(len(snapshot.windows), 1)
         self.assertEqual(snapshot.windows[0].used_percent, 55.5)
+
+    def test_null_five_hour_window_reads_as_zero(self) -> None:
+        """窗口值为 null（本周期没用过）时按已用 0% 处理。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+
+            def fake_get(
+                url: str,
+                headers: Mapping[str, str],
+                timeout: float,
+            ) -> tuple[int, object]:
+                return 200, {
+                    "five_hour": None,
+                    "seven_day": {
+                        "utilization": 40,
+                        "resets_at": "2026-09-28T00:00:00Z",
+                    },
+                }
+
+            snapshot = read_claude_quota(home, now=1000.0, http_get_json=fake_get)
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(len(snapshot.windows), 2)
+        five_hour, weekly = snapshot.windows
+        self.assertEqual(five_hour.used_percent, 0.0)
+        self.assertIsNone(five_hour.resets_at)
+        self.assertEqual(weekly.used_percent, 40.0)
+
+    def test_all_windows_null_still_returns_snapshot(self) -> None:
+        """两个窗口都为 null 时也要有快照，两个窗口都读成 0%。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+
+            def fake_get(
+                url: str,
+                headers: Mapping[str, str],
+                timeout: float,
+            ) -> tuple[int, object]:
+                return 200, {"five_hour": None, "seven_day": None}
+
+            snapshot = read_claude_quota(home, now=1000.0, http_get_json=fake_get)
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot.source, "claude-oauth")
+        self.assertEqual(len(snapshot.windows), 2)
+        for window in snapshot.windows:
+            self.assertEqual(window.used_percent, 0.0)
+            self.assertIsNone(window.resets_at)
+
+    def test_null_utilization_reads_as_zero_and_keeps_reset(self) -> None:
+        """utilization 为 null 时按 0% 处理，resets_at 照常解析。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+
+            def fake_get(
+                url: str,
+                headers: Mapping[str, str],
+                timeout: float,
+            ) -> tuple[int, object]:
+                return 200, {
+                    "five_hour": {
+                        "utilization": None,
+                        "resets_at": "2026-09-24T15:00:00Z",
+                    },
+                }
+
+            snapshot = read_claude_quota(home, now=1000.0, http_get_json=fake_get)
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(len(snapshot.windows), 1)
+        window = snapshot.windows[0]
+        self.assertEqual(window.used_percent, 0.0)
+        self.assertEqual(
+            window.resets_at,
+            datetime(2026, 9, 24, 15, 0, tzinfo=timezone.utc).timestamp(),
+        )
+
+    def test_null_design_window_does_not_create_window(self) -> None:
+        """Claude Design 不是所有订阅都有，null 不做 0% 推断。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+
+            def fake_get(
+                url: str,
+                headers: Mapping[str, str],
+                timeout: float,
+            ) -> tuple[int, object]:
+                return 200, {
+                    "five_hour": {"utilization": 10},
+                    "seven_day_omelette": None,
+                }
+
+            snapshot = read_claude_quota(home, now=1000.0, http_get_json=fake_get)
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(len(snapshot.windows), 1)
+        self.assertEqual(snapshot.windows[0].used_percent, 10.0)
+        self.assertNotIn(
+            "claude-design",
+            {window.limit_id for window in snapshot.windows},
+        )
+
+    def test_non_numeric_utilization_is_not_pushed_to_zero(self) -> None:
+        """utilization 是非法值时不能推成 0%，仍按未知处理。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+
+            def fake_get(
+                url: str,
+                headers: Mapping[str, str],
+                timeout: float,
+            ) -> tuple[int, object]:
+                return 200, {"five_hour": {"utilization": "abc"}}
+
+            snapshot = read_claude_quota(home, now=1000.0, http_get_json=fake_get)
+
+        self.assertIsNone(snapshot)
+
+    def test_zero_window_without_reset_time_does_not_break_cycles(self) -> None:
+        """没有重置时间的 0% 窗口不会被写进额度周期，也不会报错。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+
+            def fake_get(
+                url: str,
+                headers: Mapping[str, str],
+                timeout: float,
+            ) -> tuple[int, object]:
+                return 200, {"five_hour": None, "seven_day": None}
+
+            snapshot = read_claude_quota(home, now=1000.0, http_get_json=fake_get)
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            store = QuotaCycleStore(Path(temporary_directory))
+            closed = store.observe("claude", "account-1", snapshot)
+
+        self.assertEqual(closed, ())
 
     def test_missing_credentials_returns_none_without_http(self) -> None:
         """没有凭据文件时直接返回 None，不发起请求。"""

@@ -1236,14 +1236,49 @@ def _parse_claude_usage(
     observed_at: float,
     plan_type: str | None = None,
 ) -> QuotaSnapshot | None:
-    """解析 usage 接口返回的 ``five_hour`` / ``seven_day`` 等窗口。"""
+    """解析 usage 接口返回的 ``five_hour`` / ``seven_day`` 等窗口。
+
+    Claude 的 usage 接口在某个额度窗口「本周期一次都没用过」时，会把该窗口
+    返回成 ``null``，或者返回 ``{"utilization": null, "resets_at": null}``。
+    这两种情况都表示「已用 0%」，而不是「没有额度数据」；原实现会把窗口整个
+    丢掉，导致面板显示「不适用 / 该订阅没有 5 小时额度」，两个窗口都丢时甚至
+    显示「暂无额度窗口数据」。这和 Grok billing 接口「用量为 0 就省略字段」
+    是同一类问题。
+
+    推断规则（和 Grok 的 ``_quota_from_config`` 一样，只在接口路径生效）：
+    ``five_hour`` / ``seven_day`` 的键确实出现在响应体里时（值可以是 ``null``），
+    对这个窗口按「缺失即 0%」处理；键没出现就跳过这个窗口，不凭空造一个。
+    ``seven_day_omelette``（Claude Design）不参与推断，因为不是所有订阅都有
+    这项额度，它的 ``null`` 是真的没有。
+
+    边界：
+    - ``utilization`` 存在但不是数字（字符串、布尔等异常值）时不推断成 0%，
+      仍按「未知」处理，和原行为一致。
+    - 空 dict、``None``、不认识的结构仍然返回 ``None``（接口不可用）。
+    - ``resets_at`` 解析不到就是 ``None``，下游会跳过没有重置时间的窗口。
+    """
 
     data = payload if isinstance(payload, Mapping) else {}
     windows = [
         window
         for window in (
-            _usage_window("claude", "5-hour", 300.0, data.get("five_hour")),
-            _usage_window("claude", "Weekly", 10080.0, data.get("seven_day")),
+            _usage_window(
+                "claude",
+                "5-hour",
+                300.0,
+                data.get("five_hour"),
+                # 中文注释：只有响应体里真的出现了这个键，才认为这是「本周期
+                # 没用过」而不是「接口没返回额度」。键没出现就跳过这个窗口，
+                # 空响应仍然是接口不可用。
+                assume_zero_when_missing="five_hour" in data,
+            ),
+            _usage_window(
+                "claude",
+                "Weekly",
+                10080.0,
+                data.get("seven_day"),
+                assume_zero_when_missing="seven_day" in data,
+            ),
             _usage_window(
                 "claude-design",
                 "Claude Design（周）",
@@ -1269,8 +1304,18 @@ def _usage_window(
     name: str,
     minutes: float,
     value: Any,
+    *,
+    assume_zero_when_missing: bool = False,
 ) -> QuotaWindow | None:
-    """把 ``{"utilization": 21.0, "resets_at": "..."}`` 转成额度窗口。"""
+    """把 ``{"utilization": 21.0, "resets_at": "..."}`` 转成额度窗口。
+
+    ``assume_zero_when_missing`` 只给接口路径用：窗口值是 ``null``，或者对象里
+    ``utilization`` 缺失 / 为 ``null`` 时，说明本周期一次都没用过，按已用 0%
+    处理（``resets_at`` 照常解析，解析不到就是 ``None``）。
+
+    ``utilization`` 存在但不是数字（字符串、布尔等异常值）时不推断成 0%，
+    仍按「未知」处理；缺省为 False 时行为与原来完全一致。
+    """
 
     data = value if isinstance(value, Mapping) else {}
     raw_used = data.get("utilization")
@@ -1279,6 +1324,13 @@ def _usage_window(
         if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool)
         else None
     )
+    if used_percent is None and assume_zero_when_missing and raw_used is None:
+        # 中文注释：字段缺失或为 null 都表示「本周期没用量」，按 0% 处理。
+        # 非法的非数字值（字符串、布尔）不算缺失，保持未知。
+        # 窗口值本身就是 null 时同样按 0% 处理；认不出来的结构（既不是对象
+        # 也不是 null）不推断，保持原来的「丢掉这个窗口」行为。
+        if value is None or isinstance(value, Mapping):
+            used_percent = 0.0
     resets_at = _timestamp(data.get("resets_at"))
     if used_percent is None and resets_at is None:
         return None
