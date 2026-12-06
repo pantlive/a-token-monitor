@@ -933,10 +933,13 @@ assert.ok(!card.innerHTML.includes('分钟前'));
             server = DashboardServer(
                 registry=registry,
                 config=DashboardConfig(port=0),
+                # 中文注释：DashboardServer 会按 auto_detect=True 补全没给出的
+                # provider，没给出的会落到本机真实目录（例如 ~/.claude），
+                # 于是这个用例会真的去连 Anthropic 接口，网络一慢就撞上
+                # urlopen(timeout=2) 超时。这里显式把所有 provider 置空，
+                # 只留本用例要验的 commandcode，测试进程保持不联网。
                 homes={
-                    "grok": (),
-                    "kimi": (),
-                    "dsh": (),
+                    **{key: () for key in home_keys()},
                     "commandcode": (home,),
                 },
             )
