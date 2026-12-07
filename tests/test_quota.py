@@ -148,6 +148,108 @@ class QuotaParserTests(unittest.TestCase):
 
         self.assertEqual(snapshot.window("codex", "primary").resets_at, 1_787_743_877)
 
+    def test_parses_reset_credits_available_count(self) -> None:
+        snapshot = parse_rate_limits_result(
+            {
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 10,
+                        "windowDurationMins": 300,
+                        "resetsAt": 200,
+                    }
+                },
+                "rateLimitResetCredits": {"availableCount": 3},
+            },
+            observed_at=100,
+        )
+
+        self.assertEqual(snapshot.metadata["reset_credits_available"], "3")
+        self.assertNotIn("reset_credits_nearest_expires_at", snapshot.metadata)
+
+    def test_parses_reset_credits_earliest_expiry_from_details(self) -> None:
+        snapshot = parse_rate_limits_result(
+            {
+                "rate_limit_reset_credits": {
+                    "available_count": 2,
+                    "details": [
+                        {"expiresAt": 5_000},
+                        {"expires_at": 2_000},
+                        {"expiry": 3_000},
+                        {"expiresAtMs": 4_000_000_000_000},
+                    ],
+                }
+            },
+            observed_at=100,
+        )
+
+        self.assertEqual(snapshot.metadata["reset_credits_available"], "2")
+        self.assertEqual(snapshot.metadata["reset_credits_nearest_expires_at"], "2000")
+
+    def test_ignores_missing_or_invalid_reset_credits(self) -> None:
+        cases = (
+            {},
+            {"rateLimitResetCredits": "oops"},
+            {"rateLimitResetCredits": {"availableCount": "nope"}},
+            {"rateLimitResetCredits": {"availableCount": -1}},
+            {"rateLimitResetCredits": {"details": "not-a-list"}},
+            {"rateLimitResetCredits": {"details": [{"expiresAt": "bad"}]}},
+        )
+        for payload in cases:
+            with self.subTest(payload=payload):
+                snapshot = parse_rate_limits_result(payload, observed_at=100)
+                self.assertNotIn("reset_credits_available", snapshot.metadata)
+                self.assertNotIn("reset_credits_nearest_expires_at", snapshot.metadata)
+
+    def test_merge_sparse_update_keeps_reset_credits_until_replaced(self) -> None:
+        previous = parse_rate_limits_result(
+            {
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 10,
+                        "windowDurationMins": 300,
+                        "resetsAt": 200,
+                    }
+                },
+                "rateLimitResetCredits": {
+                    "availableCount": 3,
+                    "credits": [{"expiresAt": 9_000}],
+                },
+            },
+            observed_at=100,
+        )
+        kept = merge_sparse_update(
+            previous,
+            {
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 20,
+                        "windowDurationMins": 300,
+                        "resetsAt": 200,
+                    }
+                }
+            },
+            observed_at=120,
+        )
+        self.assertEqual(kept.metadata["reset_credits_available"], "3")
+        self.assertEqual(kept.metadata["reset_credits_nearest_expires_at"], "9000")
+
+        replaced = merge_sparse_update(
+            kept,
+            {
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 30,
+                        "windowDurationMins": 300,
+                        "resetsAt": 200,
+                    }
+                },
+                "rateLimitResetCredits": {"availableCount": 1},
+            },
+            observed_at=140,
+        )
+        self.assertEqual(replaced.metadata["reset_credits_available"], "1")
+        self.assertEqual(replaced.metadata["reset_credits_nearest_expires_at"], "9000")
+
 
 if __name__ == "__main__":
     unittest.main()
