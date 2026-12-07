@@ -648,131 +648,14 @@
       if (result) result.innerHTML = `<div class="empty-state"><span class="empty-title">保存月费失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
     }
   };
-  const bankedResetLevelLabels = { ok: '正常', warn: '即将过期', expired: '已过期' };
-  const renderBankedResets = (payload) => {
-    const container = document.getElementById('banked-reset-content');
-    const countLabel = document.getElementById('banked-reset-count');
-    if (!container) return;
-    if (!payload || payload.available === false) {
-      container.innerHTML = '<div class="empty-state"><span class="empty-title">该运行模式不支持在线管理重置卡</span></div>';
-      if (countLabel) countLabel.textContent = '不可用';
-      return;
-    }
-    const accounts = Array.isArray(payload.accounts) ? payload.accounts : [];
-    if (countLabel) countLabel.textContent = `${accounts.length} 个账号`;
-    if (!accounts.length) {
-      container.innerHTML = '<div class="empty-state"><span class="empty-title">还没有可设置的账号</span><span class="empty-hint">监控跑起来并读到账号后会出现在这里。</span></div>';
-      return;
-    }
-    const writable = payload.writable !== false;
-    const blocks = accounts.map((account) => {
-      const items = Array.isArray(account.items) ? account.items : [];
-      const rows = items.map((item) => `<tr data-reset-id="${escapeHtml(item.id)}">
-        <td>${escapeHtml(item.expires_at)}</td>
-        <td>${escapeHtml(item.note || '')}</td>
-        <td><button class="banked-reset-remove" type="button"${writable ? '' : ' disabled'}>删除</button></td>
-      </tr>`).join('');
-      const table = items.length
-        ? `<div class="table-scroll"><table class="usage-table"><thead><tr><th>过期日</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
-        : '<div class="empty-state"><span class="empty-title">还没有重置卡</span></div>';
-      return `<div class="settings-block" data-product="${escapeHtml(account.product)}" data-account="${escapeHtml(account.account_key)}">
-        <div class="panel-heading"><h3 class="account-title">${escapeHtml(account.display_name || account.account_key)}</h3></div>
-        ${table}
-        <div class="banked-reset-form"${writable ? '' : ' hidden'}>
-          <input class="banked-reset-date" type="date">
-          <input class="banked-reset-note" type="text" maxlength="80" placeholder="备注（最多 80 字，可留空）">
-          <button class="banked-reset-add" type="button"${writable ? '' : ' disabled'}>新增重置卡</button>
-        </div>
-      </div>`;
-    }).join('');
-    const locked = writable ? '' : '<p class="quota-note">Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。</p>';
-    container.innerHTML = `${locked}${blocks}<div id="banked-reset-result"></div>`;
-    container.querySelectorAll('.banked-reset-add').forEach((button) => {
-      button.addEventListener('click', () => addBankedReset(button));
-    });
-    container.querySelectorAll('.banked-reset-remove').forEach((button) => {
-      button.addEventListener('click', () => removeBankedReset(button));
-    });
-  };
-  const refreshBankedResets = async () => {
-    const container = document.getElementById('banked-reset-content');
-    try {
-      const response = await fetch('/api/banked-resets', { cache: 'no-store' });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
-      renderBankedResets(payload);
-    } catch (error) {
-      if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">读取重置卡失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
-    }
-  };
-  const addBankedReset = async (button) => {
-    const block = button.closest('[data-product]');
-    const result = document.getElementById('banked-reset-result');
-    if (!block) return;
-    const expiresAt = block.querySelector('.banked-reset-date')?.value || '';
-    const note = block.querySelector('.banked-reset-note')?.value || '';
-    if (!expiresAt) {
-      if (result) result.innerHTML = '<div class="empty-state"><span class="empty-title">请先选择过期日</span></div>';
-      return;
-    }
-    const body = {
-      action: 'add',
-      product: block.dataset.product,
-      account_key: block.dataset.account,
-      expires_at: expiresAt,
-      note
-    };
-    try {
-      const response = await fetch('/api/banked-resets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
-      renderBankedResets(payload);
-      const box = document.getElementById('banked-reset-result');
-      if (box) box.innerHTML = '<div class="usage-note">已保存</div>';
-    } catch (error) {
-      if (result) result.innerHTML = `<div class="empty-state"><span class="empty-title">新增重置卡失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
-    }
-  };
-  const removeBankedReset = async (button) => {
-    const block = button.closest('[data-product]');
-    const row = button.closest('[data-reset-id]');
-    const result = document.getElementById('banked-reset-result');
-    if (!block || !row) return;
-    const body = {
-      action: 'remove',
-      product: block.dataset.product,
-      account_key: block.dataset.account,
-      id: row.dataset.resetId
-    };
-    try {
-      const response = await fetch('/api/banked-resets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
-      renderBankedResets(payload);
-      const box = document.getElementById('banked-reset-result');
-      if (box) box.innerHTML = '<div class="usage-note">已删除</div>';
-    } catch (error) {
-      if (result) result.innerHTML = `<div class="empty-state"><span class="empty-title">删除重置卡失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
-    }
-  };
   document.getElementById('scan-dirs-refresh-button')?.addEventListener('click', () => {
     refreshScanDirs();
     refreshHistory();
     refreshRedact();
     refreshSubscriptionPrices();
-    refreshBankedResets();
   });
 __THEME_SCRIPT__
   refreshScanDirs();
   refreshHistory();
   refreshRedact();
   refreshSubscriptionPrices();
-  refreshBankedResets();

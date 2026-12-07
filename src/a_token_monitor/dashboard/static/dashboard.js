@@ -2588,6 +2588,18 @@
       const bankedResetMeta = bankedResetText
         ? ` · <span class="${bankedResetBadgeClass.trim() || 'muted'}">${escapeHtml(bankedResetText)}</span>`
         : '';
+      const resetKey = account.banked_reset_key || {};
+      const resetProduct = resetKey.product || '';
+      const resetAccountKey = resetKey.account_key || '';
+      const resetItems = Array.isArray(account.banked_reset_items) ? account.banked_reset_items : [];
+      const resetCount = bankedReset && bankedReset.count != null ? bankedReset.count : resetItems.length;
+      const resetsWritable = state.banked_resets_writable !== false && Boolean(resetProduct && resetAccountKey);
+      const resetManageTitle = resetsWritable
+        ? '管理重置卡'
+        : (resetProduct && resetAccountKey
+          ? 'Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。'
+          : '还没有可设置的账号');
+      const resetSection = `<div class="account-subtitle"><span>重置卡</span><span class="account-subtitle-actions"><span class="muted">${escapeHtml(String(resetCount))} 张</span><button class="btn mini" type="button" data-banked-reset-open data-product="${escapeHtml(resetProduct)}" data-account-key="${escapeHtml(resetAccountKey)}"${resetsWritable ? '' : ' disabled'} title="${escapeHtml(resetManageTitle)}">管理重置卡</button></span></div>`;
       return `<article class="account-block">
         <div class="account-heading">
           <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono">${escapeHtml(accountId)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}${bankedResetMeta}</div></div></div>
@@ -2598,8 +2610,9 @@
           </div>
         </div>
         ${bankedReset && (bankedReset.level === 'warn' || bankedReset.level === 'expired')
-          ? `<div class="alert-banner ${bankedReset.level === 'expired' ? 'danger' : 'warn'}">${bankedReset.level === 'expired' ? '重置卡已过期' : '重置卡即将过期'}：最近一张 ${escapeHtml(bankedReset.nearest_expires_at || '')} 过期，共 ${escapeHtml(bankedReset.count)} 张，请在设置页处理。</div>`
+          ? `<div class="alert-banner ${bankedReset.level === 'expired' ? 'danger' : 'warn'}">${bankedReset.level === 'expired' ? '重置卡已过期' : '重置卡即将过期'}：最近一张 ${escapeHtml(bankedReset.nearest_expires_at || '')} 过期，共 ${escapeHtml(bankedReset.count)} 张，可在本账号卡片管理。</div>`
           : ''}
+        ${resetSection}
         <div class="account-subtitle"><span>额度窗口 ${quotaStaleBadge(accountQuotas)}</span><span class="muted">${accountQuotas.length} 个窗口</span></div>
         <div class="quota-rows-block">${renderQuotaRows(accountQuotas)}</div>
         <div class="account-subtitle"><span>活动会话</span><span class="muted">${activeCount} 个活动</span></div>
@@ -2635,6 +2648,154 @@
         loadState('/api/state?refresh=1', button);
       });
     });
+    container.querySelectorAll('[data-banked-reset-open]').forEach((button) => {
+      button.addEventListener('click', () => openBankedResetDialog(button));
+    });
+  };
+  // 中文注释：重置卡编辑表单放在 account-list 外的单例浮层里，避免 5 秒刷新冲掉正在输入的内容。
+  const bankedResetDialog = () => document.getElementById('banked-reset-dialog');
+  const bankedResetItemsForAccount = (payload, product, accountKey) => {
+    const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : [];
+    const match = accounts.find((item) => item && item.product === product && item.account_key === accountKey);
+    if (match && Array.isArray(match.items)) return match.items;
+    const stateAccounts = latestState && Array.isArray(latestState.accounts) ? latestState.accounts : [];
+    const stateMatch = stateAccounts.find((item) => {
+      const key = item && item.banked_reset_key;
+      return key && key.product === product && key.account_key === accountKey;
+    });
+    return stateMatch && Array.isArray(stateMatch.banked_reset_items) ? stateMatch.banked_reset_items : [];
+  };
+  const renderBankedResetDialog = ({ product, accountKey, displayName, items, writable }) => {
+    const dialog = bankedResetDialog();
+    const body = document.getElementById('banked-reset-dialog-body');
+    const title = document.getElementById('banked-reset-dialog-title');
+    if (!dialog || !body) return;
+    dialog.dataset.product = product || '';
+    dialog.dataset.accountKey = accountKey || '';
+    dialog.dataset.displayName = displayName || '';
+    if (title) {
+      title.textContent = displayName ? `管理重置卡 · ${displayName}` : '管理重置卡';
+    }
+    const rows = (Array.isArray(items) ? items : []).map((item) => `<tr data-reset-id="${escapeHtml(item.id || '')}">
+        <td>${escapeHtml(item.expires_at || '')}</td>
+        <td>${escapeHtml(item.note || '')}</td>
+        <td><button class="btn mini danger banked-reset-remove" type="button"${writable ? '' : ' disabled'}>删除</button></td>
+      </tr>`).join('');
+    const table = rows
+      ? `<div class="table-wrap"><table class="tight"><thead><tr><th>过期日</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : '<div class="empty-state"><span class="empty-title">还没有重置卡</span></div>';
+    const locked = writable ? '' : '<p class="quota-note">Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。</p>';
+    const form = writable
+      ? `<div class="banked-reset-form">
+          <label class="field"><span class="field-label">过期日</span><input class="banked-reset-date" type="date"></label>
+          <label class="field wide"><span class="field-label">备注</span><input class="banked-reset-note" type="text" maxlength="80" placeholder="备注（最多 80 字，可留空）"></label>
+          <button class="btn mini primary banked-reset-add" type="button">新增重置卡</button>
+        </div>`
+      : '';
+    body.innerHTML = `${locked}${table}${form}<div id="banked-reset-result"></div>`;
+  };
+  const openBankedResetDialog = (button) => {
+    const dialog = bankedResetDialog();
+    if (!dialog) return;
+    const product = button.dataset.product || '';
+    const accountKey = button.dataset.accountKey || '';
+    const stateAccounts = latestState && Array.isArray(latestState.accounts) ? latestState.accounts : [];
+    const account = stateAccounts.find((item) => {
+      const key = item && item.banked_reset_key;
+      return key && key.product === product && key.account_key === accountKey;
+    }) || {};
+    const writable = latestState && latestState.banked_resets_writable !== false;
+    renderBankedResetDialog({
+      product,
+      accountKey,
+      displayName: account.name || account.display_name || accountKey,
+      items: Array.isArray(account.banked_reset_items) ? account.banked_reset_items : [],
+      writable
+    });
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+  };
+  const postBankedReset = async (body) => {
+    const response = await fetch('/api/banked-resets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
+    return payload;
+  };
+  const applyBankedResetPayload = (payload, notice) => {
+    const dialog = bankedResetDialog();
+    const product = dialog ? dialog.dataset.product : '';
+    const accountKey = dialog ? dialog.dataset.accountKey : '';
+    const writable = payload && payload.writable !== false;
+    const displayName = (dialog && dialog.dataset.displayName) || accountKey;
+    renderBankedResetDialog({
+      product,
+      accountKey,
+      displayName,
+      items: bankedResetItemsForAccount(payload, product, accountKey),
+      writable
+    });
+    const box = document.getElementById('banked-reset-result');
+    if (box) box.innerHTML = `<div class="usage-note">${escapeHtml(notice)}</div>`;
+    refresh();
+  };
+  const addBankedReset = async () => {
+    const dialog = bankedResetDialog();
+    const result = document.getElementById('banked-reset-result');
+    if (!dialog) return;
+    const expiresAt = dialog.querySelector('.banked-reset-date')?.value || '';
+    const note = dialog.querySelector('.banked-reset-note')?.value || '';
+    if (!expiresAt) {
+      if (result) result.innerHTML = '<div class="empty-state"><span class="empty-title">请先选择过期日</span></div>';
+      return;
+    }
+    try {
+      const payload = await postBankedReset({
+        action: 'add',
+        product: dialog.dataset.product,
+        account_key: dialog.dataset.accountKey,
+        expires_at: expiresAt,
+        note
+      });
+      applyBankedResetPayload(payload, '已保存');
+    } catch (error) {
+      if (result) result.innerHTML = `<div class="empty-state"><span class="empty-title">新增重置卡失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
+    }
+  };
+  const removeBankedReset = async (button) => {
+    const dialog = bankedResetDialog();
+    const row = button.closest('[data-reset-id]');
+    const result = document.getElementById('banked-reset-result');
+    if (!dialog || !row) return;
+    try {
+      const payload = await postBankedReset({
+        action: 'remove',
+        product: dialog.dataset.product,
+        account_key: dialog.dataset.accountKey,
+        id: row.dataset.resetId
+      });
+      applyBankedResetPayload(payload, '已删除');
+    } catch (error) {
+      if (result) result.innerHTML = `<div class="empty-state"><span class="empty-title">删除重置卡失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
+    }
+  };
+  const bindBankedResetDialog = () => {
+    const dialog = bankedResetDialog();
+    if (!dialog || dialog.dataset.bound === '1') return;
+    dialog.dataset.bound = '1';
+    dialog.addEventListener('click', (event) => {
+      const node = event.target && event.target.nodeType === 1 ? event.target : event.target && event.target.parentElement;
+      if (!node || typeof node.closest !== 'function') return;
+      if (event.target === dialog) dialog.close();
+      const addButton = node.closest('.banked-reset-add');
+      if (addButton) addBankedReset();
+      const removeButton = node.closest('.banked-reset-remove');
+      if (removeButton) removeBankedReset(removeButton);
+    });
+    dialog.querySelector('[data-banked-reset-close]')?.addEventListener('click', () => dialog.close());
   };
   // 运行健康徽标：读取 state.health，可点击展开未正常组件的明细。
   const healthStatusMeta = {
@@ -3489,6 +3650,7 @@
   window.addEventListener('popstate', () => applyLocation({ replace: false }));
   applyLocation({ replace: true });
 __THEME_SCRIPT__
+  bindBankedResetDialog();
   refresh();
   ensureSectionLoaded(currentPageId());
   mainRefreshTimer = window.setInterval(refresh, 5000);

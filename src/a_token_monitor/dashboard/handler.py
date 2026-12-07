@@ -256,24 +256,26 @@ class _DashboardContext:
             )
             self._attach_banked_resets(state)
             # 中文注释：TTL 从构建完成后计算，慢查询也不会使排队请求重复扫描。
+            # payload 与请求无关（含 banked_resets_writable），各语言在发送时再本地化。
             self.state_cache.update(
                 revision=revision, expires=time.monotonic() + 2, payload=state
             )
             return state
 
     def _attach_banked_resets(self, state: dict[str, Any]) -> None:
-        """给每个账号挂上重置卡摘要；读取失败只记日志，不影响整个状态。"""
+        """给每个账号挂上重置卡摘要和明细；读取失败只记日志，不影响整个状态。"""
 
-        if self.state_dir is None:
-            return
+        writable = bool(self.writes_enabled and self.state_dir is not None)
+        state["banked_resets_writable"] = writable
         accounts = state.get("accounts")
         if not isinstance(accounts, list):
             return
-        try:
-            entries = load_banked_resets(self.state_dir)
-        except BankedResetError:
-            self.logger.exception("读取重置卡摘要失败")
-            return
+        entries: dict[tuple[str, str], list[dict[str, object]]] = {}
+        if self.state_dir is not None:
+            try:
+                entries = load_banked_resets(self.state_dir)
+            except BankedResetError:
+                self.logger.exception("读取重置卡摘要失败")
         today = to_local(time.time()).date()
         for account in accounts:
             if not isinstance(account, dict):
@@ -283,6 +285,20 @@ class _DashboardContext:
             if not account_key:
                 continue
             items = entries.get((product, account_key), [])
+            public_items = [
+                {
+                    "id": str(item.get("id") or ""),
+                    "expires_at": str(item.get("expires_at") or ""),
+                    "note": str(item.get("note") or ""),
+                }
+                for item in items
+                if isinstance(item, Mapping)
+            ]
+            account["banked_reset_key"] = {
+                "product": product,
+                "account_key": account_key,
+            }
+            account["banked_reset_items"] = public_items
             account["banked_resets"] = summarize_banked_resets(items, today)
 
 
@@ -1146,6 +1162,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 )
             else:
                 raise BankedResetError(f"不支持的操作: {action}")
+            # 中文注释：只让状态缓存过期，不清额度网络缓存；随后 /api/state 能读到新摘要。
+            with ctx.state_cache_lock:
+                ctx.state_cache["expires"] = 0
             payload = banked_resets_snapshot(
                 ctx.state_dir,
                 self._reset_accounts(),
