@@ -1369,4 +1369,8 @@ EN.update({
     "已删除": "Deleted",
     "删除重置卡失败": "Failed to delete banked reset card",
     "按账号记录预存的重置次数或付费即时重置（赠送的「重置卡」），到期前会在首页账号卡片和概览提醒。": "Track pre-paid reset counts or paid instant resets (gifted \"banked reset\" cards) per account; you get a reminder on the dashboard account card and overview before they expire.",
+    "重置卡 ${autoCount} 张（${autoSource} 自动读取）${autoExpiry ? ` · 最近 ${autoExpiry} 过期` : ''}": "Banked reset cards: ${autoCount} (${autoSource} auto-read)${autoExpiry ? ` · nearest expiry ${autoExpiry}` : ''}",
+    "自动 ${autoCount} 张 · 手动 ${resetCount} 张": "Auto ${autoCount} · manual ${resetCount}",
+    "CLI 已提供 ${autoReset.count} 张，手动记录只用于到期提醒": "CLI reported ${autoReset.count} cards; manual records are only for expiry reminders",
+    "该 CLI 不提供重置卡数据，只能手动录入": "This CLI does not provide banked reset data; you can only record them manually.",
 })

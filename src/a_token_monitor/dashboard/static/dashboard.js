@@ -2575,14 +2575,23 @@
       const activeCount = accountCounts.active ?? accountSessions.length;
       const accountSource = accountQuotas.map((quota) => quota.source).filter((source) => source).join(' · ');
       const speedNoteText = speedNote(account.speed);
+      const autoReset = account.banked_resets_auto;
+      const hasAutoReset = Boolean(autoReset && autoReset.count != null);
+      const autoCount = hasAutoReset ? Number(autoReset.count) : 0;
+      const autoExpiry = hasAutoReset && autoReset.nearest_expires_at
+        ? String(autoReset.nearest_expires_at).replace(/^\d{4}-0?(\d{1,2})-0?(\d{1,2})$/, '$1-$2')
+        : '';
+      const autoSource = product;
       const bankedReset = account.banked_resets;
       const bankedResetExpiry = bankedReset && bankedReset.nearest_expires_at
         ? bankedReset.nearest_expires_at.replace(/^\d{4}-0?(\d{1,2})-0?(\d{1,2})$/, '$1-$2')
         : '';
-      const bankedResetText = bankedReset && bankedReset.count
-        ? `重置卡 ${bankedReset.count} 张${bankedResetExpiry ? ` · 最近 ${bankedResetExpiry} 过期` : ''}`
-        : '';
-      const bankedResetBadgeClass = bankedReset && (bankedReset.level === 'warn' || bankedReset.level === 'expired')
+      const bankedResetText = hasAutoReset
+        ? `重置卡 ${autoCount} 张（${autoSource} 自动读取）${autoExpiry ? ` · 最近 ${autoExpiry} 过期` : ''}`
+        : (bankedReset && bankedReset.count
+          ? `重置卡 ${bankedReset.count} 张${bankedResetExpiry ? ` · 最近 ${bankedResetExpiry} 过期` : ''}`
+          : '');
+      const bankedResetBadgeClass = !hasAutoReset && bankedReset && (bankedReset.level === 'warn' || bankedReset.level === 'expired')
         ? ` quota-badge ${bankedReset.level === 'expired' ? 'danger' : 'warn'}`
         : '';
       const bankedResetMeta = bankedResetText
@@ -2593,13 +2602,16 @@
       const resetAccountKey = resetKey.account_key || '';
       const resetItems = Array.isArray(account.banked_reset_items) ? account.banked_reset_items : [];
       const resetCount = bankedReset && bankedReset.count != null ? bankedReset.count : resetItems.length;
+      const resetCountLabel = hasAutoReset
+        ? `自动 ${autoCount} 张 · 手动 ${resetCount} 张`
+        : `${resetCount} 张`;
       const resetsWritable = state.banked_resets_writable !== false && Boolean(resetProduct && resetAccountKey);
       const resetManageTitle = resetsWritable
         ? '管理重置卡'
         : (resetProduct && resetAccountKey
           ? 'Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。'
           : '还没有可设置的账号');
-      const resetSection = `<div class="account-subtitle"><span>重置卡</span><span class="account-subtitle-actions"><span class="muted">${escapeHtml(String(resetCount))} 张</span><button class="btn mini" type="button" data-banked-reset-open data-product="${escapeHtml(resetProduct)}" data-account-key="${escapeHtml(resetAccountKey)}"${resetsWritable ? '' : ' disabled'} title="${escapeHtml(resetManageTitle)}">管理重置卡</button></span></div>`;
+      const resetSection = `<div class="account-subtitle"><span>重置卡</span><span class="account-subtitle-actions"><span class="muted">${escapeHtml(resetCountLabel)}</span><button class="btn mini" type="button" data-banked-reset-open data-product="${escapeHtml(resetProduct)}" data-account-key="${escapeHtml(resetAccountKey)}"${resetsWritable ? '' : ' disabled'} title="${escapeHtml(resetManageTitle)}">管理重置卡</button></span></div>`;
       return `<article class="account-block">
         <div class="account-heading">
           <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono">${escapeHtml(accountId)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}${bankedResetMeta}</div></div></div>
@@ -2665,7 +2677,15 @@
     });
     return stateMatch && Array.isArray(stateMatch.banked_reset_items) ? stateMatch.banked_reset_items : [];
   };
-  const renderBankedResetDialog = ({ product, accountKey, displayName, items, writable }) => {
+  const bankedResetAutoForAccount = (product, accountKey) => {
+    const stateAccounts = latestState && Array.isArray(latestState.accounts) ? latestState.accounts : [];
+    const match = stateAccounts.find((item) => {
+      const key = item && item.banked_reset_key;
+      return key && key.product === product && key.account_key === accountKey;
+    });
+    return match && match.banked_resets_auto ? match.banked_resets_auto : null;
+  };
+  const renderBankedResetDialog = ({ product, accountKey, displayName, items, writable, autoReset }) => {
     const dialog = bankedResetDialog();
     const body = document.getElementById('banked-reset-dialog-body');
     const title = document.getElementById('banked-reset-dialog-title');
@@ -2684,6 +2704,9 @@
     const table = rows
       ? `<div class="table-wrap"><table class="tight"><thead><tr><th>过期日</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
       : '<div class="empty-state"><span class="empty-title">还没有重置卡</span></div>';
+    const autoHint = autoReset && autoReset.count != null
+      ? `CLI 已提供 ${autoReset.count} 张，手动记录只用于到期提醒`
+      : '该 CLI 不提供重置卡数据，只能手动录入';
     const locked = writable ? '' : '<p class="quota-note">Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。</p>';
     const form = writable
       ? `<div class="banked-reset-form">
@@ -2692,7 +2715,7 @@
           <button class="btn mini primary banked-reset-add" type="button">新增重置卡</button>
         </div>`
       : '';
-    body.innerHTML = `${locked}${table}${form}<div id="banked-reset-result"></div>`;
+    body.innerHTML = `<p class="quota-note">${escapeHtml(autoHint)}</p>${locked}${table}${form}<div id="banked-reset-result"></div>`;
   };
   const openBankedResetDialog = (button) => {
     const dialog = bankedResetDialog();
@@ -2710,7 +2733,8 @@
       accountKey,
       displayName: account.name || account.display_name || accountKey,
       items: Array.isArray(account.banked_reset_items) ? account.banked_reset_items : [],
-      writable
+      writable,
+      autoReset: account.banked_resets_auto || null
     });
     if (typeof dialog.showModal === 'function') dialog.showModal();
     else dialog.setAttribute('open', '');
@@ -2736,7 +2760,8 @@
       accountKey,
       displayName,
       items: bankedResetItemsForAccount(payload, product, accountKey),
-      writable
+      writable,
+      autoReset: bankedResetAutoForAccount(product, accountKey)
     });
     const box = document.getElementById('banked-reset-result');
     if (box) box.innerHTML = `<div class="usage-note">${escapeHtml(notice)}</div>`;

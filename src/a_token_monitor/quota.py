@@ -483,6 +483,85 @@ def _parse_limit_bucket(limit_id: str, value: Any) -> list[QuotaWindow]:
     return windows
 
 
+_RESET_CREDITS_AVAILABLE = "reset_credits_available"
+_RESET_CREDITS_EXPIRES_AT = "reset_credits_nearest_expires_at"
+_RESET_CREDIT_METADATA_KEYS = (_RESET_CREDITS_AVAILABLE, _RESET_CREDITS_EXPIRES_AT)
+
+
+def _non_negative_int(value: Any) -> int | None:
+    """把服务端数字转成非负整数；非法值返回 None。"""
+
+    number = _number(value)
+    if number is None or number < 0 or number != number:
+        return None
+    try:
+        return int(number)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _reset_credit_details(data: Mapping[str, Any]) -> list[Any]:
+    """取出重置卡明细列表，兼容 details / credits / items。"""
+
+    for key in ("details", "credits", "items"):
+        value = data.get(key)
+        if isinstance(value, list):
+            return list(value)
+        nested = _mapping(value)
+        if not nested:
+            continue
+        for nested_key in ("details", "credits", "items"):
+            nested_value = nested.get(nested_key)
+            if isinstance(nested_value, list):
+                return list(nested_value)
+    return []
+
+
+def _earliest_reset_credit_expiry(items: list[Any]) -> float | None:
+    """从明细里取最早到期时间；读不到就当没有。"""
+
+    earliest: float | None = None
+    for item in items:
+        data = _mapping(item)
+        if not data:
+            continue
+        stamp: float | None = None
+        for key in ("expiresAt", "expires_at", "expiry", "expiresAtMs"):
+            stamp = _timestamp(data.get(key))
+            if stamp is not None:
+                break
+        if stamp is None:
+            continue
+        if earliest is None or stamp < earliest:
+            earliest = stamp
+    return earliest
+
+
+def _parse_reset_credits(result: Mapping[str, Any]) -> dict[str, str]:
+    """解析 ``rateLimitResetCredits``；字段缺失或格式不对时返回空字典。"""
+
+    try:
+        raw = result.get("rateLimitResetCredits")
+        if raw is None:
+            raw = result.get("rate_limit_reset_credits")
+        data = _mapping(raw)
+        if not data:
+            return {}
+        metadata: dict[str, str] = {}
+        count = _non_negative_int(
+            data.get("availableCount", data.get("available_count"))
+        )
+        if count is not None:
+            metadata[_RESET_CREDITS_AVAILABLE] = str(count)
+        earliest = _earliest_reset_credit_expiry(_reset_credit_details(data))
+        if earliest is not None:
+            stamp = int(earliest) if earliest == int(earliest) else earliest
+            metadata[_RESET_CREDITS_EXPIRES_AT] = str(stamp)
+        return metadata
+    except (TypeError, ValueError, OverflowError):
+        return {}
+
+
 def parse_rate_limits_result(
     result: Mapping[str, Any],
     observed_at: float,
@@ -519,6 +598,7 @@ def parse_rate_limits_result(
         plan_type=plan_type,
         source=source,
         raw_limit_ids=tuple(limit_ids),
+        metadata=_parse_reset_credits(result),
     )
 
 
@@ -549,6 +629,10 @@ def merge_sparse_update(
     }
     for window in update_snapshot.windows:
         merged[(window.limit_id, window.name)] = window
+    metadata = dict(previous.metadata)
+    for key in _RESET_CREDIT_METADATA_KEYS:
+        if key in update_snapshot.metadata:
+            metadata[key] = update_snapshot.metadata[key]
     return QuotaSnapshot(
         observed_at=observed_at,
         windows=tuple(merged.values()),
@@ -557,5 +641,5 @@ def merge_sparse_update(
         raw_limit_ids=tuple(
             dict.fromkeys(previous.raw_limit_ids + update_snapshot.raw_limit_ids)
         ),
-        metadata=dict(previous.metadata),
+        metadata=metadata,
     )

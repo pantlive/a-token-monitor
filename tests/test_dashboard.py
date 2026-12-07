@@ -6877,14 +6877,123 @@ class BankedResetDashboardTests(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_quota_metadata_exposes_auto_banked_resets_without_adding_manual(self) -> None:
+        """额度 metadata 有张数时挂上 banked_resets_auto，手动摘要保持独立。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "monitor")
+            registry.save_quota(
+                QuotaSnapshot(
+                    observed_at=100,
+                    plan_type="plus",
+                    source="app-server",
+                    windows=(
+                        QuotaWindow(
+                            limit_id="codex",
+                            name="primary",
+                            used_percent=10,
+                            window_minutes=300,
+                            resets_at=200,
+                        ),
+                    ),
+                    metadata={
+                        "reset_credits_available": "2",
+                        "reset_credits_nearest_expires_at": "1765296000",
+                    },
+                )
+            )
+            server = DashboardServer(
+                registry=registry,
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                    before = json.load(response)
+                account = before["accounts"][0]
+                auto = account["banked_resets_auto"]
+                self.assertEqual(auto["count"], 2)
+                self.assertEqual(auto["nearest_expires_at"], "2025-12-10")
+                self.assertEqual(auto["source"], "Codex CLI")
+                self.assertEqual(auto["observed_at"], 100)
+                self.assertEqual(account["banked_resets"]["count"], 0)
+
+                with urlopen(f"{base_url}/api/banked-resets", timeout=5) as response:
+                    listed = json.load(response)
+                listed_account = listed["accounts"][0]
+                with self._post(
+                    f"{base_url}/api/banked-resets",
+                    {
+                        "action": "add",
+                        "product": listed_account["product"],
+                        "account_key": listed_account["account_key"],
+                        "expires_at": "2026-12-10",
+                        "note": "手动卡",
+                    },
+                ) as response:
+                    added = json.load(response)
+                self.assertTrue(added["ok"])
+
+                with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                    after = json.load(response)
+                after_account = after["accounts"][0]
+                self.assertEqual(after_account["banked_resets"]["count"], 1)
+                self.assertEqual(after_account["banked_resets_auto"]["count"], 2)
+            finally:
+                server.close()
+
+    def test_quota_without_reset_credit_metadata_has_no_auto_banked_resets(self) -> None:
+        """没有重置卡 metadata 时账号上不出现 banked_resets_auto。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "monitor")
+            registry.save_quota(
+                QuotaSnapshot(
+                    observed_at=100,
+                    plan_type="plus",
+                    source="app-server",
+                    windows=(
+                        QuotaWindow(
+                            limit_id="codex",
+                            name="primary",
+                            used_percent=10,
+                            window_minutes=300,
+                            resets_at=200,
+                        ),
+                    ),
+                )
+            )
+            server = DashboardServer(
+                registry=registry,
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                    state = json.load(response)
+                self.assertNotIn("banked_resets_auto", state["accounts"][0])
+            finally:
+                server.close()
+
     def test_frontend_sources_render_banked_reset_sections(self) -> None:
         """前端源码里有重置卡的渲染与请求函数（参照账号卡片测试的断言方式）。"""
 
         page = _DASHBOARD_HTML
         self.assertIn("account.banked_resets", page)
+        self.assertIn("account.banked_resets_auto", page)
         self.assertIn("bankedReset.level", page)
         self.assertIn("data-banked-reset-open", page)
         self.assertIn("/api/banked-resets", page)
+        self.assertIn("该 CLI 不提供重置卡数据，只能手动录入", page)
+        self.assertIn("CLI 已提供", page)
         settings_page = _SETTINGS_HTML
         self.assertNotIn("banked-reset-content", settings_page)
         self.assertNotIn('id="banked-resets"', settings_page)

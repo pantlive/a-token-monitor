@@ -13,6 +13,7 @@ from typing import Any, ClassVar, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from .. import __version__
+from ..agents import product_label
 from ..alerts import (
     AlertStoreError,
     TrafficAlertStore,
@@ -46,7 +47,7 @@ from ..banked_resets import (
     snapshot as banked_resets_snapshot,
     summarize as summarize_banked_resets,
 )
-from ..local_time import to_local
+from ..local_time import local_day_key, to_local
 from ..retention import HistoryDataManager, RetentionController, RetentionError
 from ..scan_dirs import PROVIDER_SPECS, ScanDirsController, ScanDirsError
 from ..speed import SpeedTracker
@@ -300,6 +301,44 @@ class _DashboardContext:
             }
             account["banked_reset_items"] = public_items
             account["banked_resets"] = summarize_banked_resets(items, today)
+            auto = _auto_banked_resets(account, product)
+            if auto is not None:
+                account["banked_resets_auto"] = auto
+
+
+def _auto_banked_resets(
+    account: Mapping[str, Any],
+    product: str,
+) -> dict[str, object] | None:
+    """从额度 metadata 组装 CLI 自动读取的重置卡；没有字段就返回 None。"""
+
+    quota = account.get("quota")
+    if not isinstance(quota, Mapping):
+        return None
+    metadata = quota.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    if "reset_credits_available" not in metadata:
+        return None
+    try:
+        count = int(float(str(metadata.get("reset_credits_available")).strip()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if count < 0:
+        return None
+    nearest: str | None = None
+    raw_expires = metadata.get("reset_credits_nearest_expires_at")
+    if raw_expires not in (None, ""):
+        try:
+            nearest = local_day_key(float(str(raw_expires).strip()))
+        except (TypeError, ValueError, OverflowError):
+            nearest = None
+    return {
+        "count": count,
+        "nearest_expires_at": nearest,
+        "source": product_label(product),
+        "observed_at": quota.get("observed_at"),
+    }
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
