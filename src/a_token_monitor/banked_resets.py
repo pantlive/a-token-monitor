@@ -1,7 +1,7 @@
 """重置卡（Banked Reset）：按账号手动录入已知的额度重置次数，支持过期提醒。
 
 CLI 协议没有暴露这类字段（已核实 Codex/Claude/Grok/Kimi 的本机安装目录都没有
-``banked`` 相关字段），所以重置卡只能由用户在设置页手动录入，再按到期日做
+``banked`` 相关字段），所以重置卡只能由用户在首页账号卡片手动录入，再按到期日做
 提醒。存储照搬 ``subscription_pricing.py``：写进状态目录的 ``settings.json``，
 使用独立的键，保留文件里已有的其它键（订阅月费、保留期配置等）。
 """
@@ -264,7 +264,7 @@ def snapshot(
     *,
     writable: bool,
 ) -> dict[str, object]:
-    """设置页用的重置卡列表和是否允许写入。"""
+    """首页账号卡片用的重置卡列表和是否允许写入。"""
 
     entries = load_entries(state_dir) if state_dir is not None else {}
     rows: list[dict[str, object]] = []

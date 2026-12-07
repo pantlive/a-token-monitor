@@ -6779,15 +6779,115 @@ class BankedResetDashboardTests(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_post_add_is_visible_on_next_state_without_force_refresh(self) -> None:
+        """新增成功后立刻 GET /api/state（不带 refresh）就能看到新摘要。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "monitor")
+            registry.save_quota(
+                QuotaSnapshot(
+                    observed_at=100,
+                    plan_type="plus",
+                    source="app-server",
+                    windows=(
+                        QuotaWindow(
+                            limit_id="codex",
+                            name="primary",
+                            used_percent=10,
+                            window_minutes=300,
+                            resets_at=200,
+                        ),
+                    ),
+                )
+            )
+            server = DashboardServer(
+                registry=registry,
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                    before = json.load(response)
+                self.assertTrue(before["banked_resets_writable"])
+                self.assertEqual(before["accounts"][0]["banked_resets"]["count"], 0)
+
+                with urlopen(f"{base_url}/api/banked-resets", timeout=5) as response:
+                    listed = json.load(response)
+                account = listed["accounts"][0]
+                with self._post(
+                    f"{base_url}/api/banked-resets",
+                    {
+                        "action": "add",
+                        "product": account["product"],
+                        "account_key": account["account_key"],
+                        "expires_at": "2026-12-10",
+                        "note": "测试重置卡",
+                    },
+                ) as response:
+                    added = json.load(response)
+                self.assertTrue(added["ok"])
+
+                with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                    state = json.load(response)
+                state_account = state["accounts"][0]
+                self.assertEqual(state_account["banked_resets"]["count"], 1)
+                self.assertEqual(len(state_account["banked_reset_items"]), 1)
+                self.assertEqual(
+                    state_account["banked_reset_items"][0]["expires_at"],
+                    "2026-12-10",
+                )
+                self.assertEqual(
+                    state_account["banked_reset_key"]["product"],
+                    account["product"],
+                )
+                self.assertEqual(
+                    state_account["banked_reset_key"]["account_key"],
+                    account["account_key"],
+                )
+            finally:
+                server.close()
+
+    def test_non_local_mode_marks_banked_resets_read_only_in_state(self) -> None:
+        """非本机模式下 /api/state 的 banked_resets_writable 为 False。"""
+
+        with (
+            tempfile.TemporaryDirectory() as temporary_directory,
+            mock.patch(
+                "a_token_monitor.dashboard.server.dashboard_writable",
+                return_value=False,
+            ),
+        ):
+            root = Path(temporary_directory)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                    state = json.load(response)
+                self.assertFalse(state["banked_resets_writable"])
+            finally:
+                server.close()
+
     def test_frontend_sources_render_banked_reset_sections(self) -> None:
         """前端源码里有重置卡的渲染与请求函数（参照账号卡片测试的断言方式）。"""
 
         page = _DASHBOARD_HTML
         self.assertIn("account.banked_resets", page)
         self.assertIn("bankedReset.level", page)
+        self.assertIn("data-banked-reset-open", page)
+        self.assertIn("/api/banked-resets", page)
         settings_page = _SETTINGS_HTML
-        self.assertIn('id="banked-reset-content"', settings_page)
-        self.assertIn('id="banked-resets"', settings_page)
+        self.assertNotIn("banked-reset-content", settings_page)
+        self.assertNotIn('id="banked-resets"', settings_page)
 
 
 if __name__ == "__main__":

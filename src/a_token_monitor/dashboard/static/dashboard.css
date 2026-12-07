@@ -367,3 +367,25 @@
       .quota-chart { padding: 12px; }
     }
     .quota-flag { color: var(--yellow); }
+    .account-subtitle-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+    .account-subtitle .btn { text-transform: none; letter-spacing: 0; font-weight: 600; }
+    .banked-reset-dialog {
+      width: min(560px, calc(100vw - 32px));
+      max-width: 560px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--text);
+    }
+    .banked-reset-dialog::backdrop { background: var(--overlay-scrim); }
+    .banked-reset-dialog-panel {
+      margin: 0;
+      max-height: min(80vh, 640px);
+      overflow: auto;
+    }
+    .banked-reset-dialog-panel .panel-heading { align-items: center; }
+    .banked-reset-dialog .table-wrap { margin-top: 4px; }
+    .banked-reset-dialog table { min-width: 0; }
+    .banked-reset-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 12px; }
+    .banked-reset-form .field { flex: 1 1 140px; }
+    .banked-reset-form .btn { margin-bottom: 1px; }

@@ -57,6 +57,7 @@
       --track-strong: #2f4a63;
       --overlay-hover: rgba(255, 255, 255, .018);
       --overlay-chip: rgba(255, 255, 255, .045);
+      --overlay-scrim: rgba(0, 0, 0, .45);
       --muted-dim: #64778b;
       --muted-faint: #66798d;
       --muted-separator: #425366;
@@ -130,6 +131,7 @@
       --track-strong: #ccd7e3;
       --overlay-hover: rgba(16, 32, 48, .035);
       --overlay-chip: rgba(16, 32, 48, .05);
+      --overlay-scrim: rgba(15, 32, 56, .4);
       --muted-dim: #7c8a99;
       --muted-faint: #8694a3;
       --muted-separator: #b7c1cd;
