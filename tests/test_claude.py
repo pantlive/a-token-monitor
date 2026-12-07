@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Mapping
 from unittest import mock
 
+import pytest
+
 from _platform_support import requires_symlinks
 import a_token_monitor.claude as claude_module
 from a_token_monitor.claude import (
@@ -901,12 +903,39 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@pytest.fixture(autouse=True)
+def reset_cedar_ember_support() -> None:
+    """每个测试前后恢复 cedar_ember 参数，避免模块级标记串到下一例。"""
+
+    claude_module._reset_cedar_ember_support()
+    yield
+    claude_module._reset_cedar_ember_support()
+
+
+def _usage_windows_payload(**extra: object) -> dict[str, object]:
+    """带 five_hour / seven_day 的合成 usage 响应。"""
+
+    payload: dict[str, object] = {
+        "five_hour": {
+            "utilization": 21.0,
+            "resets_at": "2026-09-24T15:00:00Z",
+        },
+        "seven_day": {
+            "utilization": 74,
+            "resets_at": "2026-09-28T00:00:00Z",
+        },
+    }
+    payload.update(extra)
+    return payload
+
+
 class ClaudeQuotaTest(unittest.TestCase):
     """Claude Code OAuth usage 接口的额度读取（网络与 Keychain 全部注入/打桩）。"""
 
     def setUp(self) -> None:
         claude_module._clear_quota_cache()
         claude_module._clear_quota_backoff()
+        claude_module._reset_cedar_ember_support()
         # 中文注释：任何遗留测试也不能触发真实 OAuth 续期请求。
         post_patch = mock.patch.object(
             claude_module, "_http_post_json", return_value=(0, None)
@@ -917,6 +946,7 @@ class ClaudeQuotaTest(unittest.TestCase):
     def tearDown(self) -> None:
         claude_module._clear_quota_cache()
         claude_module._clear_quota_backoff()
+        claude_module._reset_cedar_ember_support()
 
     def _home_with_credentials(self, root: Path) -> Path:
         home = root / ".claude"
@@ -982,7 +1012,10 @@ class ClaudeQuotaTest(unittest.TestCase):
         # token 只能出现在 Authorization 头里，且带了正确的 beta 标记。
         self.assertEqual(len(calls), 1)
         url, headers = calls[0]
-        self.assertIn("/api/oauth/usage", url)
+        self.assertEqual(
+            url,
+            f"{claude_module._CLAUDE_USAGE_URL}?{claude_module._CLAUDE_CEDAR_EMBER_PARAM}",
+        )
         self.assertEqual(headers["Authorization"], "Bearer test-token-abc")
         self.assertEqual(headers["anthropic-beta"], "oauth-2025-04-20")
         self.assertNotIn("test-token-abc", repr(snapshot))
@@ -1786,6 +1819,299 @@ class ClaudeQuotaTest(unittest.TestCase):
             self.assertEqual(logs.count("credentials_expired"), 1)
             self.assertNotIn("test-token-abc", logs)
             self.assertNotIn("test-refresh", logs)
+
+    def test_cedar_ember_does_not_change_window_parse(self) -> None:
+        """带上 cedar_ember 后 five_hour / seven_day 的窗口解析与原来一样。"""
+
+        base = _usage_windows_payload()
+        with_credits = _usage_windows_payload(
+            cedar_ember={
+                "grants": [
+                    {
+                        "resets_left": 2,
+                        "starts_at": "2026-01-01T00:00:00Z",
+                        "ends_at": "2026-12-31T00:00:00Z",
+                    }
+                ]
+            }
+        )
+        now = datetime(2026, 6, 1, tzinfo=timezone.utc).timestamp()
+        original = claude_module._parse_claude_usage(base, observed_at=now)
+        updated = claude_module._parse_claude_usage(with_credits, observed_at=now)
+        self.assertIsNotNone(original)
+        self.assertIsNotNone(updated)
+        assert original is not None and updated is not None
+        self.assertEqual(original.windows, updated.windows)
+        self.assertEqual(updated.metadata.get("reset_credits_available"), "2")
+
+    def test_reset_credits_without_windows_does_not_invent_snapshot(self) -> None:
+        """只有重置卡、没有额度窗口时仍然返回 None。"""
+
+        snapshot = claude_module._parse_claude_usage(
+            {
+                "cedar_ember": {
+                    "grants": [{"resets_left": 3, "ends_at": "2026-12-31T00:00:00Z"}]
+                }
+            },
+            observed_at=1_000.0,
+        )
+        self.assertIsNone(snapshot)
+
+    def test_parse_claude_reset_credits_sums_active_grants(self) -> None:
+        """多批次只把正在生效的 resets_left 加起来。"""
+
+        now = datetime(2026, 6, 15, tzinfo=timezone.utc).timestamp()
+        metadata = claude_module._parse_claude_reset_credits(
+            {
+                "cedar_ember": {
+                    "grants": [
+                        {
+                            "resets_left": 2,
+                            "starts_at": "2026-01-01T00:00:00Z",
+                            "ends_at": "2026-12-01T00:00:00Z",
+                        },
+                        {
+                            "resets_left": "3",
+                            "starts_at": "",
+                            "ends_at": "2026-12-20T00:00:00Z",
+                        },
+                    ]
+                }
+            },
+            now,
+        )
+        self.assertEqual(metadata["reset_credits_available"], "5")
+        nearest = claude_module._timestamp("2026-12-01T00:00:00Z")
+        self.assertEqual(
+            metadata["reset_credits_nearest_expires_at"],
+            str(int(nearest) if nearest == int(nearest) else nearest),
+        )
+
+    def test_parse_claude_reset_credits_skips_expired_and_future_grants(self) -> None:
+        """已过期和还没开始的批次不计入张数。"""
+
+        now = datetime(2026, 6, 15, tzinfo=timezone.utc).timestamp()
+        metadata = claude_module._parse_claude_reset_credits(
+            {
+                "cedar_ember": {
+                    "grants": [
+                        {
+                            "resets_left": 9,
+                            "starts_at": "2026-01-01T00:00:00Z",
+                            "ends_at": "2026-06-01T00:00:00Z",
+                        },
+                        {
+                            "resets_left": 8,
+                            "starts_at": "2026-07-01T00:00:00Z",
+                            "ends_at": "2026-12-01T00:00:00Z",
+                        },
+                        {
+                            "resets_left": 1,
+                            "starts_at": "2026-01-01T00:00:00Z",
+                            "ends_at": "2026-12-31T00:00:00Z",
+                        },
+                    ]
+                }
+            },
+            now,
+        )
+        self.assertEqual(metadata["reset_credits_available"], "1")
+
+    def test_parse_claude_reset_credits_counts_paused_and_unusable(self) -> None:
+        """paused 和 usable_now=false 的批次照样计入。"""
+
+        now = datetime(2026, 6, 15, tzinfo=timezone.utc).timestamp()
+        metadata = claude_module._parse_claude_reset_credits(
+            {
+                "cedar_ember": {
+                    "grants": [
+                        {
+                            "resets_left": 2,
+                            "paused": True,
+                            "usable_now": False,
+                            "ends_at": "2026-12-31T00:00:00Z",
+                        }
+                    ]
+                }
+            },
+            now,
+        )
+        self.assertEqual(metadata["reset_credits_available"], "2")
+
+    def test_parse_claude_reset_credits_handles_invalid_resets_left(self) -> None:
+        """resets_left 是字符串数字、负数或非法值时不抛异常。"""
+
+        now = datetime(2026, 6, 15, tzinfo=timezone.utc).timestamp()
+        metadata = claude_module._parse_claude_reset_credits(
+            {
+                "cedar_ember": {
+                    "grants": [
+                        {"resets_left": "4", "ends_at": "2026-12-31T00:00:00Z"},
+                        {"resets_left": -2, "ends_at": "2026-12-31T00:00:00Z"},
+                        {"resets_left": "nope", "ends_at": "2026-12-31T00:00:00Z"},
+                        {"resets_left": True, "ends_at": "2026-12-31T00:00:00Z"},
+                    ]
+                }
+            },
+            now,
+        )
+        self.assertEqual(metadata["reset_credits_available"], "4")
+
+    def test_parse_claude_reset_credits_missing_or_empty(self) -> None:
+        """没有 cedar_ember 不写键；grants 为空列表时 available=0。"""
+
+        now = 1_000.0
+        self.assertEqual(claude_module._parse_claude_reset_credits({}, now), {})
+        self.assertEqual(
+            claude_module._parse_claude_reset_credits({"five_hour": {}}, now),
+            {},
+        )
+        self.assertEqual(
+            claude_module._parse_claude_reset_credits("not-object", now),
+            {},
+        )
+        self.assertEqual(
+            claude_module._parse_claude_reset_credits(
+                {"cedar_ember": {"eligible": True}}, now
+            ),
+            {},
+        )
+        self.assertEqual(
+            claude_module._parse_claude_reset_credits(
+                {"cedar_ember": {"grants": []}}, now
+            ),
+            {"reset_credits_available": "0"},
+        )
+
+    def test_parse_claude_reset_credits_nearest_expiry_ignores_zero_left(self) -> None:
+        """最近过期只看剩余张数大于 0 的生效批次。"""
+
+        now = datetime(2026, 6, 15, tzinfo=timezone.utc).timestamp()
+        metadata = claude_module._parse_claude_reset_credits(
+            {
+                "cedar_ember": {
+                    "grants": [
+                        {
+                            "resets_left": 0,
+                            "ends_at": "2026-07-01T00:00:00Z",
+                        },
+                        {
+                            "resets_left": 2,
+                            "ends_at": "2026-12-01T00:00:00Z",
+                        },
+                    ]
+                }
+            },
+            now,
+        )
+        nearest = claude_module._timestamp("2026-12-01T00:00:00Z")
+        self.assertEqual(metadata["reset_credits_available"], "2")
+        self.assertEqual(
+            metadata["reset_credits_nearest_expires_at"],
+            str(int(nearest) if nearest == int(nearest) else nearest),
+        )
+
+    def test_usage_request_includes_cedar_ember_param(self) -> None:
+        """第一次请求的 URL 带 cedar_ember 参数。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+            get = mock.Mock(
+                return_value=(200, {"five_hour": {"utilization": 10}})
+            )
+            self.assertIsNotNone(
+                read_claude_quota(home, now=1000.0, http_get_json=get)
+            )
+        self.assertEqual(
+            get.call_args.args[0],
+            f"{claude_module._CLAUDE_USAGE_URL}?{claude_module._CLAUDE_CEDAR_EMBER_PARAM}",
+        )
+
+    def test_cedar_ember_400_retries_without_param_and_remembers(self) -> None:
+        """返回 400 后去掉参数重发；之后的调用不再带参数。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+            urls: list[str] = []
+
+            def fake_get(
+                url: str,
+                headers: Mapping[str, str],
+                timeout: float,
+            ) -> tuple[int, object]:
+                urls.append(url)
+                if claude_module._CLAUDE_CEDAR_EMBER_PARAM in url:
+                    return 400, {}
+                return 200, {"five_hour": {"utilization": 11}}
+
+            first = read_claude_quota(home, now=1000.0, http_get_json=fake_get)
+            self.assertIsNotNone(first)
+            assert first is not None
+            self.assertEqual(first.windows[0].used_percent, 11)
+            self.assertEqual(
+                urls,
+                [
+                    f"{claude_module._CLAUDE_USAGE_URL}?{claude_module._CLAUDE_CEDAR_EMBER_PARAM}",
+                    claude_module._CLAUDE_USAGE_URL,
+                ],
+            )
+            claude_module._clear_quota_cache()
+            second = read_claude_quota(home, now=1301.0, http_get_json=fake_get)
+            self.assertIsNotNone(second)
+            self.assertEqual(urls[-1], claude_module._CLAUDE_USAGE_URL)
+            self.assertEqual(len(urls), 3)
+
+    def test_cedar_ember_422_also_disables_param(self) -> None:
+        """422 与 400 一样视为参数不被支持。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            home = self._home_with_credentials(Path(temporary_directory))
+            get = mock.Mock(
+                side_effect=[
+                    (422, {}),
+                    (200, {"five_hour": {"utilization": 8}}),
+                ]
+            )
+            snapshot = read_claude_quota(home, now=1000.0, http_get_json=get)
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(
+                get.call_args_list[0].args[0],
+                f"{claude_module._CLAUDE_USAGE_URL}?{claude_module._CLAUDE_CEDAR_EMBER_PARAM}",
+            )
+            self.assertEqual(
+                get.call_args_list[1].args[0], claude_module._CLAUDE_USAGE_URL
+            )
+
+    def test_401_refresh_call_count_unchanged_with_cedar_ember(self) -> None:
+        """带上 cedar_ember 后，401 续期流程的 usage 调用次数仍是两次。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = self._home_with_credentials(Path(temporary))
+            get = mock.Mock(
+                side_effect=[
+                    (401, {}),
+                    (200, {"five_hour": {"utilization": 10}}),
+                ]
+            )
+            post = mock.Mock(
+                return_value=(
+                    200,
+                    {"access_token": "example-new-access", "expires_in": 3600},
+                )
+            )
+            result = read_claude_quota(
+                home, now=1000, http_get_json=get, http_post_json=post
+            )
+            self.assertIsNotNone(result)
+            self.assertEqual(get.call_count, 2)
+            post.assert_called_once()
+            usage_url = (
+                f"{claude_module._CLAUDE_USAGE_URL}"
+                f"?{claude_module._CLAUDE_CEDAR_EMBER_PARAM}"
+            )
+            self.assertEqual(get.call_args_list[0].args[0], usage_url)
+            self.assertEqual(get.call_args_list[1].args[0], usage_url)
 
 
 class ClaudeRefreshLockTest(unittest.TestCase):
