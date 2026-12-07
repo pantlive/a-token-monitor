@@ -6998,6 +6998,117 @@ class BankedResetDashboardTests(unittest.TestCase):
         self.assertNotIn("banked-reset-content", settings_page)
         self.assertNotIn('id="banked-resets"', settings_page)
 
+    def test_frontend_shows_auto_captured_reset_expiry_date(self) -> None:
+        """自动捕获的重置卡要显示最近过期日：弹窗提示语与账号卡片标题行都要带日期。"""
+
+        page = _DASHBOARD_HTML
+        # 弹窗提示语引用自动数据的过期日，并把日期写进文案。
+        self.assertIn("autoReset.nearest_expires_at", page)
+        self.assertIn("最近一张 ${autoExpiryDate} 过期", page)
+        # 账号卡片的重置卡标签带上日期（放在标题行，不依赖会被 line-clamp 截断的 .account-meta）。
+        self.assertIn("自动 ${autoCount} 张 · 最近 ${autoExpiry} 过期 · 手动 ${resetCount} 张", page)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证重置卡日期渲染")
+    def test_auto_captured_reset_expiry_date_is_rendered(self) -> None:
+        """真正跑一遍渲染：卡片标题行与弹窗提示语都要出现自动捕获的过期日。"""
+
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const escapeHtml =") : _DASHBOARD_HTML.index(
+                "  const formatRelativeTime ="
+            )
+        ]
+        card_renderer = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaStaleBadge =") : _DASHBOARD_HTML.index(
+                "  // 运行健康徽标"
+            )
+        ]
+        script = (
+            helpers
+            + card_renderer
+            + """
+const assert = require('node:assert/strict');
+const card = {innerHTML: '', querySelectorAll: () => []};
+const dialog = {dataset: {}};
+const dialogBody = {innerHTML: ''};
+const dialogTitle = {textContent: ''};
+const document = {
+  getElementById: (id) => ({
+    'account-list': card,
+    'quota-source': {textContent: ''},
+    'account-section-count': {textContent: ''},
+    'banked-reset-dialog': dialog,
+    'banked-reset-dialog-body': dialogBody,
+    'banked-reset-dialog-title': dialogTitle
+  })[id] || null
+};
+const accountProfileLabel = (value) => value;
+const accountProductLabel = () => 'Codex';
+const planLabel = (value) => value || '';
+const distinctSorted = (values) => [...new Set(values.filter(Boolean))].sort();
+const subscriptionInitials = () => 'CX';
+const speedBadge = () => '';
+const speedNote = () => '';
+const renderQuotaRows = () => '';
+const renderSessionTable = () => '';
+const state = {banked_resets_writable: true, accounts: [], quotas: [], sessions: []};
+
+// 1) 有自动数据且带过期日：卡片标题行显示简写日期，弹窗提示语显示完整日期。
+state.accounts = [{
+  name: 'codex-main',
+  account_id: '00000000-0000-4000-8000-000000000000',
+  banked_reset_key: {product: 'codex', account_key: 'codex-main'},
+  banked_resets: {count: 0, nearest_expires_at: null, level: 'ok'},
+  banked_reset_items: [],
+  banked_resets_auto: {count: 1, nearest_expires_at: '2026-12-25', source: 'Codex CLI'}
+}];
+renderAccounts(state);
+assert.ok(card.innerHTML.includes('12-25'), '卡片标题行应显示简写的过期日');
+assert.ok(!card.innerHTML.includes('2026-12-25'), '卡片标题行用简写日期');
+renderBankedResetDialog({
+  product: 'codex', accountKey: 'codex-main', displayName: 'codex-main',
+  items: [], writable: true, autoReset: state.accounts[0].banked_resets_auto
+});
+assert.ok(dialogBody.innerHTML.includes('2026-12-25'), '弹窗提示语应出现自动捕获的过期日');
+assert.ok(dialogBody.innerHTML.includes('1'), '弹窗提示语应保留张数');
+
+// 2) 自动数据没有过期日：不显示日期，也不留下多余的分隔符。
+state.accounts[0].banked_resets_auto = {count: 2, nearest_expires_at: null, source: 'Codex CLI'};
+renderAccounts(state);
+assert.ok(!card.innerHTML.includes('12-25'), '没有过期日时卡片不应显示日期');
+renderBankedResetDialog({
+  product: 'codex', accountKey: 'codex-main', displayName: 'codex-main',
+  items: [], writable: true, autoReset: state.accounts[0].banked_resets_auto
+});
+assert.ok(!dialogBody.innerHTML.includes('2026-12-25'), '没有过期日时弹窗不应出现日期');
+
+// 3) 完全没有自动数据：提示语保持原样。
+renderBankedResetDialog({
+  product: 'claude', accountKey: 'claude-main', displayName: 'claude-main',
+  items: [], writable: true, autoReset: null
+});
+assert.ok(dialogBody.innerHTML.includes(NO_AUTO_TEXT), '没有自动数据时提示语保持原样');
+console.log('ok');
+"""
+        )
+        for language in ("zh", "en"):
+            with self.subTest(language=language):
+                # 「该 CLI 不提供重置卡数据，只能手动录入」按语言取期望文案。
+                no_auto_text = substitute("该 CLI 不提供重置卡数据，只能手动录入", language)
+                result = subprocess.run(
+                    [
+                        shutil.which("node"),
+                        "-e",
+                        substitute(script, language).replace(
+                            "NO_AUTO_TEXT", json.dumps(no_auto_text, ensure_ascii=False)
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2602,8 +2602,12 @@
       const resetAccountKey = resetKey.account_key || '';
       const resetItems = Array.isArray(account.banked_reset_items) ? account.banked_reset_items : [];
       const resetCount = bankedReset && bankedReset.count != null ? bankedReset.count : resetItems.length;
+      // 中文注释：日期放在标题行而不是 .account-meta 里——后者有 line-clamp 2，会被前面的
+      // Account ID、Profile、来源截掉，自动捕获的过期日就看不到了。
       const resetCountLabel = hasAutoReset
-        ? `自动 ${autoCount} 张 · 手动 ${resetCount} 张`
+        ? (autoExpiry
+          ? `自动 ${autoCount} 张 · 最近 ${autoExpiry} 过期 · 手动 ${resetCount} 张`
+          : `自动 ${autoCount} 张 · 手动 ${resetCount} 张`)
         : `${resetCount} 张`;
       const resetsWritable = state.banked_resets_writable !== false && Boolean(resetProduct && resetAccountKey);
       const resetManageTitle = resetsWritable
@@ -2704,8 +2708,13 @@
     const table = rows
       ? `<div class="table-wrap"><table class="tight"><thead><tr><th>过期日</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
       : '<div class="empty-state"><span class="empty-title">还没有重置卡</span></div>';
+    // 中文注释：自动捕获的重置卡来自 CLI 额度 metadata，最近过期日也一并带出来；
+    // 手动记录只用于到期提醒，两边不混在一起，免得把自动数据误删。
+    const autoExpiryDate = autoReset && autoReset.nearest_expires_at
+      ? String(autoReset.nearest_expires_at)
+      : '';
     const autoHint = autoReset && autoReset.count != null
-      ? `CLI 已提供 ${autoReset.count} 张，手动记录只用于到期提醒`
+      ? `CLI 已提供 ${autoReset.count} 张${autoExpiryDate ? `，最近一张 ${autoExpiryDate} 过期` : ''}，手动记录只用于到期提醒`
       : '该 CLI 不提供重置卡数据，只能手动录入';
     const locked = writable ? '' : '<p class="quota-note">Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。</p>';
     const form = writable
