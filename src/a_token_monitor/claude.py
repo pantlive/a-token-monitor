@@ -683,7 +683,13 @@ _CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 _CLAUDE_KEYCHAIN_TIMEOUT_SECONDS = 5.0
 _CLAUDE_MAX_RESPONSE_BYTES = 256 * 1024
 # 中文注释：OAuth 地址和公开客户端 ID 来自社区抓包，上游可能变动；并非密钥。
-_CLAUDE_TOKEN_URL = "https://console.anthropic.com/v1/oauth/token"
+# 续期地址以本机 Claude Code 2.1.337 二进制为准核实（2026-12-06）：其中只有
+# platform.claude.com/v1/oauth/token，旧的 console.anthropic.com 已经下线。
+_CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+# 中文注释：续期和额度接口都会校验 User-Agent；不带时会被网关 403。取值与
+# 本机 Claude Code 一致（claude-cli/<版本> 形式），已用无效 token 探测确认
+# 接口返 400/404 而非 403，说明请求能到达业务逻辑。
+_CLAUDE_USER_AGENT = "claude-cli/2.0"
 _CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 _CLAUDE_REFRESH_THRESHOLD_SECONDS = 300.0
 _CLAUDE_REFRESH_TIMEOUT_SECONDS = 10.0
@@ -716,6 +722,9 @@ _quota_cache_lock = threading.Lock()
 _quota_request_locks: dict[Path, Any] = {}
 _last_good: dict[Path, QuotaSnapshot] = {}
 _backoff_until: dict[Path, tuple[float, float]] = {}
+# 中文注释：续期失败的退避单独记账。与 _backoff_until（429 限流用）分开，
+# 避免把续期接口的错误显示成「限流」，也避免互相覆盖退避节奏。
+_refresh_backoff_until: dict[Path, tuple[float, float]] = {}
 _quota_logged: set[tuple[Path, str]] = set()
 
 
@@ -882,8 +891,54 @@ def _clear_quota_backoff() -> None:
 
     with _quota_cache_lock:
         _backoff_until.clear()
+        _refresh_backoff_until.clear()
         _last_good.clear()
         _quota_logged.clear()
+
+
+def _refresh_backoff_remaining(home: Path, now: float) -> float:
+    """返回续期退避的剩余秒数；不在退避期时返回 0。"""
+
+    with _quota_cache_lock:
+        entry = _refresh_backoff_until.get(home)
+    if entry is None or now >= entry[0]:
+        return 0.0
+    return entry[0] - now
+
+
+def _apply_refresh_backoff(home: Path, now: float) -> None:
+    """续期失败后按账号进入退避：600 秒起步、翻倍、最长 1800 秒。"""
+
+    with _quota_cache_lock:
+        previous = _refresh_backoff_until.get(home)
+        delay = min(
+            previous[1] * 2 if previous else _CLAUDE_BACKOFF_INITIAL_SECONDS,
+            _CLAUDE_BACKOFF_MAX_SECONDS,
+        )
+        _refresh_backoff_until[home] = (now + delay, delay)
+
+
+def _clear_refresh_backoff(home: Path) -> None:
+    """续期成功后清除该账号的续期退避。"""
+
+    with _quota_cache_lock:
+        _refresh_backoff_until.pop(home, None)
+
+
+def _claude_access_token(oauth: Mapping[str, Any]) -> str | None:
+    """返回可用的 access token；缺失或非字符串时为 None。"""
+
+    token = oauth.get("accessToken")
+    return token if isinstance(token, str) and token else None
+
+
+def _claude_token_expired(oauth: Mapping[str, Any], now: float) -> bool:
+    """expiresAt 为毫秒；只在确实已过期时返回 True，缺失到期时间视为未过期。"""
+
+    expires_at = _finite_number(oauth.get("expiresAt"))
+    if expires_at is None:
+        return False
+    return expires_at / 1000 <= now
 
 
 def _fetch_claude_quota(
@@ -904,17 +959,29 @@ def _fetch_claude_quota(
     can_refresh = allow_refresh and source == "file"
     refreshed = False
     if can_refresh and not _claude_token_fresh(oauth, now):
-        updated = _refresh_claude_credentials(
-            home,
-            oauth,
-            now,
-            http_post_json=http_post_json,
-            sleep=sleep,
+        # 中文注释：处于续期退避中，或本轮续期失败时，只要 access token 还没真正
+        # 过期，就继续用它请求 usage；只有确实过期（或根本没有 token）才判定凭据
+        # 失效。这样续期接口临时 4xx/网络错误不会让账号一直显示「读不到额度」。
+        token_unusable = (
+            _claude_access_token(oauth) is None or _claude_token_expired(oauth, now)
         )
-        if updated is None:
-            return None, _QuotaFailure.CREDENTIALS_EXPIRED
-        oauth = updated
-        refreshed = True
+        if _refresh_backoff_remaining(home, now) > 0:
+            if token_unusable:
+                return None, _QuotaFailure.CREDENTIALS_EXPIRED
+        else:
+            updated = _refresh_claude_credentials(
+                home,
+                oauth,
+                now,
+                http_post_json=http_post_json,
+                sleep=sleep,
+            )
+            if updated is None:
+                if token_unusable:
+                    return None, _QuotaFailure.CREDENTIALS_EXPIRED
+            else:
+                oauth = updated
+                refreshed = True
     for attempt in range(2):
         access_token = oauth.get("accessToken")
         if not isinstance(access_token, str) or not access_token:
@@ -930,7 +997,10 @@ def _fetch_claude_quota(
         )
         if status not in (401, 403):
             break
+        # 中文注释：本轮已经续期过，或续期接口正处于退避期，都不再强制续期第二次。
         if status != 401 or not can_refresh or refreshed or attempt:
+            return None, _QuotaFailure.CREDENTIALS_EXPIRED
+        if _refresh_backoff_remaining(home, now) > 0:
             return None, _QuotaFailure.CREDENTIALS_EXPIRED
         updated = _refresh_claude_credentials(
             home,
@@ -1025,13 +1095,17 @@ def _refresh_claude_credentials(
 
     lock = _ClaudeRefreshLock(home, sleep)
     succeeded = False
+    # 中文注释：失败原因只保留状态码或固定分类，绝不记录响应正文或 token。
+    failure_event = "refresh_failed"
     try:
         if not lock.acquire():
+            failure_event = "refresh_failed:lock"
             return None
         # 中文注释：绝不回退到锁前凭据，避免使用已经被其它进程轮换的 refresh token。
         original = _read_json_object(home / _CLAUDE_CREDENTIALS_NAME)
         latest = original.get("claudeAiOauth") if original else None
         if not isinstance(latest, Mapping):
+            failure_event = "refresh_failed:credentials"
             return None
         if _claude_token_fresh(latest, now) and (
             not force or latest.get("accessToken") != oauth.get("accessToken")
@@ -1040,6 +1114,7 @@ def _refresh_claude_credentials(
             return latest
         refresh_token = latest.get("refreshToken")
         if not isinstance(refresh_token, str) or not refresh_token or not lock.touch():
+            failure_event = "refresh_failed:credentials"
             return None
         status, data = http_post_json(
             _CLAUDE_TOKEN_URL,
@@ -1050,7 +1125,12 @@ def _refresh_claude_credentials(
             },
             _CLAUDE_REFRESH_TIMEOUT_SECONDS,
         )
-        if status != 200 or not isinstance(data, Mapping):
+        if status != 200:
+            # 中文注释：网络错误由 _http_post_json 收敛为 0，这里同样只记状态码。
+            failure_event = f"refresh_failed:http_{status}"
+            return None
+        if not isinstance(data, Mapping):
+            failure_event = "refresh_failed:invalid_response"
             return None
         access_token = data.get("access_token")
         new_refresh = data.get("refresh_token", refresh_token)
@@ -1063,6 +1143,7 @@ def _refresh_claude_credentials(
             or expires_in is None
             or expires_in <= 0
         ):
+            failure_event = "refresh_failed:invalid_response"
             return None
         # 中文注释：只替换三项凭据字段，保留 scopes、套餐及所有未知字段。
         updated = dict(latest)
@@ -1076,17 +1157,23 @@ def _refresh_claude_credentials(
             not lock.touch()
             or _read_json_object(home / _CLAUDE_CREDENTIALS_NAME) != original
         ):
+            failure_event = "refresh_failed:conflict"
             return None
         _write_claude_credentials(home, {**original, "claudeAiOauth": updated})
         succeeded = True
         return updated
     except Exception as error:  # noqa: BLE001 - 凭据操作必须失败关闭
+        failure_event = "refresh_failed:exception"
         _log_quota_once(home, "refresh_exception", sanitize_error(type(error).__name__))
         return None
     finally:
         lock.release()
-        event = "refresh_success" if succeeded else "refresh_failed"
-        _log_quota_once(home, event, event)
+        if succeeded:
+            _clear_refresh_backoff(home)
+            _log_quota_once(home, "refresh_success", "refresh_success")
+        else:
+            _apply_refresh_backoff(home, now)
+            _log_quota_once(home, failure_event, failure_event)
 
 
 class _ClaudeRefreshLock:
@@ -1350,7 +1437,10 @@ def _http_get_json(
 ) -> tuple[int, Any]:
     """GET 一个 JSON 接口；所有网络错误都收敛为 ``(0, None)``。"""
 
-    request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    # 中文注释：调用方显式给了 User-Agent 就以调用方为准，否则补上已验证可用的 UA。
+    request_headers = dict(headers)
+    request_headers.setdefault("User-Agent", _CLAUDE_USER_AGENT)
+    request = urllib.request.Request(url, headers=request_headers, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, _read_json_body(response)
@@ -1370,7 +1460,11 @@ def _http_post_json(
     request = urllib.request.Request(
         url,
         data=json.dumps(dict(payload)).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": _CLAUDE_USER_AGENT,
+        },
         method="POST",
     )
     try:

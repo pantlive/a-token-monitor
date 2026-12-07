@@ -1436,12 +1436,13 @@ class ClaudeQuotaTest(unittest.TestCase):
                 "Bearer example-concurrent-access",
             )
 
-    def test_failed_refresh_keeps_file_and_returns_stale_quota(self) -> None:
-        """明确失败和异常响应均不重试、不改文件，返回带凭据原因的旧额度。"""
+    def test_failed_refresh_uses_existing_token_when_not_expired(self) -> None:
+        """续期失败但 token 尚未真正过期时，用旧 token 读到实时额度且不改文件。"""
 
         responses = [
             (400, {}),
             (401, {}),
+            (403, {}),
             (429, {}),
             (500, {}),
             (200, {}),
@@ -1455,7 +1456,37 @@ class ClaudeQuotaTest(unittest.TestCase):
                 home = self._home_with_credentials(Path(temporary))
                 get = mock.Mock(return_value=(200, {"five_hour": {"utilization": 30}}))
                 good = read_claude_quota(home, now=1000, http_get_json=get)
+                # 到期时间还剩余 100 秒：落入续期窗口但尚未真正过期。
                 self._set_oauth(home, expiresAt=1_200_000)
+                path = home / ".credentials.json"
+                original = path.read_bytes()
+                post = mock.Mock(return_value=response)
+                result = read_claude_quota(
+                    home, now=1100, http_get_json=get, http_post_json=post
+                )
+                assert good is not None and result is not None
+                # 续期失败不应退化成旧快照，而是继续用旧 token 读到实时额度。
+                self.assertEqual(result.observed_at, 1100)
+                self.assertEqual(result.metadata, {})
+                self.assertEqual(path.read_bytes(), original)
+                post.assert_called_once()
+                # 首轮良好读取 1 次 + 本轮用旧 token 读取 1 次。
+                self.assertEqual(get.call_count, 2)
+
+    def test_failed_refresh_returns_expired_quota_when_token_expired(self) -> None:
+        """token 确实过期且续期失败时，返回旧额度并标记 credentials_expired。"""
+
+        responses = [(400, {}), (403, {}), (500, {})]
+        for response in responses:
+            with (
+                self.subTest(response=response),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                home = self._home_with_credentials(Path(temporary))
+                get = mock.Mock(return_value=(200, {"five_hour": {"utilization": 30}}))
+                good = read_claude_quota(home, now=1000, http_get_json=get)
+                # 到期时间已经过去：确实过期，不能再用旧 token。
+                self._set_oauth(home, expiresAt=1_000_000)
                 path = home / ".credentials.json"
                 original = path.read_bytes()
                 post = mock.Mock(return_value=response)
@@ -1468,10 +1499,79 @@ class ClaudeQuotaTest(unittest.TestCase):
                     stale.metadata,
                     {"stale": "1", "stale_reason": "credentials_expired"},
                 )
-                self.assertEqual(good.metadata, {})
                 self.assertEqual(path.read_bytes(), original)
                 post.assert_called_once()
+                # 过期后直接返回旧额度，不再发 usage 请求。
                 self.assertEqual(get.call_count, 1)
+
+    def test_refresh_uses_platform_token_url(self) -> None:
+        """续期请求必须打到新的 platform.claude.com 地址。"""
+
+        self.assertEqual(
+            claude_module._CLAUDE_TOKEN_URL,
+            "https://platform.claude.com/v1/oauth/token",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            home = self._home_with_credentials(Path(temporary))
+            self._set_oauth(home, expiresAt=1_000_000)
+            post = mock.Mock(
+                return_value=(
+                    200,
+                    {"access_token": "example-new-access", "expires_in": 3600},
+                )
+            )
+            get = mock.Mock(
+                return_value=(200, {"five_hour": {"utilization": 10}})
+            )
+            self.assertIsNotNone(
+                read_claude_quota(
+                    home, now=1000, http_get_json=get, http_post_json=post
+                )
+            )
+            self.assertEqual(
+                post.call_args.args[0], "https://platform.claude.com/v1/oauth/token"
+            )
+
+    def test_refresh_backoff_skips_post_then_retries(self) -> None:
+        """续期失败后，退避期内不再发续期请求，过了退避期会再试一次。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = self._home_with_credentials(Path(temporary))
+            # 已过期，每次都会尝试续期。
+            self._set_oauth(home, expiresAt=1_000_000)
+            post = mock.Mock(return_value=(403, {}))
+            get = mock.Mock(return_value=(200, {"five_hour": {"utilization": 10}}))
+            read_claude_quota(home, now=1000, http_get_json=get, http_post_json=post)
+            self.assertEqual(post.call_count, 1)
+            # 600 秒退避期内不再打续期接口。
+            read_claude_quota(home, now=1300, http_get_json=get, http_post_json=post)
+            self.assertEqual(post.call_count, 1)
+            # 过了退避期再试一次。
+            read_claude_quota(home, now=1601, http_get_json=get, http_post_json=post)
+            self.assertEqual(post.call_count, 2)
+
+    def test_refresh_failure_logs_http_status_without_tokens(self) -> None:
+        """续期失败只记录 http 状态码分类，日志里不出现 token 或响应正文。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = self._home_with_credentials(Path(temporary))
+            self._set_oauth(home, expiresAt=1_000_000)
+            access = json.loads(
+                (home / ".credentials.json").read_text(encoding="utf-8")
+            )["claudeAiOauth"]["accessToken"]
+            leaked_body = "response-body-token-xyz"
+            post = mock.Mock(return_value=(403, {"error": leaked_body}))
+            with self.assertLogs(claude_module.__name__, level="INFO") as captured:
+                read_claude_quota(
+                    home,
+                    now=1100,
+                    http_get_json=mock.Mock(),
+                    http_post_json=post,
+                )
+            logs = "\n".join(captured.output)
+            self.assertIn("http_403", logs)
+            for token in (access, "test-refresh", leaked_body):
+                self.assertNotIn(token, logs)
 
     def test_unavailable_lock_does_not_refresh(self) -> None:
         """别的进程持有新锁时，放弃本轮且不删除别人的锁。"""
@@ -1793,6 +1893,40 @@ class ClaudeHttpPostTest(unittest.TestCase):
                 ),
                 (200, None),
             )
+
+    def test_http_helpers_send_user_agent(self) -> None:
+        """POST/GET 都带 claude-cli User-Agent；GET 以调用方显式 UA 为准。"""
+
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.read.return_value = b"{}"
+        with mock.patch.object(
+            claude_module.urllib.request, "urlopen", return_value=response
+        ) as opened:
+            claude_module._http_post_json(
+                "https://example.com/oauth/token", {}, 10
+            )
+            post_request = opened.call_args.args[0]
+            self.assertEqual(
+                post_request.get_header("User-agent"),
+                claude_module._CLAUDE_USER_AGENT,
+            )
+
+            claude_module._http_get_json(
+                "https://example.com/usage", {"Accept": "application/json"}, 10
+            )
+            get_request = opened.call_args.args[0]
+            self.assertEqual(
+                get_request.get_header("User-agent"),
+                claude_module._CLAUDE_USER_AGENT,
+            )
+
+            claude_module._http_get_json(
+                "https://example.com/usage", {"User-Agent": "custom/9"}, 10
+            )
+            custom_request = opened.call_args.args[0]
+            self.assertEqual(custom_request.get_header("User-agent"), "custom/9")
 
     def test_atomic_replace_failure_keeps_original_and_cleans_tempfile(self) -> None:
         """替换失败时保留原凭据字节，临时凭据不能遗留在目录中。"""
