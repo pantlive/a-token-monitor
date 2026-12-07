@@ -36,7 +36,7 @@ from typing import Any, Mapping, Sequence
 from .agents import scan_running_agents
 from .health import sanitize_error
 from .multi_models import DetectionConfidence, SessionStatus, TrackedSession
-from .quota import QuotaSnapshot, QuotaWindow
+from .quota import QuotaSnapshot, QuotaWindow, _non_negative_int
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -676,6 +676,10 @@ _POLICY_CACHE: dict[Path, tuple[float, bool]] = {}
 # Keychain 只读。失败时最多保留 6 小时的旧快照，并保留真实观测时间。
 
 _CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+# 中文注释：网页 usage 用这个开关返回重置卡；OAuth 接口同样认它。
+# 服务端若 400/422 拒绝，就记住并不再带，避免额度请求一起失败。
+_CLAUDE_CEDAR_EMBER_PARAM = "cedar_ember=true"
+_cedar_ember_unsupported = False
 _CLAUDE_USAGE_BETA = "oauth-2025-04-20"
 _CLAUDE_USAGE_TIMEOUT_SECONDS = 8.0
 _CLAUDE_CREDENTIALS_NAME = ".credentials.json"
@@ -941,6 +945,49 @@ def _claude_token_expired(oauth: Mapping[str, Any], now: float) -> bool:
     return expires_at / 1000 <= now
 
 
+def _claude_usage_url() -> str:
+    """带上重置卡参数；已被服务端拒绝后回退到裸 URL。"""
+
+    if _cedar_ember_unsupported:
+        return _CLAUDE_USAGE_URL
+    return f"{_CLAUDE_USAGE_URL}?{_CLAUDE_CEDAR_EMBER_PARAM}"
+
+
+def _reset_cedar_ember_support() -> None:
+    """测试用：恢复 cedar_ember 参数，模拟新进程。"""
+
+    global _cedar_ember_unsupported
+    _cedar_ember_unsupported = False
+
+
+def _request_claude_usage(
+    http_get_json: _HttpJsonCaller,
+    access_token: str,
+) -> tuple[int, Any]:
+    """请求 usage；参数被 400/422 拒绝时去掉参数再发一次，不占用 401 续期次数。"""
+
+    global _cedar_ember_unsupported
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "anthropic-beta": _CLAUDE_USAGE_BETA,
+        "Accept": "application/json",
+    }
+    used_param = not _cedar_ember_unsupported
+    status, payload = http_get_json(
+        _claude_usage_url() if used_param else _CLAUDE_USAGE_URL,
+        headers,
+        _CLAUDE_USAGE_TIMEOUT_SECONDS,
+    )
+    if status in (400, 422) and used_param:
+        _cedar_ember_unsupported = True
+        status, payload = http_get_json(
+            _CLAUDE_USAGE_URL,
+            headers,
+            _CLAUDE_USAGE_TIMEOUT_SECONDS,
+        )
+    return status, payload
+
+
 def _fetch_claude_quota(
     home: Path,
     now: float,
@@ -951,7 +998,10 @@ def _fetch_claude_quota(
     sleep: Callable[[float], None],
     allow_refresh: bool,
 ) -> tuple[QuotaSnapshot | None, _QuotaFailure | None]:
-    """续期并请求额度，最多续期一次、最多重发一次用量请求。"""
+    """续期并请求额度，最多续期一次、最多重发一次用量请求。
+
+    cedar_ember 被拒绝时会额外去掉参数再请求一次，这次不占用上面的续期次数。
+    """
 
     oauth, source = _read_claude_oauth(home, keychain_reader)
     if oauth is None:
@@ -986,15 +1036,7 @@ def _fetch_claude_quota(
         access_token = oauth.get("accessToken")
         if not isinstance(access_token, str) or not access_token:
             return None, _QuotaFailure.CREDENTIALS_EXPIRED
-        status, payload = http_get_json(
-            _CLAUDE_USAGE_URL,
-            {
-                "Authorization": f"Bearer {access_token}",
-                "anthropic-beta": _CLAUDE_USAGE_BETA,
-                "Accept": "application/json",
-            },
-            _CLAUDE_USAGE_TIMEOUT_SECONDS,
-        )
+        status, payload = _request_claude_usage(http_get_json, access_token)
         if status not in (401, 403):
             break
         # 中文注释：本轮已经续期过，或续期接口正处于退避期，都不再强制续期第二次。
@@ -1317,11 +1359,78 @@ def _read_macos_keychain() -> Mapping[str, Any] | None:
     return payload if isinstance(payload, Mapping) else None
 
 
+def _empty_grant_time(value: Any) -> bool:
+    """starts_at / ends_at 缺失或空白视为没有时间限制。"""
+
+    if value is None:
+        return True
+    return isinstance(value, str) and not value.strip()
+
+
+def _grant_is_active(item: Mapping[str, Any], now: float) -> bool:
+    """正在生效：已开始（或没有开始时间），且还没到期（或没有到期时间）。"""
+
+    if not _empty_grant_time(item.get("starts_at")):
+        starts_at = _timestamp(item.get("starts_at"))
+        if starts_at is None or starts_at > now:
+            return False
+    if not _empty_grant_time(item.get("ends_at")):
+        ends_at = _timestamp(item.get("ends_at"))
+        if ends_at is None or ends_at <= now:
+            return False
+    return True
+
+
+def _parse_claude_reset_credits(payload: Any, now: float) -> dict[str, str]:
+    """把 ``cedar_ember.grants`` 写成重置卡 metadata；字段不对时返回空字典。"""
+
+    try:
+        data = payload if isinstance(payload, Mapping) else {}
+        if "cedar_ember" not in data:
+            return {}
+        cedar = data.get("cedar_ember")
+        if not isinstance(cedar, Mapping):
+            return {}
+        grants = cedar.get("grants")
+        if not isinstance(grants, list):
+            return {}
+        if not grants:
+            return {"reset_credits_available": "0"}
+        total = 0
+        earliest: float | None = None
+        for raw in grants:
+            if not isinstance(raw, Mapping):
+                continue
+            if not _grant_is_active(raw, now):
+                continue
+            left = _non_negative_int(raw.get("resets_left")) or 0
+            total += left
+            if left <= 0:
+                continue
+            ends_at = (
+                None
+                if _empty_grant_time(raw.get("ends_at"))
+                else _timestamp(raw.get("ends_at"))
+            )
+            if ends_at is None:
+                continue
+            if earliest is None or ends_at < earliest:
+                earliest = ends_at
+        metadata = {"reset_credits_available": str(total)}
+        if earliest is not None:
+            stamp = int(earliest) if earliest == int(earliest) else earliest
+            metadata["reset_credits_nearest_expires_at"] = str(stamp)
+        return metadata
+    except (TypeError, ValueError, OverflowError):
+        return {}
+
+
 def _parse_claude_usage(
     payload: Any,
     *,
     observed_at: float,
     plan_type: str | None = None,
+    now: float | None = None,
 ) -> QuotaSnapshot | None:
     """解析 usage 接口返回的 ``five_hour`` / ``seven_day`` 等窗口。
 
@@ -1377,12 +1486,14 @@ def _parse_claude_usage(
     ]
     if not windows:
         return None
+    moment = observed_at if now is None else now
     return QuotaSnapshot(
         observed_at=observed_at,
         windows=tuple(windows),
         plan_type=plan_type,
         source="claude-oauth",
         raw_limit_ids=tuple(window.limit_id for window in windows),
+        metadata=_parse_claude_reset_credits(data, moment),
     )
 
 

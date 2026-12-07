@@ -6946,6 +6946,70 @@ class BankedResetDashboardTests(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_claude_quota_metadata_becomes_banked_resets_auto(self) -> None:
+        """Claude 额度 metadata 的重置卡字段会挂成 banked_resets_auto。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            claude_home = root / ".claude"
+            claude_home.mkdir()
+            (claude_home / ".claude.json").write_text(
+                json.dumps(
+                    {
+                        "userID": "user-claude",
+                        "oauthAccount": {"emailAddress": "claude@example.com"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            snapshot = QuotaSnapshot(
+                observed_at=100,
+                plan_type="max",
+                source="claude-oauth",
+                windows=(
+                    QuotaWindow(
+                        limit_id="claude",
+                        name="5-hour",
+                        used_percent=10,
+                        window_minutes=300,
+                        resets_at=200,
+                    ),
+                ),
+                metadata={
+                    "reset_credits_available": "3",
+                    "reset_credits_nearest_expires_at": "1765296000",
+                },
+            )
+            homes = self._empty_homes()
+            homes["claude"] = (claude_home,)
+            with (
+                patch_provider("claude", "read_quota", return_value=snapshot),
+                patch_provider("claude", "active_sessions", return_value=()),
+            ):
+                server = DashboardServer(
+                    registry=MultiSessionRegistry(root / "monitor"),
+                    config=DashboardConfig(port=0),
+                    homes=homes,
+                    state_dir=root / "state",
+                )
+                server.start()
+                base_url = f"http://{server.address[0]}:{server.address[1]}"
+                try:
+                    with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                        state = json.load(response)
+                    claude_accounts = [
+                        account
+                        for account in state["accounts"]
+                        if account.get("product") == "claude"
+                    ]
+                    self.assertEqual(len(claude_accounts), 1)
+                    auto = claude_accounts[0]["banked_resets_auto"]
+                    self.assertEqual(auto["count"], 3)
+                    self.assertEqual(auto["nearest_expires_at"], "2025-12-10")
+                    self.assertEqual(auto["source"], "Claude Code")
+                finally:
+                    server.close()
+
     def test_quota_without_reset_credit_metadata_has_no_auto_banked_resets(self) -> None:
         """没有重置卡 metadata 时账号上不出现 banked_resets_auto。"""
 

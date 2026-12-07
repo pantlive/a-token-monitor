@@ -1,8 +1,9 @@
 """重置卡（Banked Reset）：按账号记录额度重置次数，支持过期提醒。
 
 Codex 0.174 起从 ``account/rateLimits/read`` 提供 ``rateLimitResetCredits``，
-首页会把自动读到的张数挂到账号上。Claude / Grok / Kimi 的 CLI 没有对应字段，
-这些账号只能由用户在首页卡片手动录入，再按到期日做提醒。
+首页会把自动读到的张数挂到账号上。Claude 通过 OAuth usage 的 cedar_ember
+自动读取。Grok / Kimi 的 CLI 没有对应字段，这些账号只能由用户在首页卡片
+手动录入，再按到期日做提醒。
 
 自动读取与手动录入不相加，避免同一张卡算两次。手动记录仍用于到期提醒。
 存储照搬 ``subscription_pricing.py``：写进状态目录的 ``settings.json``，
