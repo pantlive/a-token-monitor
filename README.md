@@ -326,7 +326,7 @@ snapshot, and browser polling does not overlap slow requests.
 
 ### Settings page
 
-A separate `/settings` page with three blocks:
+A separate `/settings` page with four blocks:
 
 - **Scan directories**: view, add, edit and remove the data directories of each provider
   (Codex / Grok / Kimi Code / DeepSeek Harness / Command Code / Claude Code / OpenCode /
@@ -357,6 +357,13 @@ A separate `/settings` page with three blocks:
   on a loopback address; with `--dashboard-host 0.0.0.0` the block is read-only (rule
   testing still works). The rules list marks default-off rules (public IPs, home-directory usernames) and lets you
   switch them on via `enabled_rules`.
+- **Time zone**: set the time zone manually while travelling, so the dashboard times, the
+  usage of today, the daily heatmap and the CLI output all follow the local calendar.
+  Both IANA names (`Asia/Tokyo`) and fixed offsets (`UTC+9`, `UTC-05:30`) are accepted,
+  persisted under the `timezone` key in `settings.json`. Leaving it empty or using
+  Follow the system goes back to the time zone of the machine. Wall-clock times inside
+  logs are always read in the time zone of the machine and are not affected by this
+  setting.
 
 ### Health checks
 
@@ -619,13 +626,13 @@ Uninstalling the service never deletes monitoring data. Files in the state direc
 | `traffic-alerts.sqlite3` | Traffic alert history |
 | `service.json` | Daemon configuration saved by `service install` (identical on all three platforms) |
 | `scan-dirs.json` | Web scan-directory overrides saved from the settings page |
-| `settings.json` | Web retention overrides saved from the settings page |
+| `settings.json` | Web retention overrides and the time zone setting saved from the settings page |
 | `archives/` | Session archives: `sessions-*.tar.gz` (legacy `codex-sessions-*` archives still restore) plus `.manifest.json` |
 | `redact/` | Redaction: `config.json` rules, `web.json` proxy settings from the settings page, `key` placeholder key, `vault.json` placeholder table, `events.jsonl` / `stats.json` interception log and totals, `backups/` agent config backups |
 
 Besides pages and read-only endpoints, the Dashboard accepts only a few write endpoints
-(`POST /api/alerts`, `POST /api/housekeeping`, and the settings page's scan-directory and
-history endpoints). All of them require `Content-Type: application/json` and enforce a
+(`POST /api/alerts`, `POST /api/housekeeping`, and the settings page's scan-directory,
+history and time-zone endpoints). All of them require `Content-Type: application/json` and enforce a
 request-body size limit; POST to any other path returns 405. The page has no
 authentication by default, so when you expose it to the local network with
 `--dashboard-host 0.0.0.0`, make sure the other devices on that network are trusted.

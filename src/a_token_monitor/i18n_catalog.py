@@ -1377,3 +1377,21 @@ EN.update({
     "CLI 已提供 ${autoReset.count} 张${autoExpiryDate ? `，最近一张 ${autoExpiryDate} 过期` : ''}，手动记录只用于到期提醒": "CLI reported ${autoReset.count} cards${autoExpiryDate ? `, the latest one expires on ${autoExpiryDate}` : ''}; manual records are only for expiry reminders",
     "该 CLI 不提供重置卡数据，只能手动录入": "This CLI does not provide banked reset data; you can only record them manually.",
 })
+
+EN.update({
+    # 中文注释：时区设置——出差时手动指定时区，首页时间与按天汇总按当地日历切分。
+    "时区": "Time zone",
+    "正在读取时区设置…": "Loading the time zone setting…",
+    "该运行模式不支持在线管理时区": "The time zone cannot be managed online in this run mode",
+    "手动设置": "Manual",
+    "跟随系统": "Follow the system",
+    "Dashboard 开放到了非本机地址，时区只读；请在本机修改。": "The Dashboard is exposed beyond this machine, so the time zone is read-only; change it on this machine.",
+    "读取时区设置失败": "Failed to load the time zone setting",
+    "保存时区失败": "Failed to save the time zone",
+    "例如 Asia/Tokyo 或 UTC+9": "For example Asia/Tokyo or UTC+9",
+    "请填写时区，例如 Asia/Tokyo 或 UTC+9；想跟随系统请点「跟随系统」。": "Enter a time zone such as Asia/Tokyo or UTC+9; use Follow the system to go back to the time zone of this machine.",
+    "当前生效：": "In effect: ",
+    "。留空或点「跟随系统」表示使用机器本身的时区。": ". Leave it empty or use Follow the system to use the time zone of this machine.",
+    "Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费和时区；之后的设置项会以平级子块追加到本页。": "Online settings for the dashboard. Currently scan directories, history data, secret redaction, subscription price and time zone; later settings will be appended here as sibling blocks.",
+    "出差时手动指定时区，首页时间、「今日」用量和按天热力图都按当地日历切分。留空表示跟随系统时区。日志里的时间始终按机器本身的时区解析，不受这里影响。": "Set the time zone manually while travelling; the dashboard times, the usage of today and the daily heatmap all follow the local calendar. Leave it empty to follow the time zone of the system. Times inside logs are always read in the time zone of the machine and are not affected by this setting.",
+})

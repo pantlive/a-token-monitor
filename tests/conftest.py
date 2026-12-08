@@ -23,9 +23,20 @@ import os
 import tempfile
 from datetime import timedelta, timezone
 
-from a_token_monitor.local_time import set_local_timezone
+import pytest
+
+from a_token_monitor.local_time import set_local_timezone, set_user_timezone
 
 set_local_timezone(timezone(timedelta(hours=8), "UTC+8"))
+
+
+@pytest.fixture(autouse=True)
+def _reset_user_timezone():
+    """每个用例结束后清掉手动设置的时区，避免用例之间互相影响。"""
+
+    yield
+    set_user_timezone(None)
+
 
 for _language_variable in ("LC_ALL", "LC_MESSAGES", "LANG"):
     os.environ.pop(_language_variable, None)

@@ -7297,5 +7297,243 @@ console.log('ok');
                 self.assertEqual(result.stdout.strip(), "ok")
 
 
+class TimezoneDashboardTests(unittest.TestCase):
+    """时区 GET/POST 接口和 /api/state 里的 timezone 字段。"""
+
+    def _empty_homes(self) -> dict[str, tuple[Path, ...]]:
+        return {
+            "grok": (),
+            "kimi": (),
+            "dsh": (),
+            "commandcode": (),
+            "claude": (),
+            "opencode": (),
+            "cursor": (),
+            "gemini": (),
+            "qwen": (),
+            "aider": (),
+        }
+
+    @staticmethod
+    def _post(url: str, payload: object):
+        request = Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return urlopen(request, timeout=5)
+
+    def test_get_and_post_endpoints_work(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/timezone", timeout=5) as response:
+                    payload = json.load(response)
+                self.assertTrue(payload["available"])
+                self.assertTrue(payload["writable"])
+                self.assertIsNone(payload["setting"])
+                self.assertEqual(payload["source"], "system")
+
+                with self._post(
+                    f"{base_url}/api/timezone",
+                    {"timezone": "Asia/Tokyo"},
+                ) as response:
+                    saved = json.load(response)
+                self.assertTrue(saved["ok"])
+                self.assertEqual(saved["setting"], "Asia/Tokyo")
+                self.assertEqual(saved["source"], "user")
+                self.assertEqual(saved["intl_zone"], "Asia/Tokyo")
+                self.assertEqual(saved["offset_minutes"], 9 * 60)
+
+                with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                    state = json.load(response)
+                self.assertEqual(state["timezone"]["setting"], "Asia/Tokyo")
+                self.assertEqual(state["timezone"]["source"], "user")
+
+                head = Request(f"{base_url}/api/timezone", method="HEAD")
+                with urlopen(head, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"")
+
+                # 中文注释：清空设置后恢复跟随系统时区。
+                with self._post(f"{base_url}/api/timezone", {"timezone": ""}) as response:
+                    cleared = json.load(response)
+                self.assertTrue(cleared["ok"])
+                self.assertIsNone(cleared["setting"])
+                self.assertEqual(cleared["source"], "system")
+            finally:
+                server.close()
+
+    def test_invalid_timezone_is_rejected_with_400(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with self.assertRaises(HTTPError) as context:
+                    self._post(
+                        f"{base_url}/api/timezone",
+                        {"timezone": "Not/AZone"},
+                    )
+                self.assertEqual(context.exception.code, 400)
+                payload = json.loads(context.exception.read())
+                self.assertEqual(payload["error"], "invalid_timezone")
+            finally:
+                server.close()
+
+    def test_read_only_mode_rejects_post_with_403(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temporary_directory,
+            mock.patch(
+                "a_token_monitor.dashboard.server.dashboard_writable",
+                return_value=False,
+            ),
+        ):
+            root = Path(temporary_directory)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/timezone", timeout=5) as response:
+                    payload = json.load(response)
+                self.assertFalse(payload["writable"])
+                with self.assertRaises(HTTPError) as context:
+                    self._post(
+                        f"{base_url}/api/timezone",
+                        {"timezone": "Asia/Tokyo"},
+                    )
+                self.assertEqual(context.exception.code, 403)
+            finally:
+                server.close()
+
+    def test_without_state_dir_reports_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            server = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/timezone", timeout=5) as response:
+                    payload = json.load(response)
+                self.assertFalse(payload["available"])
+                with self.assertRaises(HTTPError) as context:
+                    self._post(
+                        f"{base_url}/api/timezone",
+                        {"timezone": "Asia/Tokyo"},
+                    )
+                self.assertEqual(context.exception.code, 503)
+            finally:
+                server.close()
+
+    def test_settings_page_has_the_timezone_block(self) -> None:
+        """设置页有时区区块、输入框和「跟随系统」按钮。"""
+
+        settings_page = _SETTINGS_HTML
+        self.assertIn('id="timezone-settings"', settings_page)
+        self.assertIn('id="timezone-input"', settings_page)
+        self.assertIn("/api/timezone", settings_page)
+        self.assertIn("跟随系统", settings_page)
+        self.assertIn("Asia/Tokyo", settings_page)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证时区渲染")
+    def test_frontend_formats_times_in_the_configured_timezone(self) -> None:
+        """真正跑一遍渲染：指定时区后，「今天」和日期都按当地日历。"""
+
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const statusNames =") : _DASHBOARD_HTML.index(
+                "  const formatReset ="
+            )
+        ]
+        script = helpers + """
+const assert = require('node:assert/strict');
+// 2026-08-26T17:00:00Z：UTC+8 是 8 月 27 日，UTC+0 是 8 月 26 日。
+const moment = Date.UTC(2026, 7, 26, 17, 0, 0) / 1000;
+activeTimeZone = null;
+assert.ok(formatDay(moment).startsWith('2026-08-2'), '浏览器时区下也能格式化日期');
+activeTimeZone = 'Asia/Tokyo';
+assert.equal(formatDay(moment), '2026-08-27', '东京时区的自然日应为 8 月 27 日');
+const todayKey = new Intl.DateTimeFormat('sv-SE', timeZoneOptions()).format(new Date(Date.UTC(2026, 7, 26, 17, 0, 0)));
+assert.equal(todayKey, '2026-08-27', '「今天」应按东京时区算');
+activeTimeZone = 'Etc/GMT+8';
+assert.equal(formatDay(moment), '2026-08-26', 'UTC+8 的自然日应为 8 月 26 日');
+console.log('ok');
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ok")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证时区设置页")
+    def test_settings_page_renders_the_timezone_block(self) -> None:
+        """设置页渲染时区区块：显示当前偏移，输入框回填已保存的值。"""
+
+        helpers = _SETTINGS_HTML[
+            _SETTINGS_HTML.index("  const escapeHtml =") : _SETTINGS_HTML.index(
+                "  const formatDataSize ="
+            )
+        ]
+        timezone_block = _SETTINGS_HTML[
+            _SETTINGS_HTML.index("  const COMMON_TIMEZONES =") : _SETTINGS_HTML.index(
+                "  const refreshTimezone ="
+            )
+        ]
+        script = helpers + timezone_block + """
+const assert = require('node:assert/strict');
+const container = {innerHTML: ''};
+const countLabel = {textContent: ''};
+const document = {
+  getElementById: (id) => ({
+    'timezone-content': container,
+    'timezone-count': countLabel
+  })[id] || null
+};
+const window = {alert: () => {}};
+renderTimezone({available: true, writable: true, setting: 'Asia/Tokyo', source: 'user', offset_minutes: 540, intl_zone: 'Asia/Tokyo'});
+assert.ok(countLabel.textContent.includes('UTC+9'), '当前偏移应显示为 UTC+9');
+assert.ok(container.innerHTML.includes('Asia/Tokyo'), '输入框应回填已保存的时区');
+assert.equal(activeTimeZone, 'Asia/Tokyo', '页面时间应按保存的时区显示');
+renderTimezone({available: true, writable: true, setting: null, source: 'system', offset_minutes: -480, intl_zone: null});
+assert.ok(countLabel.textContent.includes('UTC-8'), '负偏移也要正确显示');
+assert.equal(activeTimeZone, null, '没有 IANA 名字时退回浏览器时区');
+console.log('ok');
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

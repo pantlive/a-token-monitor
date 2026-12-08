@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from ..local_time import local_naive_to_timestamp
+from ..local_time import system_naive_to_timestamp
 from ..alert_activity import describe_tool_activity, describe_user_text
 from ..discovery import JsonlSessionReader
 from .common import (
@@ -50,7 +50,7 @@ def _codex_file_started(path: Path) -> float | None:
         naive = datetime(*[int(part) for part in match.groups()])
     except ValueError:
         return None
-    return local_naive_to_timestamp(naive)
+    return system_naive_to_timestamp(naive)
 
 
 def _codex_recent_files(

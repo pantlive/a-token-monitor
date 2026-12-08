@@ -1,9 +1,12 @@
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[char]);
+  // 中文注释：时间显示跟服务端生效的时区一致；读不到时区时退回浏览器时区。
+  let activeTimeZone = null;
+  const timeZoneOptions = () => (activeTimeZone ? { timeZone: activeTimeZone } : {});
   const formatTime = (seconds) => {
     if (seconds === null || seconds === undefined) return '未知';
-    return new Date(Number(seconds) * 1000).toLocaleString();
+    return new Date(Number(seconds) * 1000).toLocaleString(undefined, timeZoneOptions());
   };
   const formatDataSize = (value) => {
     const amount = Math.max(0, Number(value || 0));
@@ -297,8 +300,8 @@
     return events.map((event) => {
       const at = Number(event.at || 0);
       const moment = at > 0 ? new Date(at * 1000) : null;
-      const day = moment ? moment.toLocaleDateString() : '未知';
-      const time = moment ? moment.toLocaleTimeString() : '—';
+      const day = moment ? moment.toLocaleDateString(undefined, timeZoneOptions()) : '未知';
+      const time = moment ? moment.toLocaleTimeString(undefined, timeZoneOptions()) : '—';
       const dayRow = day === lastDay ? '' : `<tr class="redact-day"><td colspan="7">${escapeHtml(day)}</td></tr>`;
       lastDay = day;
       const action = String(event.action || '');
@@ -648,14 +651,114 @@
       if (result) result.innerHTML = `<div class="empty-state"><span class="empty-title">保存月费失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
     }
   };
+  // 时区：手动指定后首页时间、「今日」用量和按天热力图都按当地日历切分。
+  const COMMON_TIMEZONES = [
+    'Asia/Shanghai',
+    'Asia/Hong_Kong',
+    'Asia/Taipei',
+    'Asia/Tokyo',
+    'Asia/Seoul',
+    'Asia/Singapore',
+    'Asia/Dubai',
+    'Asia/Kolkata',
+    'Europe/London',
+    'Europe/Paris',
+    'Europe/Berlin',
+    'Europe/Moscow',
+    'America/New_York',
+    'America/Chicago',
+    'America/Denver',
+    'America/Los_Angeles',
+    'America/Sao_Paulo',
+    'Australia/Sydney',
+    'Pacific/Auckland',
+    'UTC'
+  ];
+  const formatOffset = (minutes) => {
+    const value = Number(minutes || 0);
+    const sign = value < 0 ? '-' : '+';
+    const absolute = Math.abs(value);
+    const hours = Math.floor(absolute / 60);
+    const rest = absolute % 60;
+    return `UTC${sign}${hours}${rest ? `:${String(rest).padStart(2, '0')}` : ''}`;
+  };
+  const renderTimezone = (payload) => {
+    const container = document.getElementById('timezone-content');
+    const countLabel = document.getElementById('timezone-count');
+    if (!container) return;
+    if (!payload || payload.available === false) {
+      container.innerHTML = '<div class="empty-state"><span class="empty-title">该运行模式不支持在线管理时区</span><span class="empty-hint">请以 daemon 或 service 模式运行。</span></div>';
+      if (countLabel) countLabel.textContent = '不可用';
+      return;
+    }
+    activeTimeZone = payload.intl_zone || null;
+    const writable = payload.writable !== false;
+    const disabled = writable ? '' : ' disabled';
+    const setting = payload.setting || '';
+    const options = COMMON_TIMEZONES.map((zone) => `<option value="${escapeHtml(zone)}"></option>`).join('');
+    const source = payload.source === 'user' ? '手动设置' : '跟随系统';
+    const offsetText = formatOffset(payload.offset_minutes);
+    const readOnlyNote = writable ? '' : '<div class="usage-note">Dashboard 开放到了非本机地址，时区只读；请在本机修改。</div>';
+    if (countLabel) countLabel.textContent = `${source} · ${offsetText}`;
+    container.innerHTML = `${readOnlyNote}
+      <div class="criteria-row">
+        <label class="field wide">时区<input type="text" id="timezone-input" list="timezone-options" placeholder="例如 Asia/Tokyo 或 UTC+9" value="${escapeHtml(setting)}"${disabled}></label>
+        <datalist id="timezone-options">${options}</datalist>
+        <div class="toolbar-actions">
+          <button class="btn mini primary" type="button" id="timezone-save-button"${disabled}>保存</button>
+          <button class="btn mini warn" type="button" id="timezone-reset-button"${disabled}>跟随系统</button>
+        </div>
+      </div>
+      <div class="usage-note">当前生效：${escapeHtml(payload.name || '未知')} · ${escapeHtml(offsetText)} · ${escapeHtml(source)}。留空或点「跟随系统」表示使用机器本身的时区。</div>`;
+    document.getElementById('timezone-save-button')?.addEventListener('click', () => {
+      const input = document.getElementById('timezone-input');
+      const value = input ? String(input.value || '').trim() : '';
+      if (!value) {
+        window.alert('请填写时区，例如 Asia/Tokyo 或 UTC+9；想跟随系统请点「跟随系统」。');
+        return;
+      }
+      mutateTimezone(value);
+    });
+    document.getElementById('timezone-reset-button')?.addEventListener('click', () => {
+      mutateTimezone('');
+    });
+  };
+  const refreshTimezone = async () => {
+    const container = document.getElementById('timezone-content');
+    try {
+      const response = await fetch('/api/timezone', { cache: 'no-store' });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
+      renderTimezone(payload);
+    } catch (error) {
+      if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">读取时区设置失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
+    }
+  };
+  const mutateTimezone = async (value) => {
+    const container = document.getElementById('timezone-content');
+    try {
+      const response = await fetch('/api/timezone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timezone: value })
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
+      renderTimezone(payload);
+    } catch (error) {
+      if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">保存时区失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
+    }
+  };
   document.getElementById('scan-dirs-refresh-button')?.addEventListener('click', () => {
     refreshScanDirs();
     refreshHistory();
     refreshRedact();
     refreshSubscriptionPrices();
+    refreshTimezone();
   });
 __THEME_SCRIPT__
   refreshScanDirs();
   refreshHistory();
   refreshRedact();
   refreshSubscriptionPrices();
+  refreshTimezone();
