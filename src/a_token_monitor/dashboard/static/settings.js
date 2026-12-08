@@ -699,8 +699,13 @@
     const source = payload.source === 'user' ? '手动设置' : '跟随系统';
     const offsetText = formatOffset(payload.offset_minutes);
     const readOnlyNote = writable ? '' : '<div class="usage-note">Dashboard 开放到了非本机地址，时区只读；请在本机修改。</div>';
+    // 中文注释：浏览器只认 IANA 时区名。写成整小时以外的固定偏移（UTC+5:30）
+    // 时没有对应的名字，页面时间会退回浏览器自己的时区，这时要提示用户。
+    const browserMismatchNote = payload.source === 'user' && !payload.intl_zone
+      ? '<div class="usage-note">这个固定偏移没有对应的 IANA 时区名，网页上的时间会按浏览器所在时区显示；按天用量与「今天」仍按上面的偏移计算。改用地区名（如 Asia/Kolkata）可以让网页时间也对齐。</div>'
+      : '';
     if (countLabel) countLabel.textContent = `${source} · ${offsetText}`;
-    container.innerHTML = `${readOnlyNote}
+    container.innerHTML = `${readOnlyNote}${browserMismatchNote}
       <div class="criteria-row">
         <label class="field wide">时区<input type="text" id="timezone-input" list="timezone-options" placeholder="例如 Asia/Tokyo 或 UTC+9" value="${escapeHtml(setting)}"${disabled}></label>
         <datalist id="timezone-options">${options}</datalist>

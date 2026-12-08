@@ -24,7 +24,7 @@ from .local_time import (
     parse_timezone,
     set_user_timezone,
 )
-from .retention import SETTINGS_FILENAME
+from .retention import SETTINGS_FILENAME, RetentionSettings
 
 
 SETTINGS_KEY = "timezone"
@@ -83,6 +83,10 @@ def save_timezone(state_dir: Path, text: str | None) -> str:
 
     空字符串（或 ``auto``）表示恢复跟随系统时区；写入前用
     :func:`a_token_monitor.local_time.parse_timezone` 校验，非法写法不落盘。
+
+    ``settings.json`` 是保留期、订阅月费、重置卡和时区共用的文件：保留期的
+    读取要求文件里有 ``schema_version``，缺了就直接报错、daemon 起不来。
+    所以这里和另外两个模块一样，写入前补上版本号（必要时补空的 ``overrides``）。
     """
 
     value = (text or "").strip()
@@ -94,6 +98,10 @@ def save_timezone(state_dir: Path, text: str | None) -> str:
         raise TimezoneSettingsError(str(error)) from error
     path = _settings_path(state_dir)
     document = _read_document(path)
+    if "schema_version" not in document:
+        document["schema_version"] = RetentionSettings.SCHEMA_VERSION
+    if "overrides" not in document:
+        document["overrides"] = {}
     if value:
         document[SETTINGS_KEY] = value
     else:

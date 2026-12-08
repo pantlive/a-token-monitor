@@ -24,8 +24,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 _override: tzinfo | None = None
-_user_zone: tzinfo | None = None
-_user_zone_name: str | None = None
+# 中文注释：用户时区和它的原始写法放在同一个元组里，一次赋值就是原子的：
+# 读线程不会看到「时区已经换了、名字还是旧的」这种半更新状态。
+_user_setting: tuple[tzinfo | None, str | None] = (None, None)
 
 
 def set_local_timezone(zone: tzinfo | None) -> None:
@@ -45,16 +46,16 @@ def set_user_timezone(zone: tzinfo | None, name: str | None = None) -> None:
     解析失败由 :func:`parse_timezone` 负责，这里只接收已解析好的对象。
     """
 
-    global _user_zone, _user_zone_name
-    _user_zone = zone
-    _user_zone_name = name if zone is not None else None
+    global _user_setting
+    _user_setting = (zone, name if zone is not None else None)
 
 
 def _effective_zone() -> tzinfo | None:
     """当前用于展示和日历切分的时区：用户时区 > 注入时区 > 系统时区。"""
 
-    if _user_zone is not None:
-        return _user_zone
+    zone = _user_setting[0]
+    if zone is not None:
+        return zone
     return _override
 
 
@@ -199,19 +200,20 @@ def current_timezone_info() -> dict[str, object]:
       没有对应 IANA 名字时是 ``None``（前端退回浏览器时区）。
     """
 
+    user_zone, user_name = _user_setting
     zone = _effective_zone()
     offset = datetime.now(zone).utcoffset() if zone is not None else None
     if offset is None:
         offset = datetime.now().astimezone().utcoffset() or timedelta(0)
-    source = "user" if _user_zone is not None else "system"
-    if _user_zone is not None and _user_zone_name:
-        name = _user_zone_name
+    source = "user" if user_zone is not None else "system"
+    if user_zone is not None and user_name:
+        name = user_name
     elif zone is not None:
         name = str(getattr(zone, "key", None) or zone)
     else:
         name = str(datetime.now().astimezone().tzinfo)
     return {
-        "setting": _user_zone_name,
+        "setting": user_name,
         "name": name,
         "offset_minutes": int(offset.total_seconds() // 60),
         "source": source,

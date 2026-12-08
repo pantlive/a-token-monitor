@@ -7523,6 +7523,13 @@ assert.equal(activeTimeZone, 'Asia/Tokyo', '页面时间应按保存的时区显
 renderTimezone({available: true, writable: true, setting: null, source: 'system', offset_minutes: -480, intl_zone: null});
 assert.ok(countLabel.textContent.includes('UTC-8'), '负偏移也要正确显示');
 assert.equal(activeTimeZone, null, '没有 IANA 名字时退回浏览器时区');
+// 整小时以外的固定偏移：网页时间只能退回浏览器时区，要提示用户。
+renderTimezone({available: true, writable: true, setting: 'UTC+5:30', source: 'user', offset_minutes: 330, intl_zone: null});
+assert.ok(container.innerHTML.includes('IANA'), '半小时偏移应提示浏览器时区不一致');
+assert.equal(activeTimeZone, null, '半小时偏移没有 IANA 名字');
+// 跟随系统时区不需要提示（浏览器时区就是用户时区）。
+renderTimezone({available: true, writable: true, setting: null, source: 'system', offset_minutes: 330, intl_zone: null});
+assert.ok(!container.innerHTML.includes('IANA'), '跟随系统时不应提示');
 console.log('ok');
 """
         result = subprocess.run(

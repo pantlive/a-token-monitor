@@ -10,6 +10,7 @@ from unittest import mock
 
 from a_token_monitor import timezone_settings
 from a_token_monitor.local_time import current_timezone_info, set_user_timezone
+from a_token_monitor.retention import RetentionSettings
 from a_token_monitor.timezone_settings import (
     TimezoneSettingsError,
     apply_saved_timezone,
@@ -77,6 +78,54 @@ class TimezoneSettingsPersistenceTests(unittest.TestCase):
                 (state_dir / "settings.json").read_text(encoding="utf-8")
             )
             self.assertNotIn("timezone", document)
+
+    def test_saving_keeps_the_retention_config_readable(self) -> None:
+        """settings.json 是共用的：写入时区不能把保留期配置弄坏。
+
+        保留期的读取要求文件里有 ``schema_version``；缺了会直接抛错，
+        daemon 启动时创建保留期控制器就会失败，整个监控起不来。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            path = state_dir / "settings.json"
+            self.assertFalse(path.exists())
+
+            save_timezone(state_dir, "Asia/Tokyo")
+            document = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(document["schema_version"], RetentionSettings.SCHEMA_VERSION)
+            # 中文注释：保留期的读取不能因此报错，否则 daemon 起不来。
+            self.assertEqual(RetentionSettings.load(path).overrides, {})
+
+            save_timezone(state_dir, "")
+            document = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(document["schema_version"], RetentionSettings.SCHEMA_VERSION)
+            self.assertEqual(RetentionSettings.load(path).overrides, {})
+
+    def test_saving_keeps_existing_retention_overrides(self) -> None:
+        """已经有保留期覆盖时，写时区不能动 overrides。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            path = state_dir / "settings.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "overrides": {"usage_days": 30},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            save_timezone(state_dir, "Asia/Tokyo")
+
+            document = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(document["overrides"], {"usage_days": 30})
+            self.assertEqual(
+                RetentionSettings.load(path).overrides,
+                {"usage_days": 30.0},
+            )
 
     def test_auto_value_is_treated_as_following_the_system(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

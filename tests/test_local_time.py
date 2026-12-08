@@ -137,6 +137,25 @@ class UserTimezoneTests(unittest.TestCase):
         # 中文注释：按用户时区解析会整整差一小时，正是出差时最容易被算错的地方。
         self.assertNotEqual(local_naive_to_timestamp(naive), expected)
 
+    def test_user_timezone_and_its_name_are_updated_together(self) -> None:
+        """时区和它的原始写法要一起换，读线程不能看到半更新状态。"""
+
+        set_user_timezone(timezone(timedelta(hours=9)), "UTC+9")
+        info = current_timezone_info()
+        self.assertEqual(info["setting"], "UTC+9")
+        self.assertEqual(info["source"], "user")
+
+        set_user_timezone(timezone(timedelta(hours=8)), "UTC+8")
+        info = current_timezone_info()
+        self.assertEqual(info["setting"], "UTC+8")
+        self.assertEqual(info["offset_minutes"], 8 * 60)
+
+        # 中文注释：清空时区时名字也要一起清掉，不能留下上一次的写法。
+        set_user_timezone(None)
+        info = current_timezone_info()
+        self.assertIsNone(info["setting"])
+        self.assertEqual(info["source"], "system")
+
     def test_parse_timezone_accepts_iana_names_and_fixed_offsets(self) -> None:
         tokyo = parse_timezone("Asia/Tokyo")
         if tokyo is None:
