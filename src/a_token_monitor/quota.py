@@ -485,7 +485,12 @@ def _parse_limit_bucket(limit_id: str, value: Any) -> list[QuotaWindow]:
 
 _RESET_CREDITS_AVAILABLE = "reset_credits_available"
 _RESET_CREDITS_EXPIRES_AT = "reset_credits_nearest_expires_at"
-_RESET_CREDIT_METADATA_KEYS = (_RESET_CREDITS_AVAILABLE, _RESET_CREDITS_EXPIRES_AT)
+_RESET_CREDITS_UNAVAILABLE_REASON = "reset_credits_unavailable_reason"
+_RESET_CREDIT_METADATA_KEYS = (
+    _RESET_CREDITS_AVAILABLE,
+    _RESET_CREDITS_EXPIRES_AT,
+    _RESET_CREDITS_UNAVAILABLE_REASON,
+)
 
 
 def _non_negative_int(value: Any) -> int | None:

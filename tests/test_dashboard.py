@@ -48,6 +48,7 @@ from a_token_monitor.dashboard import (
     build_multi_dashboard_state,
     favicon_response,
 )
+from a_token_monitor.dashboard.handler import _auto_banked_resets
 from a_token_monitor.dashboard import state as dashboard_state
 from a_token_monitor.dashboard.state import _RecentFileCache
 from a_token_monitor.health import HealthTracker
@@ -7010,6 +7011,96 @@ class BankedResetDashboardTests(unittest.TestCase):
                 finally:
                     server.close()
 
+    def test_auto_banked_resets_unavailable_reason(self) -> None:
+        """没有张数、但有不可用原因时 count 为 None，并带上 reason 与 source。"""
+
+        result = _auto_banked_resets(
+            {
+                "quota": {
+                    "metadata": {"reset_credits_unavailable_reason": "surface"},
+                    "observed_at": 100,
+                }
+            },
+            "claude",
+        )
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertIsNone(result["count"])
+        self.assertEqual(result["unavailable_reason"], "surface")
+        self.assertEqual(result["source"], "Claude Code")
+        self.assertNotIn("nearest_expires_at", result)
+
+        self.assertIsNone(
+            _auto_banked_resets({"quota": {"metadata": {}}}, "claude")
+        )
+        self.assertIsNone(
+            _auto_banked_resets(
+                {"quota": {"metadata": {"reset_credits_unavailable_reason": "  "}}},
+                "claude",
+            )
+        )
+
+    def test_claude_ineligible_reset_credits_expose_unavailable_auto(self) -> None:
+        """Claude 没有资格时 banked_resets_auto.count 为 null，不伪装成 0 张。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            claude_home = root / ".claude"
+            claude_home.mkdir()
+            (claude_home / ".claude.json").write_text(
+                json.dumps(
+                    {
+                        "userID": "user-claude",
+                        "oauthAccount": {"emailAddress": "claude@example.com"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            snapshot = QuotaSnapshot(
+                observed_at=100,
+                plan_type="pro",
+                source="claude-oauth",
+                windows=(
+                    QuotaWindow(
+                        limit_id="claude",
+                        name="5-hour",
+                        used_percent=10,
+                        window_minutes=300,
+                        resets_at=200,
+                    ),
+                ),
+                metadata={"reset_credits_unavailable_reason": "surface"},
+            )
+            homes = self._empty_homes()
+            homes["claude"] = (claude_home,)
+            with (
+                patch_provider("claude", "read_quota", return_value=snapshot),
+                patch_provider("claude", "active_sessions", return_value=()),
+            ):
+                server = DashboardServer(
+                    registry=MultiSessionRegistry(root / "monitor"),
+                    config=DashboardConfig(port=0),
+                    homes=homes,
+                    state_dir=root / "state",
+                )
+                server.start()
+                base_url = f"http://{server.address[0]}:{server.address[1]}"
+                try:
+                    with urlopen(f"{base_url}/api/state", timeout=5) as response:
+                        state = json.load(response)
+                    claude_accounts = [
+                        account
+                        for account in state["accounts"]
+                        if account.get("product") == "claude"
+                    ]
+                    self.assertEqual(len(claude_accounts), 1)
+                    auto = claude_accounts[0]["banked_resets_auto"]
+                    self.assertIsNone(auto["count"])
+                    self.assertEqual(auto["unavailable_reason"], "surface")
+                    self.assertEqual(auto["source"], "Claude Code")
+                finally:
+                    server.close()
+
     def test_quota_without_reset_credit_metadata_has_no_auto_banked_resets(self) -> None:
         """没有重置卡 metadata 时账号上不出现 banked_resets_auto。"""
 
@@ -7058,6 +7149,8 @@ class BankedResetDashboardTests(unittest.TestCase):
         self.assertIn("/api/banked-resets", page)
         self.assertIn("该 CLI 不提供重置卡数据，只能手动录入", page)
         self.assertIn("CLI 已提供", page)
+        self.assertIn("自动：接口不提供", page)
+        self.assertIn("autoUnavailable", page)
         settings_page = _SETTINGS_HTML
         self.assertNotIn("banked-reset-content", settings_page)
         self.assertNotIn('id="banked-resets"', settings_page)
@@ -7151,6 +7244,20 @@ renderBankedResetDialog({
   items: [], writable: true, autoReset: null
 });
 assert.ok(dialogBody.innerHTML.includes(NO_AUTO_TEXT), '没有自动数据时提示语保持原样');
+
+// 4) 自动不可用：标题行显示「接口不提供」，不能画成自动 0 张；弹窗也不显示 0。
+state.accounts[0].banked_resets_auto = {count: null, unavailable_reason: 'surface', source: 'Claude Code'};
+renderAccounts(state);
+assert.ok(card.innerHTML.includes(UNAVAILABLE_MARK), '不可用时应显示接口不提供');
+assert.ok(!card.innerHTML.includes('自动 0'), '不可用时卡片不能显示自动 0 张');
+assert.ok(!card.innerHTML.includes('Auto 0'), '不可用时卡片不能显示 Auto 0');
+renderBankedResetDialog({
+  product: 'codex', accountKey: 'codex-main', displayName: 'codex-main',
+  items: [], writable: true, autoReset: state.accounts[0].banked_resets_auto
+});
+assert.ok(dialogBody.innerHTML.includes(UNAVAILABLE_HINT), '弹窗应说明接口不返回重置卡');
+assert.ok(!dialogBody.innerHTML.includes('CLI 已提供 0'), '弹窗不能把 count=null 显示成 0 张');
+assert.ok(!dialogBody.innerHTML.includes('CLI reported 0'), '英文弹窗也不能把 count=null 显示成 0');
 console.log('ok');
 """
         )
@@ -7158,12 +7265,28 @@ console.log('ok');
             with self.subTest(language=language):
                 # 「该 CLI 不提供重置卡数据，只能手动录入」按语言取期望文案。
                 no_auto_text = substitute("该 CLI 不提供重置卡数据，只能手动录入", language)
+                unavailable_mark = substitute(
+                    "自动：接口不提供 · 手动 ${resetCount} 张", language
+                ).replace("${resetCount}", "0")
+                unavailable_hint = substitute(
+                    "Claude Code 的 OAuth 接口不返回重置卡（服务端标记不可读取），请在管理重置卡里手动录入",
+                    language,
+                )
                 result = subprocess.run(
                     [
                         shutil.which("node"),
                         "-e",
-                        substitute(script, language).replace(
+                        substitute(script, language)
+                        .replace(
                             "NO_AUTO_TEXT", json.dumps(no_auto_text, ensure_ascii=False)
+                        )
+                        .replace(
+                            "UNAVAILABLE_MARK",
+                            json.dumps(unavailable_mark, ensure_ascii=False),
+                        )
+                        .replace(
+                            "UNAVAILABLE_HINT",
+                            json.dumps(unavailable_hint, ensure_ascii=False),
                         ),
                     ],
                     capture_output=True,

@@ -1983,6 +1983,32 @@ class ClaudeQuotaTest(unittest.TestCase):
             {"reset_credits_available": "0"},
         )
 
+    def test_parse_claude_reset_credits_ineligible_surface(self) -> None:
+        """eligible=False 且 ineligible_reason=surface 时不写张数。"""
+
+        metadata = claude_module._parse_claude_reset_credits(
+            {
+                "cedar_ember": {
+                    "eligible": False,
+                    "ineligible_reason": "surface",
+                    "grants": [],
+                }
+            },
+            1_000.0,
+        )
+        self.assertNotIn("reset_credits_available", metadata)
+        self.assertEqual(metadata["reset_credits_unavailable_reason"], "surface")
+
+    def test_parse_claude_reset_credits_ineligible_without_reason(self) -> None:
+        """eligible=False 且没有 reason 时回退为 ineligible。"""
+
+        metadata = claude_module._parse_claude_reset_credits(
+            {"cedar_ember": {"eligible": False}},
+            1_000.0,
+        )
+        self.assertNotIn("reset_credits_available", metadata)
+        self.assertEqual(metadata["reset_credits_unavailable_reason"], "ineligible")
+
     def test_parse_claude_reset_credits_nearest_expiry_ignores_zero_left(self) -> None:
         """最近过期只看剩余张数大于 0 的生效批次。"""
 

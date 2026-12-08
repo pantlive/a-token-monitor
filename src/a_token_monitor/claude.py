@@ -1382,7 +1382,12 @@ def _grant_is_active(item: Mapping[str, Any], now: float) -> bool:
 
 
 def _parse_claude_reset_credits(payload: Any, now: float) -> dict[str, str]:
-    """把 ``cedar_ember.grants`` 写成重置卡 metadata；字段不对时返回空字典。"""
+    """把 ``cedar_ember`` 写成重置卡 metadata；字段不对时返回空字典。
+
+    服务端 ``eligible`` 严格为 ``False`` 时不写张数，改写
+    ``reset_credits_unavailable_reason``（取 ``ineligible_reason``，拿不到就用
+    ``ineligible``）。``eligible`` 为 True 或缺失时按 grants 统计，空列表记 0 张。
+    """
 
     try:
         data = payload if isinstance(payload, Mapping) else {}
@@ -1391,6 +1396,13 @@ def _parse_claude_reset_credits(payload: Any, now: float) -> dict[str, str]:
         cedar = data.get("cedar_ember")
         if not isinstance(cedar, Mapping):
             return {}
+        if cedar.get("eligible") is False:
+            reason = cedar.get("ineligible_reason")
+            if not isinstance(reason, str) or not reason.strip():
+                reason = "ineligible"
+            else:
+                reason = reason.strip()
+            return {"reset_credits_unavailable_reason": reason}
         grants = cedar.get("grants")
         if not isinstance(grants, list):
             return {}
