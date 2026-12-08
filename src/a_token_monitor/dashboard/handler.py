@@ -310,7 +310,10 @@ def _auto_banked_resets(
     account: Mapping[str, Any],
     product: str,
 ) -> dict[str, object] | None:
-    """从额度 metadata 组装 CLI 自动读取的重置卡；没有字段就返回 None。"""
+    """从额度 metadata 组装 CLI 自动读取的重置卡；没有字段就返回 None。
+
+    服务端标明不可读取时 ``count`` 为 None，并带上 ``unavailable_reason``。
+    """
 
     quota = account.get("quota")
     if not isinstance(quota, Mapping):
@@ -319,7 +322,14 @@ def _auto_banked_resets(
     if not isinstance(metadata, Mapping):
         return None
     if "reset_credits_available" not in metadata:
-        return None
+        reason = metadata.get("reset_credits_unavailable_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return None
+        return {
+            "count": None,
+            "unavailable_reason": reason.strip(),
+            "source": product_label(product),
+        }
     try:
         count = int(float(str(metadata.get("reset_credits_available")).strip()))
     except (TypeError, ValueError, OverflowError):

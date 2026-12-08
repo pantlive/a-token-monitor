@@ -2577,6 +2577,7 @@
       const speedNoteText = speedNote(account.speed);
       const autoReset = account.banked_resets_auto;
       const hasAutoReset = Boolean(autoReset && autoReset.count != null);
+      const autoUnavailable = Boolean(autoReset && autoReset.count == null);
       const autoCount = hasAutoReset ? Number(autoReset.count) : 0;
       const autoExpiry = hasAutoReset && autoReset.nearest_expires_at
         ? String(autoReset.nearest_expires_at).replace(/^\d{4}-0?(\d{1,2})-0?(\d{1,2})$/, '$1-$2')
@@ -2608,14 +2609,19 @@
         ? (autoExpiry
           ? `自动 ${autoCount} 张 · 最近 ${autoExpiry} 过期 · 手动 ${resetCount} 张`
           : `自动 ${autoCount} 张 · 手动 ${resetCount} 张`)
-        : `${resetCount} 张`;
+        : (autoUnavailable
+          ? `自动：接口不提供 · 手动 ${resetCount} 张`
+          : `${resetCount} 张`);
+      const resetCountTitle = autoUnavailable
+        ? 'Claude Code 的 OAuth 接口不返回重置卡（服务端标记不可读取），请在管理重置卡里手动录入'
+        : '';
       const resetsWritable = state.banked_resets_writable !== false && Boolean(resetProduct && resetAccountKey);
       const resetManageTitle = resetsWritable
         ? '管理重置卡'
         : (resetProduct && resetAccountKey
           ? 'Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。'
           : '还没有可设置的账号');
-      const resetSection = `<div class="account-subtitle"><span>重置卡</span><span class="account-subtitle-actions"><span class="muted">${escapeHtml(resetCountLabel)}</span><button class="btn mini" type="button" data-banked-reset-open data-product="${escapeHtml(resetProduct)}" data-account-key="${escapeHtml(resetAccountKey)}"${resetsWritable ? '' : ' disabled'} title="${escapeHtml(resetManageTitle)}">管理重置卡</button></span></div>`;
+      const resetSection = `<div class="account-subtitle"><span>重置卡</span><span class="account-subtitle-actions"><span class="muted"${resetCountTitle ? ` title="${escapeHtml(resetCountTitle)}"` : ''}>${escapeHtml(resetCountLabel)}</span><button class="btn mini" type="button" data-banked-reset-open data-product="${escapeHtml(resetProduct)}" data-account-key="${escapeHtml(resetAccountKey)}"${resetsWritable ? '' : ' disabled'} title="${escapeHtml(resetManageTitle)}">管理重置卡</button></span></div>`;
       return `<article class="account-block">
         <div class="account-heading">
           <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono">${escapeHtml(accountId)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}${bankedResetMeta}</div></div></div>
@@ -2715,7 +2721,9 @@
       : '';
     const autoHint = autoReset && autoReset.count != null
       ? `CLI 已提供 ${autoReset.count} 张${autoExpiryDate ? `，最近一张 ${autoExpiryDate} 过期` : ''}，手动记录只用于到期提醒`
-      : '该 CLI 不提供重置卡数据，只能手动录入';
+      : (autoReset && autoReset.count == null
+        ? 'Claude Code 的 OAuth 接口不返回重置卡（服务端标记不可读取），请在管理重置卡里手动录入'
+        : '该 CLI 不提供重置卡数据，只能手动录入');
     const locked = writable ? '' : '<p class="quota-note">Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。</p>';
     const form = writable
       ? `<div class="banked-reset-form">
