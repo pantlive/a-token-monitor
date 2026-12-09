@@ -47,7 +47,13 @@ from ..banked_resets import (
     snapshot as banked_resets_snapshot,
     summarize as summarize_banked_resets,
 )
-from ..local_time import local_day_key, to_local
+from ..local_time import current_timezone_info, local_day_key, to_local
+from ..timezone_settings import (
+    TimezoneSettingsError,
+    apply_saved_timezone,
+    load_timezone,
+    save_timezone,
+)
 from ..retention import HistoryDataManager, RetentionController, RetentionError
 from ..scan_dirs import PROVIDER_SPECS, ScanDirsController, ScanDirsError
 from ..speed import SpeedTracker
@@ -256,6 +262,8 @@ class _DashboardContext:
                 self.updates.snapshot() if self.updates is not None else None
             )
             self._attach_banked_resets(state)
+            # 中文注释：当前生效的时区（手动设置优先），前端按它格式化时间。
+            state["timezone"] = current_timezone_info()
             # 中文注释：TTL 从构建完成后计算，慢查询也不会使排队请求重复扫描。
             # payload 与请求无关（含 banked_resets_writable），各语言在发送时再本地化。
             self.state_cache.update(
@@ -384,6 +392,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/quota-compare": "_get_quota_compare",
         "/api/subscription-prices": "_get_subscription_prices",
         "/api/banked-resets": "_get_banked_resets",
+        "/api/timezone": "_get_timezone",
         "/api/update": "_get_update",
         "/api/packages": "_get_packages",
         "/api/redact": "_get_redact",
@@ -405,6 +414,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/quota-compare": "_head_quota_compare",
         "/api/subscription-prices": "_head_subscription_prices",
         "/api/banked-resets": "_head_banked_resets",
+        "/api/timezone": "_head_timezone",
         "/api/update": "_head_update",
         "/api/packages": "_head_packages",
         "/api/redact": "_head_redact",
@@ -419,6 +429,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/redact": "_post_redact",
         "/api/subscription-prices": "_post_subscription_prices",
         "/api/banked-resets": "_post_banked_resets",
+        "/api/timezone": "_post_timezone",
     }
 
     def do_GET(self) -> None:
@@ -1229,6 +1240,104 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
         self._send_json(status=200, payload={"ok": True, **payload})
+
+    def _timezone_payload(self, *, writable: bool) -> dict[str, Any]:
+        """时区接口的负载：当前生效信息 + 是否允许写入。"""
+
+        ctx = self.context
+        payload: dict[str, Any] = {
+            "available": ctx.state_dir is not None,
+            "writable": bool(writable and ctx.state_dir is not None),
+            **current_timezone_info(),
+        }
+        if ctx.state_dir is not None:
+            try:
+                payload["setting"] = load_timezone(ctx.state_dir)
+            except TimezoneSettingsError:
+                ctx.logger.exception("读取时区设置失败")
+        return payload
+
+    def _get_timezone(self) -> None:
+        """GET /api/timezone：当前生效的时区和是否可写。"""
+
+        self._send_json(
+            status=200,
+            payload=self._timezone_payload(writable=self.context.writes_enabled),
+        )
+
+    def _head_timezone(self) -> None:
+        """HEAD /api/timezone：只回响应头，不读设置文件。"""
+
+        self._send_json(
+            status=200,
+            payload={
+                "available": self.context.state_dir is not None,
+                "writable": bool(
+                    self.context.writes_enabled
+                    and self.context.state_dir is not None
+                ),
+            },
+            include_body=False,
+        )
+
+    def _post_timezone(self) -> None:
+        """POST /api/timezone：保存手动时区；空值表示恢复跟随系统。"""
+
+        ctx = self.context
+        if ctx.state_dir is None:
+            self._send_json(
+                status=503,
+                payload={
+                    "error": "timezone_unavailable",
+                    "message": "该运行模式没有状态目录，不能保存时区",
+                },
+            )
+            return
+        if not ctx.writes_enabled:
+            self._send_json(
+                status=403,
+                payload={
+                    "error": "read_only",
+                    "message": "Dashboard 开放到了非本机地址，时区只读；请在本机修改。",
+                },
+            )
+            return
+        try:
+            body = self._read_json_body()
+            raw = body.get("timezone")
+            if raw is None:
+                raw = body.get("value")
+            text = "" if raw is None else str(raw)
+            save_timezone(ctx.state_dir, text)
+            apply_saved_timezone(ctx.state_dir)
+        except TimezoneSettingsError as error:
+            self._send_json(
+                status=400,
+                payload={
+                    "error": "invalid_timezone",
+                    "message": str(error),
+                },
+            )
+            return
+        except AlertStoreError as error:
+            self._send_json(
+                status=400,
+                payload={
+                    "error": "invalid_timezone",
+                    "message": str(error),
+                },
+            )
+            return
+        # 中文注释：时区变了，「今天」和按天汇总都要重算；状态缓存立即过期，
+        # 用量聚合器的展示缓存也要清掉，否则页面还会显示旧日界线的统计。
+        with ctx.state_cache_lock:
+            ctx.state_cache["expires"] = 0
+        if ctx.usage_aggregator is not None:
+            ctx.usage_aggregator.invalidate_day_caches()
+        self._send_json(
+            status=200,
+            payload={"ok": True, **self._timezone_payload(writable=True)},
+        )
 
     def _head_alerts(self) -> None:
         """HEAD /api/alerts：只回响应头，不做实际查询。"""

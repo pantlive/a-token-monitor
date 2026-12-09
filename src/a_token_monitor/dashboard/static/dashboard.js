@@ -6,9 +6,13 @@
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[char]);
+  // 中文注释：时间显示跟服务端生效的时区一致（出差时可手动指定）；
+  // 读不到时区时退回浏览器时区，行为与之前一致。
+  let activeTimeZone = null;
+  const timeZoneOptions = () => (activeTimeZone ? { timeZone: activeTimeZone } : {});
   const formatTime = (seconds) => {
     if (seconds === null || seconds === undefined) return '未知';
-    return new Date(Number(seconds) * 1000).toLocaleString();
+    return new Date(Number(seconds) * 1000).toLocaleString(undefined, timeZoneOptions());
   };
   const formatRelativeTime = (seconds) => {
     if (seconds === null || seconds === undefined) return '未知';
@@ -20,9 +24,10 @@
   };
   const formatDay = (seconds) => {
     if (seconds === null || seconds === undefined) return '未知';
-    const moment = new Date(Number(seconds) * 1000);
-    const pad = (value) => String(value).padStart(2, '0');
-    return `${moment.getFullYear()}-${pad(moment.getMonth() + 1)}-${pad(moment.getDate())}`;
+    // 中文注释：sv-SE 的日期格式就是 YYYY-MM-DD，配合时区选项得到当地自然日。
+    return new Intl.DateTimeFormat('sv-SE', timeZoneOptions()).format(
+      new Date(Number(seconds) * 1000)
+    );
   };
   const formatReset = (seconds) => {
     if (seconds === null || seconds === undefined) return '未知';
@@ -804,9 +809,11 @@
     const thresholds = heatmapThresholds(days.map((day) => metric.value(day)));
     const weeks = Math.ceil(days.length / 7);
     const locale = document.documentElement.lang === 'en' ? 'en-US' : 'zh-CN';
+    // 中文注释：星期与月份标签来自服务端给的自然日（已经按生效时区切好），
+    // 用浏览器本地时区格式化即可；「今天」才需要按生效时区算。
     const weekdayFormat = new Intl.DateTimeFormat(locale, { weekday: 'short' });
     const monthFormat = new Intl.DateTimeFormat(locale, { month: 'short' });
-    const todayKey = new Date().toLocaleDateString('sv-SE');
+    const todayKey = new Intl.DateTimeFormat('sv-SE', timeZoneOptions()).format(new Date());
     const firstDate = parseHeatmapDate(days[0] && days[0].date);
     let previousMonth = '';
     const cells = [];
@@ -857,7 +864,7 @@
     const costs = daily.map((day) => Number(day && day.estimated_cost_usd) || 0);
     const maxCost = costs.reduce((max, value) => Math.max(max, value), 0);
     const total = costs.reduce((sum, value) => sum + value, 0);
-    const todayKey = new Date().toLocaleDateString('sv-SE');
+    const todayKey = new Intl.DateTimeFormat('sv-SE', timeZoneOptions()).format(new Date());
     const bars = daily.map((day, index) => {
       const cost = costs[index];
       const height = maxCost > 0 ? Math.max(3, Math.round((cost / maxCost) * 100)) : 3;
@@ -3063,6 +3070,10 @@
   // 中文注释：状态渲染与请求分离，全局刷新和账号卡片的强制刷新复用同一套更新逻辑。
   const applyState = (state) => {
     latestState = state;
+    // 中文注释：服务端给出的生效时区（手动设置优先），页面上的时间显示、
+    // 「今天」的判定都按它来。
+    const timezone = state && state.timezone ? state.timezone : null;
+    activeTimeZone = timezone && timezone.intl_zone ? timezone.intl_zone : null;
     const counts = state.counts || {};
     const accounts = Array.isArray(state.accounts) ? state.accounts : [];
     document.getElementById('active-count').textContent = counts.active ?? 0;
@@ -3365,12 +3376,21 @@
   const quotaClamp = (value) => Math.min(100, Math.max(0, Number(value) || 0));
   const quotaAccountId = (item) => `${item.product}|${item.account_key}`;
   const quotaAccountName = (item) => `${item.product_label || item.product} · ${item.display_name || item.account_key}`;
-  const quotaPad = (value) => String(value).padStart(2, '0');
   const quotaShortTime = (seconds, period) => {
     if (!quotaHasValue(seconds)) return '—';
-    const date = new Date(Number(seconds) * 1000);
-    const day = `${quotaPad(date.getMonth() + 1)}/${quotaPad(date.getDate())}`;
-    return period === '5h' ? `${day} ${quotaPad(date.getHours())}:${quotaPad(date.getMinutes())}` : day;
+    // 中文注释：额度重置时间按生效时区显示；Intl 的 formatToParts 才能拿到
+    // 指定时区里的月、日和时分。
+    const moment = new Date(Number(seconds) * 1000);
+    const options = timeZoneOptions();
+    const dayParts = new Intl.DateTimeFormat('en-US', { ...options, month: '2-digit', day: '2-digit' }).formatToParts(moment);
+    const month = (dayParts.find((part) => part.type === 'month') || {}).value || '00';
+    const day = (dayParts.find((part) => part.type === 'day') || {}).value || '00';
+    const short = `${month}/${day}`;
+    if (period !== '5h') return short;
+    const timeParts = new Intl.DateTimeFormat('en-US', { ...options, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(moment);
+    const hours = (timeParts.find((part) => part.type === 'hour') || {}).value || '00';
+    const minutes = (timeParts.find((part) => part.type === 'minute') || {}).value || '00';
+    return `${short} ${hours}:${minutes}`;
   };
   // 中文注释：同一个账号在三张图里用同一种颜色，先按当前行排序，历史里多出来的账号再往后补。
   const quotaColorMap = (rows, cycles) => {

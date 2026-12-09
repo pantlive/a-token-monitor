@@ -284,7 +284,7 @@ Dashboard 合并同时发生的状态刷新，浏览器在慢请求期间不会�
 
 ### 设置页
 
-独立的 `/settings` 页面，目前包含三块：
+独立的 `/settings` 页面，目前包含四块：
 
 - **扫描目录**：查看、添加、编辑和移除各 provider（Codex / Grok / Kimi Code /
   DeepSeek Harness / Command Code / Claude Code / OpenCode / Cursor /
@@ -307,6 +307,10 @@ Dashboard 合并同时发生的状态刷新，浏览器在慢请求期间不会�
   改端口时会同步改写已经走代理的 agent 配置。改 agent 配置前会先备份，并且只在 Dashboard
   监听本机地址时允许；用 `--dashboard-host 0.0.0.0` 开放时这一块只读（规则测试仍可用）。
   规则列表里会标出默认关闭的规则（公网 IP、主目录用户名），可勾选后通过 `enabled_rules` 打开。
+- **时区**：出差时手动指定时区，首页时间、「今日」用量、按天热力图和 CLI 输出都按当地
+  日历切分；写 IANA 名字（`Asia/Tokyo`）或固定偏移（`UTC+9`、`UTC-05:30`）都行，
+  持久化在 `settings.json` 的 `timezone` 键。留空或点「跟随系统」表示用机器本身的时区。
+  日志里不带时区的墙上时间始终按机器时区解析，不受这个设置影响。
 
 ### 健康检查
 
@@ -533,12 +537,12 @@ dsh 没有能改写内容的 hook，只能走代理：用 `redact upstream set <
 | `traffic-alerts.sqlite3` | 异常流量告警历史 |
 | `service.json` | `service install` 保存的 daemon 配置（三个平台一致） |
 | `scan-dirs.json` | 设置页保存的 Web 扫描目录覆盖配置 |
-| `settings.json` | 设置页保存的 Web 保留天数覆盖配置 |
+| `settings.json` | 设置页保存的 Web 保留天数覆盖配置与时区设置 |
 | `archives/` | 会话归档：`sessions-*.tar.gz`（旧命名 `codex-sessions-*` 仍可恢复）及 `.manifest.json` |
 | `redact/` | 脱敏：`config.json` 规则、`web.json` 设置页保存的代理设置、`key` 占位符密钥、`vault.json` 占位符对照表、`events.jsonl` / `stats.json` 拦截记录与累计统计、`backups/` 改动前的 agent 配置备份 |
 
 Dashboard 除页面和只读接口外，只额外接受少数写接口（`POST /api/alerts`、
-`POST /api/housekeeping`、设置页的扫描目录与历史数据接口），都要求
+`POST /api/housekeeping`、设置页的扫描目录、历史数据与时区接口），都要求
 `Content-Type: application/json` 并限制请求体大小；其余路径的 POST 返回 405。
 页面默认没有鉴权，使用 `--dashboard-host 0.0.0.0` 暴露到局域网时请确认
 网络内的其他设备可信。

@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from typing import Any, Iterator, Mapping
 
-from .local_time import local_naive_to_timestamp, to_local
+from .local_time import system_naive_to_timestamp, to_local
 
 
 _FAILURE_EVENT_TYPES = {
@@ -419,9 +419,13 @@ def _extract_clock_reset(text: str, now: float) -> float | None:
     elif ampm.startswith("a") and hour == 12:
         hour = 0
     today = to_local(now).date()
-    candidate = local_naive_to_timestamp(datetime.combine(today, dt_time(hour, minute)))
+    # 中文注释：文案里的钟点是 CLI 按系统时区写下的墙上时间，解析它时固定走
+    # 系统时区，用户手动设置的时区只影响「今天」是哪一天。
+    candidate = system_naive_to_timestamp(
+        datetime.combine(today, dt_time(hour, minute))
+    )
     if candidate <= now:
-        candidate = local_naive_to_timestamp(
+        candidate = system_naive_to_timestamp(
             datetime.combine(today + timedelta(days=1), dt_time(hour, minute))
         )
     return candidate

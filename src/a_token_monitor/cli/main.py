@@ -23,6 +23,7 @@ from ..service import (
     ServiceError,
 )
 from ..storage import StateError, StateStore
+from ..timezone_settings import apply_saved_timezone
 from .alerts import (
     _show_alerts,
 )
@@ -140,6 +141,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(arguments)
     use_language(_requested_language(arguments, explicit=args.lang))
     _configure_logging(args.verbose)
+    # 中文注释：手动设置的时区在分派子命令前生效，daemon 与一次性命令都按它
+    # 切分「今天」和按天汇总。
+    apply_saved_timezone(args.state_dir)
 
     # 中文注释：先用缓存提示一次（daemon 之类的长驻命令也能立刻看到），
     # 命令跑完后再允许补一次联网检查；两步都只在新版本未提醒过时输出。

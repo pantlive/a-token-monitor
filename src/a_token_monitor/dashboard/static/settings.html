@@ -24,6 +24,7 @@ __SIDEBAR_NAV__
       <a class="sidebar-link" href="#history-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v5l3 2"/><circle cx="12" cy="12" r="8"/></svg><span>历史数据</span></a>
       <a class="sidebar-link" href="#redact-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span>密钥脱敏</span></a>
       <a class="sidebar-link" href="#subscription-prices"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5M4 19h16"/><path d="M8 15l3-4 3 2 4-6"/></svg><span>订阅月费</span></a>
+      <a class="sidebar-link" href="#timezone-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>时区</span></a>
     </nav>
     <div class="sidebar-bottom">
       <div class="sidebar-foot">修改立即生效 · 只记录元数据<span class="sidebar-version">· v__VERSION__</span></div>
@@ -43,7 +44,7 @@ __THEME_TOGGLE__
       <div>
         <div class="eyebrow">Settings</div>
         <h1>设置</h1>
-        <p class="hero-description">Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏和订阅月费；之后的设置项会以平级子块追加到本页。</p>
+        <p class="hero-description">Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费和时区；之后的设置项会以平级子块追加到本页。</p>
       </div>
     </section>
 
@@ -80,6 +81,13 @@ __THEME_TOGGLE__
           <div class="section-meta"><span class="section-count" id="subscription-price-count">等待加载</span></div>
         </div>
         <div id="subscription-price-content"><div class="empty-state"><span class="empty-title">正在读取订阅月费…</span></div></div>
+      </section>
+      <section id="timezone-settings" class="panel settings-block">
+        <div class="panel-heading">
+          <div><div class="section-kicker">Time zone</div><h2>时区</h2><p class="section-description">出差时手动指定时区，首页时间、「今日」用量和按天热力图都按当地日历切分。留空表示跟随系统时区。日志里的时间始终按机器本身的时区解析，不受这里影响。</p></div>
+          <div class="section-meta"><span class="section-count" id="timezone-count">等待加载</span></div>
+        </div>
+        <div id="timezone-content"><div class="empty-state"><span class="empty-title">正在读取时区设置…</span></div></div>
       </section>
     </div>
   </main>

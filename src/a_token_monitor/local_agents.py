@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote
 
-from .local_time import local_naive_to_timestamp
+from .local_time import system_naive_to_timestamp
 
 
 _UNKNOWN_MODEL = "未知模型"
@@ -1128,7 +1128,9 @@ def _aider_from_line(
 
 def _aider_clock(text: str) -> float | None:
     try:
-        return local_naive_to_timestamp(datetime.strptime(text, "%Y-%m-%d %H:%M:%S"))
+        # 中文注释：aider 日志里的时间是它按系统时区写下的墙上时间，
+        # 用户手动设置的时区不应该影响它的解析结果。
+        return system_naive_to_timestamp(datetime.strptime(text, "%Y-%m-%d %H:%M:%S"))
     except ValueError:
         return None
 

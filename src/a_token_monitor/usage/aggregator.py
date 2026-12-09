@@ -232,6 +232,27 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         if worker is not None and worker.is_alive():
             worker.join(timeout=2)
 
+    def invalidate_day_caches(self) -> None:
+        """丢弃按天汇总相关的缓存。
+
+        手动改时区后「今天」和按天热力图的日界线变了：展示快照、筛选项和
+        检索结果都是按旧日界线算出来的；逐文件的分桶键里也带自然日，同样
+        要重建，否则按天汇总还是旧结果。
+        """
+
+        with self._snapshot_lock:
+            self._snapshot_cache = None
+            self._snapshot_cached_at = 0.0
+            self._snapshot_scope = None
+            self._facets_cache = None
+            self._facets_cached_at = 0.0
+            self._search_cache.clear()
+        with self._lock:
+            # 中文注释：分桶键含自然日，清空后下一轮按新时区重新建桶。
+            for rollup in self._rollups.values():
+                rollup.bins.clear()
+                rollup.sequence = ()
+
     def update_homes(self, homes: ProviderHomesInput) -> None:
         """热更新各 provider 的扫描目录；未给出或 None 保持不变，显式元组（含空）替换。
 
