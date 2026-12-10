@@ -315,6 +315,8 @@
     main {
       width: 100%;
       max-width: 1500px;
+      /* 中文注释：视口宽于侧栏 + 1500px 时，主内容在侧栏右侧居中，不再贴左。 */
+      margin-inline: auto;
       padding: 0 40px 64px;
     }
     .sidebar {
