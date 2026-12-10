@@ -1422,3 +1422,9 @@ EN.update({
     "大": "Large",
     "特大": "Extra large",
 })
+
+EN.update({
+    # 中文注释：侧栏折叠按钮的提示文案；译文不能带撇号，否则会截断 JS 里的单引号字符串。
+    "收起侧栏": "Collapse sidebar",
+    "展开侧栏": "Expand sidebar",
+})

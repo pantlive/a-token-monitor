@@ -86,6 +86,10 @@ _THEME_BOOT_SCRIPT = _asset("theme-boot.html")
 _FONT_SCALE_BOOT_SCRIPT = _asset("font-scale-boot.html")
 
 
+# 中文注释：侧栏折叠预置，必须在样式解析前写入 data-sidebar，避免刷新时侧栏先展开再收起。
+_SIDEBAR_BOOT_SCRIPT = _asset("sidebar-boot.html")
+
+
 _LANGUAGE_TOGGLE_HTML = _asset("language-toggle.html")
 
 
@@ -94,6 +98,10 @@ _THEME_TOGGLE_HTML = _asset("theme-toggle.html")
 
 # 中文注释：顶栏右侧的项目 GitHub 仓库链接，两页共用。
 _GITHUB_LINK_HTML = _asset("github-link.html")
+
+
+# 中文注释：侧栏品牌区右侧的折叠按钮，两页共用。
+_SIDEBAR_TOGGLE_HTML = _asset("sidebar-toggle.html")
 
 
 # 中文注释：顶栏「新版本」徽标点开后的升级详情面板（数据来自 /api/state 的 update 字段）。
@@ -106,10 +114,22 @@ _LANGUAGE_SCRIPT = _asset("language.js")
 _THEME_SCRIPT = _asset("theme.js")
 
 
+# 中文注释：侧栏折叠交互（切换、记忆、折叠时给链接补悬停提示），两页共用。
+_SIDEBAR_SCRIPT = _asset("sidebar.js")
+
+
 _PAGE_THEME_REPLACEMENTS = (
-    ("__THEME_BOOT__", _THEME_BOOT_SCRIPT + _FONT_SCALE_BOOT_SCRIPT + _LANGUAGE_BOOT_SCRIPT + _PAGE_BOOT_SCRIPT),
+    (
+        "__THEME_BOOT__",
+        _THEME_BOOT_SCRIPT
+        + _FONT_SCALE_BOOT_SCRIPT
+        + _SIDEBAR_BOOT_SCRIPT
+        + _LANGUAGE_BOOT_SCRIPT
+        + _PAGE_BOOT_SCRIPT,
+    ),
     ("__THEME_TOGGLE__", _LANGUAGE_TOGGLE_HTML + _THEME_TOGGLE_HTML + _GITHUB_LINK_HTML),
-    ("__THEME_SCRIPT__", _THEME_SCRIPT + _LANGUAGE_SCRIPT),
+    ("__THEME_SCRIPT__", _THEME_SCRIPT + _LANGUAGE_SCRIPT + _SIDEBAR_SCRIPT),
+    ("__SIDEBAR_TOGGLE__", _SIDEBAR_TOGGLE_HTML),
     ("__FAVICON__", _FAVICON_LINK),
     ("__BRAND_MARK__", _brand_mark_svg()),
     ("__UPDATE_PANEL__", _UPDATE_PANEL_HTML),

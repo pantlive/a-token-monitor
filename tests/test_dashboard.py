@@ -2864,6 +2864,148 @@ class FontScaleTests(unittest.TestCase):
                 self.assertNotIn("--font-scale", dark)
 
 
+class SidebarCollapseTests(unittest.TestCase):
+    """侧栏折叠：首屏预置、按钮注入、桌面断点样式、交互脚本。"""
+
+    def test_both_pages_include_the_boot_script(self) -> None:
+        """两个页面在样式之前各含一次侧栏预置脚本。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                head = page.split("<style>", 1)[0]
+                self.assertEqual(head.count("a-token-monitor-sidebar"), 1)
+                self.assertIn("dataset.sidebar", head)
+
+    def test_both_pages_have_the_toggle_button(self) -> None:
+        """两个页面都注入折叠按钮，且按钮指向带 id 的侧栏。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                self.assertEqual(page.count('id="sidebar-toggle"'), 1)
+                self.assertIn('aria-controls="app-sidebar"', page)
+                self.assertIn('id="app-sidebar"', page)
+                self.assertNotIn("__SIDEBAR_TOGGLE__", page)
+
+    def test_english_page_translates_toggle_labels(self) -> None:
+        """英文页的按钮文案和脚本里的切换文案都是英文。"""
+
+        page = substitute(_DASHBOARD_HTML, "en")
+        self.assertIn('title="Collapse sidebar"', page)
+        self.assertIn("'Expand sidebar'", page)
+        self.assertNotIn("收起侧栏", page)
+        self.assertNotIn("展开侧栏", page)
+
+    def test_collapsed_rules_are_desktop_only(self) -> None:
+        """折叠样式全部放在 min-width: 901px 媒体查询里，窄屏布局不受影响。"""
+
+        selector = 'html[data-sidebar="collapsed"]'
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+                style = re.sub(r"/\*.*?\*/", "", style, flags=re.S)
+                self.assertIn(selector, style)
+                ranges = []
+                for match in re.finditer(r"@media\s*\(min-width:\s*901px\)\s*\{", style):
+                    depth, index = 1, match.end()
+                    while depth:
+                        char = style[index]
+                        depth += (char == "{") - (char == "}")
+                        index += 1
+                    ranges.append((match.start(), index))
+                self.assertTrue(ranges)
+                for found in re.finditer(re.escape(selector), style):
+                    self.assertTrue(
+                        any(start < found.start() < end for start, end in ranges),
+                        style[found.start() : found.start() + 80],
+                    )
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证侧栏折叠")
+    def test_toggle_updates_dataset_storage_and_link_titles(self) -> None:
+        """toggle 切换 data-sidebar、按钮状态、存储和链接提示；存储抛异常也不报错。"""
+
+        from a_token_monitor.dashboard.assets import _SIDEBAR_SCRIPT
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                self.assertEqual(page.count(_SIDEBAR_SCRIPT), 1)
+        script = """
+const assert = require('node:assert/strict');
+const source = __SOURCE__;
+const makeLink = (text) => ({
+  title: '',
+  querySelector: (selector) => (selector === 'span' ? {textContent: text} : null),
+  removeAttribute(name) { if (name === 'title') this.title = ''; }
+});
+const setup = (storage) => {
+  const root = {dataset: {}};
+  const attrs = {};
+  const button = {
+    title: '收起侧栏',
+    setAttribute(name, value) { attrs[name] = String(value); },
+    addEventListener(type, handler) { if (type === 'click') this.click = handler; }
+  };
+  const links = [makeLink('总览'), makeLink('设置')];
+  global.document = {
+    documentElement: root,
+    getElementById: (id) => (id === 'sidebar-toggle' ? button : null),
+    querySelectorAll: (selector) => (selector === '.sidebar-link' ? links : [])
+  };
+  global.window = {localStorage: storage};
+  new Function(source)();
+  return {root, attrs, button, links, api: window.tokenMonitorSidebar};
+};
+const store = {};
+const memory = {
+  getItem: (key) => (Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null),
+  setItem: (key, value) => { store[key] = String(value); }
+};
+let page = setup(memory);
+assert.equal(page.root.dataset.sidebar, undefined);
+assert.equal(page.attrs['aria-expanded'], 'true');
+assert.deepEqual(page.links.map((link) => link.title), ['', '']);
+page.button.click();
+assert.equal(page.root.dataset.sidebar, 'collapsed');
+assert.equal(page.api.isCollapsed(), true);
+assert.equal(page.attrs['aria-expanded'], 'false');
+assert.equal(page.attrs['aria-label'], '展开侧栏');
+assert.equal(page.button.title, '展开侧栏');
+assert.equal(store['a-token-monitor-sidebar'], 'collapsed');
+assert.deepEqual(page.links.map((link) => link.title), ['总览', '设置']);
+page.api.toggle();
+assert.equal(page.root.dataset.sidebar, undefined);
+assert.equal(page.api.isCollapsed(), false);
+assert.equal(page.attrs['aria-expanded'], 'true');
+assert.equal(page.attrs['aria-label'], '收起侧栏');
+assert.equal(page.button.title, '收起侧栏');
+assert.equal(store['a-token-monitor-sidebar'], 'expanded');
+assert.deepEqual(page.links.map((link) => link.title), ['', '']);
+// 预置脚本没跑成时，按存储补上折叠状态。
+store['a-token-monitor-sidebar'] = 'collapsed';
+page = setup(memory);
+assert.equal(page.root.dataset.sidebar, 'collapsed');
+assert.equal(page.links[1].title, '设置');
+// 存储不可用：页面不报错，本次切换仍然生效。
+const broken = {
+  getItem() { throw new Error('denied'); },
+  setItem() { throw new Error('denied'); }
+};
+page = setup(broken);
+assert.equal(page.api.isCollapsed(), false);
+page.api.toggle();
+assert.equal(page.root.dataset.sidebar, 'collapsed');
+assert.equal(page.attrs['aria-expanded'], 'false');
+console.log('ok');
+""".replace("__SOURCE__", json.dumps(_SIDEBAR_SCRIPT))
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ok")
+
+
 class StylesheetIntegrityTests(unittest.TestCase):
     """防止样式块在重构中被整段删除。
 
