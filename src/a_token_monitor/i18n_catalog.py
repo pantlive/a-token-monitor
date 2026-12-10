@@ -1392,7 +1392,7 @@ EN.update({
     "请填写时区，例如 Asia/Tokyo 或 UTC+9；想跟随系统请点「跟随系统」。": "Enter a time zone such as Asia/Tokyo or UTC+9; use Follow the system to go back to the time zone of this machine.",
     "当前生效：": "In effect: ",
     "。留空或点「跟随系统」表示使用机器本身的时区。": ". Leave it empty or use Follow the system to use the time zone of this machine.",
-    "Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费、时区和外观主题；之后的设置项会以平级子块追加到本页。": "Online settings for the dashboard. Currently scan directories, history data, secret redaction, subscription price, time zone and appearance themes; later settings will be appended here as sibling blocks.",
+    "Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费、时区、外观主题和字体大小；之后的设置项会以平级子块追加到本页。": "Online settings for the dashboard. Currently scan directories, history data, secret redaction, subscription price, time zone, appearance themes and font size; later settings will be appended here as sibling blocks.",
     "出差时手动指定时区，首页时间、「今日」用量和按天热力图都按当地日历切分。留空表示跟随系统时区。日志里的时间始终按机器本身的时区解析，不受这里影响。": "Set the time zone manually while travelling; the dashboard times, the usage of today and the daily heatmap all follow the local calendar. Leave it empty to follow the time zone of the system. Times inside logs are always read in the time zone of the machine and are not affected by this setting.",
     "这个固定偏移没有对应的 IANA 时区名，网页上的时间会按浏览器所在时区显示；按天用量与「今天」仍按上面的偏移计算。改用地区名（如 Asia/Kolkata）可以让网页时间也对齐。": "This fixed offset has no matching IANA time zone name, so the times on the page follow the time zone of the browser; the daily usage and today still use the offset above. Use a region name (such as Asia/Kolkata) to align the times on the page as well.",
 })
@@ -1411,4 +1411,14 @@ EN.update({
     "森林": "Forest",
     "摩卡": "Mocha",
     "高对比黑": "High-contrast black",
+})
+
+EN.update({
+    # 中文注释：显示设置——字号档位只记在本机浏览器，不走后端。
+    "字体大小": "Font size",
+    "只保存在当前浏览器，立即生效。": "Saved only in this browser and takes effect immediately.",
+    "小": "Small",
+    "标准": "Standard",
+    "大": "Large",
+    "特大": "Extra large",
 })

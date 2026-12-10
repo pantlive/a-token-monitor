@@ -2817,6 +2817,53 @@ console.log('ok');
         self.assertEqual(result.stdout.strip(), "ok")
 
 
+class FontScaleTests(unittest.TestCase):
+    """字号档位：首屏预置、CSS 乘比例、设置页入口。"""
+
+    def test_both_pages_include_the_boot_script(self) -> None:
+        """两个页面各含一次 localStorage 预置脚本。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                head = page.split("<style>", 1)[0]
+                self.assertEqual(head.count("a-token-monitor-font-scale"), 1)
+                self.assertIn("setProperty('--font-scale'", head)
+                self.assertIn("dataset.fontScale", head)
+
+    def test_pages_have_no_unscaled_px_font_size(self) -> None:
+        """样式和主页脚本里不能再留下未乘 --font-scale 的 px 字号。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+                self.assertEqual(re.findall(r"font-size:\s*\d+px", style), [])
+                self.assertEqual(re.findall(r"font:\s*\d+px", style), [])
+        script = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.rindex("<script>") + len("<script>") : _DASHBOARD_HTML.rindex(
+                "</script>"
+            )
+        ]
+        self.assertEqual(re.findall(r"font-size:\d+px", script), [])
+
+    def test_settings_page_has_the_display_block(self) -> None:
+        """设置页有字体大小区块和对应的侧栏锚点。"""
+
+        self.assertIn('id="display-settings"', _SETTINGS_HTML)
+        self.assertIn('href="#display-settings"', _SETTINGS_HTML)
+        self.assertIn('id="font-scale-content"', _SETTINGS_HTML)
+        self.assertIn("FONT_SCALE_VALUES", _SETTINGS_HTML)
+        self.assertIn("['0.9','1','1.12','1.25']", _SETTINGS_HTML.replace(" ", ""))
+
+    def test_root_block_does_not_define_font_scale(self) -> None:
+        """--font-scale 不能放进 :root，否则白天主题覆盖测试会要求再写一遍。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+                dark = re.search(r":root(?:\s*,[^{]+)?\s*\{(.*?)\}", style, re.S).group(1)
+                self.assertNotIn("--font-scale", dark)
+
+
 class StylesheetIntegrityTests(unittest.TestCase):
     """防止样式块在重构中被整段删除。
 

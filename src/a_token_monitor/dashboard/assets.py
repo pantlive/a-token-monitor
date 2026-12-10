@@ -82,6 +82,10 @@ _LANGUAGE_BOOT_SCRIPT = _asset("language-boot.html")
 _THEME_BOOT_SCRIPT = _asset("theme-boot.html")
 
 
+# 中文注释：字号档位预置，必须在样式解析前写入 --font-scale，避免刷新闪一下。
+_FONT_SCALE_BOOT_SCRIPT = _asset("font-scale-boot.html")
+
+
 _LANGUAGE_TOGGLE_HTML = _asset("language-toggle.html")
 
 
@@ -103,7 +107,7 @@ _THEME_SCRIPT = _asset("theme.js")
 
 
 _PAGE_THEME_REPLACEMENTS = (
-    ("__THEME_BOOT__", _THEME_BOOT_SCRIPT + _LANGUAGE_BOOT_SCRIPT + _PAGE_BOOT_SCRIPT),
+    ("__THEME_BOOT__", _THEME_BOOT_SCRIPT + _FONT_SCALE_BOOT_SCRIPT + _LANGUAGE_BOOT_SCRIPT + _PAGE_BOOT_SCRIPT),
     ("__THEME_TOGGLE__", _LANGUAGE_TOGGLE_HTML + _THEME_TOGGLE_HTML + _GITHUB_LINK_HTML),
     ("__THEME_SCRIPT__", _THEME_SCRIPT + _LANGUAGE_SCRIPT),
     ("__FAVICON__", _FAVICON_LINK),

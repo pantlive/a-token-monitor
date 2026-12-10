@@ -1,24 +1,24 @@
 
     .settings-block { scroll-margin-top: 88px; }
-    .field textarea { min-width: 208px; min-height: 76px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: var(--panel); font: inherit; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; resize: vertical; }
+    .field textarea { min-width: 208px; min-height: 76px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: var(--panel); font: inherit; font-family: var(--mono, ui-monospace, monospace); font-size: calc(12px * var(--font-scale, 1)); resize: vertical; }
     .field textarea:focus { border-color: var(--cyan); outline: 2px solid var(--focus-ring); outline-offset: 1px; }
     .field.full { flex-basis: 100%; }
-    .field.check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted-strong); font-size: 12px; cursor: pointer; }
+    .field.check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted-strong); font-size: calc(12px * var(--font-scale, 1)); cursor: pointer; }
     .field.check input { min-width: 0; width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--cyan); }
     .redact-rules { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0 0 12px; }
-    .redact-output { margin: 0; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-raised); white-space: pre-wrap; word-break: break-all; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
+    .redact-output { margin: 0; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-raised); white-space: pre-wrap; word-break: break-all; font-family: var(--mono, ui-monospace, monospace); font-size: calc(12px * var(--font-scale, 1)); }
     .redact-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 10px; margin: 0 0 14px; }
     .redact-stat { padding: 12px 13px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-raised); }
-    .redact-stat-label { color: var(--muted); font-size: 11px; }
-    .redact-stat-value { margin-top: 3px; color: var(--text); font-size: 19px; font-weight: 700; letter-spacing: -.02em; }
+    .redact-stat-label { color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); }
+    .redact-stat-value { margin-top: 3px; color: var(--text); font-size: calc(19px * var(--font-scale, 1)); font-weight: 700; letter-spacing: -.02em; }
     .redact-stat-value.danger { color: var(--red); }
-    .redact-stat-foot { margin-top: 3px; color: var(--muted); font-size: 11px; }
+    .redact-stat-foot { margin-top: 3px; color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); }
     .redact-timeline { margin-bottom: 14px; }
     .redact-timeline table { min-width: 900px; }
-    .redact-timeline tr.redact-day td { padding: 12px 8px 5px; border-bottom: 0; color: var(--muted); background: transparent; font-size: 11px; font-weight: 700; letter-spacing: .06em; }
+    .redact-timeline tr.redact-day td { padding: 12px 8px 5px; border-bottom: 0; color: var(--muted); background: transparent; font-size: calc(11px * var(--font-scale, 1)); font-weight: 700; letter-spacing: .06em; }
     .palette-group { margin-top: 14px; }
     .palette-group + .palette-group { margin-top: 18px; }
-    .palette-group-title { margin: 0 0 8px; color: var(--muted-strong); font-size: 12px; font-weight: 700; }
+    .palette-group-title { margin: 0 0 8px; color: var(--muted-strong); font-size: calc(12px * var(--font-scale, 1)); font-weight: 700; }
     .palette-swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 10px; }
     .palette-swatch { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; color: var(--text); background: var(--bg); cursor: pointer; text-align: left; font: inherit; }
     .palette-swatch:hover { border-color: var(--violet-border-accent); }
@@ -26,4 +26,4 @@
     .palette-swatch-preview { display: grid; grid-template-columns: 1fr 18px; height: 48px; overflow: hidden; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
     .palette-swatch-panel { background: var(--panel); }
     .palette-swatch-accent { background: var(--violet); }
-    .palette-swatch-label { color: var(--text); font-size: 12px; font-weight: 650; }
+    .palette-swatch-label { color: var(--text); font-size: calc(12px * var(--font-scale, 1)); font-weight: 650; }
