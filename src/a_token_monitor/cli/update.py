@@ -15,6 +15,7 @@ from ..local_time import to_local
 from ..updates import (
     DEFAULT_TIMEOUT,
     NOTICE_TIMEOUT,
+    PROJECT_URL,
     UpdateChecker,
     checks_disabled,
 )
@@ -91,6 +92,7 @@ def _print_snapshot(snapshot: dict, *, notes: bool = False) -> None:
         if notes and snapshot.get("notes"):
             print("")
             print(str(snapshot["notes"]))
+    print(f"项目仓库: {snapshot.get('homepage') or PROJECT_URL}")
 
 
 def _show_update(args: argparse.Namespace) -> int:

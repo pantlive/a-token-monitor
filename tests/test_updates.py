@@ -598,6 +598,7 @@ class CliUpdateTests(unittest.TestCase):
             code, stdout, _ = self._run("update", "--cached")
         self.assertEqual(code, 0)
         self.assertIn(f"最新版本: {NEXT_VERSION}", stdout)
+        self.assertIn(f"项目仓库: {updates.PROJECT_URL}", stdout)
         self.assertIn("状态: 发现新版本", stdout)
         self.assertIn("升级命令: ", stdout)
         self.assertEqual(fetcher.calls, [])

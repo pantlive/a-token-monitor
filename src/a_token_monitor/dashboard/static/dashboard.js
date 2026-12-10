@@ -2966,6 +2966,8 @@
     if (commandElement) commandElement.textContent = String(upgrade.command || '');
     const link = updateElement('update-link');
     if (link) link.href = data.release_url || link.href;
+    const repository = updateElement('update-repository');
+    if (repository) repository.href = data.homepage || repository.href;
     const dismiss = updateElement('update-dismiss');
     if (dismiss) dismiss.style.display = available ? '' : 'none';
     const statusLabel = updateElement('update-status-label');
