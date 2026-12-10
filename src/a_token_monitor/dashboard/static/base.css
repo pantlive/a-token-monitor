@@ -346,6 +346,27 @@
     .brand-name { font-size: calc(15px * var(--font-scale, 1)); font-weight: 750; letter-spacing: -.02em; }
     .brand-name span { color: var(--violet-text); }
     .sidebar-brand small { display: block; margin-top: 2px; color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); font-weight: 400; }
+    .sidebar-toggle { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; margin-left: auto; padding: 6px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted-strong); background: var(--panel); font-size: calc(12px * var(--font-scale, 1)); cursor: pointer; transition: border-color .15s ease, color .15s ease, background .15s ease; }
+    .sidebar-toggle:hover { border-color: var(--violet); color: var(--text); background: var(--surface-raised); }
+    .sidebar-toggle:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+    .sidebar-toggle svg { display: block; width: 15px; height: 15px; }
+    /* 中文注释：侧栏折叠成只显示图标的窄栏，只在桌面宽度生效（900px 以下侧栏本来就是顶部横条）。
+       选择器都带 data-sidebar=collapsed 的 html 属性前缀，优先级高于 1100px 断点里的 .sidebar { width: 208px }。 */
+    @media (min-width: 901px) {
+      html[data-sidebar="collapsed"] .app-shell { grid-template-columns: 72px minmax(0, 1fr); }
+      html[data-sidebar="collapsed"] .sidebar { width: 72px; padding-right: 10px; padding-left: 10px; }
+      html[data-sidebar="collapsed"] .sidebar-label,
+      html[data-sidebar="collapsed"] .sidebar-bottom,
+      html[data-sidebar="collapsed"] .sidebar-link .nav-count,
+      html[data-sidebar="collapsed"] .sidebar-brand > div:not(.brand-mark) { display: none; }
+      html[data-sidebar="collapsed"] .sidebar-brand { flex-direction: column; justify-content: center; gap: 12px; padding: 2px 0 22px; }
+      html[data-sidebar="collapsed"] .sidebar-toggle { margin-left: 0; }
+      html[data-sidebar="collapsed"] .sidebar-toggle svg { transform: scaleX(-1); }
+      html[data-sidebar="collapsed"] .sidebar nav + .sidebar-label + nav { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+      html[data-sidebar="collapsed"] .sidebar-link { position: relative; justify-content: center; gap: 0; padding: 9px 0; }
+      /* 中文注释：链接文字只做视觉隐藏，不用 display: none，屏幕阅读器仍能读到页面名。 */
+      html[data-sidebar="collapsed"] .sidebar-link span { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
+    }
     .sidebar-label { padding: 0 11px 9px; color: var(--muted-dim); font-size: calc(10px * var(--font-scale, 1)); font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
     .sidebar nav + .sidebar-label { padding-top: 16px; }
     .sidebar nav { display: grid; gap: 5px; }

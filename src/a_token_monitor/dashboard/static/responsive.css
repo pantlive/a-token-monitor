@@ -14,6 +14,7 @@
       .sidebar nav { display: flex; overflow-x: auto; }
       .sidebar-link { flex: 0 0 auto; min-height: 38px; white-space: nowrap; }
       .sidebar-bottom { display: none; }
+      .sidebar-toggle { display: none; }
       main { max-width: none; padding-top: 0; }
       .topbar { margin-bottom: 28px; }
     }
