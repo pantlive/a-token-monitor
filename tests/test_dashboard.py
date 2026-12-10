@@ -2917,6 +2917,36 @@ class StylesheetIntegrityTests(unittest.TestCase):
         ]
         self.assertEqual(missing, [])
 
+    def test_main_content_is_centered(self) -> None:
+        """宽屏下主内容要在侧栏右侧居中，不能贴着侧栏、右边留一大片空白。
+
+        侧栏固定 232px、主内容封顶 1500px；视口再宽时如果没有左右 auto
+        外边距，1500px 的内容会一直靠左，右侧空白越拉越大。
+        """
+
+        main_rules = re.findall(r"\n    main \{([^}]*)\}", _BASE_CSS)
+        self.assertTrue(main_rules, "base.css 缺少 main 规则")
+        last_rule = main_rules[-1]
+        self.assertRegex(last_rule, r"(?m)^\s*max-width:\s*1500px\s*;")
+        self.assertTrue(
+            re.search(r"(?m)^\s*margin-inline:\s*auto\s*;", last_rule)
+            or re.search(r"(?m)^\s*margin:\s*0(?:px)?\s+auto\s*;", last_rule)
+            or (
+                re.search(r"(?m)^\s*margin-left:\s*auto\s*;", last_rule)
+                and re.search(r"(?m)^\s*margin-right:\s*auto\s*;", last_rule)
+            ),
+            last_rule,
+        )
+        rule = last_rule.strip()
+        for name, page in (
+            ("dashboard", _DASHBOARD_HTML),
+            ("settings", _SETTINGS_HTML),
+        ):
+            with self.subTest(page=name):
+                style = re.search(r"<style>(.*?)</style>", page, re.S)
+                self.assertIsNotNone(style)
+                self.assertIn(rule, style.group(1))
+
     def test_account_cards_stay_aligned(self) -> None:
         """跨卡片对齐的前提：卡片等高、表头等高、额度行固定列、宽屏最多 3 列。
 
