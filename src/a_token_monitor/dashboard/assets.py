@@ -35,6 +35,10 @@ def _page(template: str, styles: str, script: str) -> str:
 _BASE_CSS = _asset("base.css")
 
 
+# 中文注释：白天 / 夜间额外配色，盖在基础变量之后；默认两套仍在 base.css。
+_THEMES_CSS = _asset("themes.css")
+
+
 # 中文注释：主页独有的样式（KPI、账号卡片、用量、告警、习惯分析、磁盘管理等）。
 _DASHBOARD_CSS = _asset("dashboard.css")
 
@@ -122,12 +126,20 @@ def _apply_theme_parts(html: str) -> str:
     return html
 
 
-_DASHBOARD_HTML = _page("dashboard.html", _BASE_CSS + _DASHBOARD_CSS + _RESPONSIVE_CSS, "dashboard.js")
+_DASHBOARD_HTML = _page(
+    "dashboard.html",
+    _BASE_CSS + _THEMES_CSS + _DASHBOARD_CSS + _RESPONSIVE_CSS,
+    "dashboard.js",
+)
 
 
-# 中文注释：独立设置页与主页共用 _BASE_CSS / _RESPONSIVE_CSS，只追加设置页独有样式；
+# 中文注释：独立设置页与主页共用 _BASE_CSS / _THEMES_CSS / _RESPONSIVE_CSS，只追加设置页独有样式；
 # 设置子块（如扫描目录）平级放在 #settings-body 内，之后可直接追加新的设置项。
-_SETTINGS_HTML = _page("settings.html", _BASE_CSS + _SETTINGS_CSS + _RESPONSIVE_CSS, "settings.js")
+_SETTINGS_HTML = _page(
+    "settings.html",
+    _BASE_CSS + _THEMES_CSS + _SETTINGS_CSS + _RESPONSIVE_CSS,
+    "settings.js",
+)
 
 
 def warm_localized_pages() -> None:

@@ -25,6 +25,7 @@ __SIDEBAR_NAV__
       <a class="sidebar-link" href="#redact-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span>密钥脱敏</span></a>
       <a class="sidebar-link" href="#subscription-prices"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5M4 19h16"/><path d="M8 15l3-4 3 2 4-6"/></svg><span>订阅月费</span></a>
       <a class="sidebar-link" href="#timezone-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>时区</span></a>
+      <a class="sidebar-link" href="#theme-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg><span>外观主题</span></a>
       <a class="sidebar-link" href="#display-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18L12 6l6 12"/><path d="M8.5 13h7"/></svg><span>字体大小</span></a>
     </nav>
     <div class="sidebar-bottom">
@@ -45,7 +46,7 @@ __THEME_TOGGLE__
       <div>
         <div class="eyebrow">Settings</div>
         <h1>设置</h1>
-        <p class="hero-description">Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费、时区和字体大小；之后的设置项会以平级子块追加到本页。</p>
+        <p class="hero-description">Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费、时区、外观主题和字体大小；之后的设置项会以平级子块追加到本页。</p>
       </div>
     </section>
 
@@ -89,6 +90,13 @@ __THEME_TOGGLE__
           <div class="section-meta"><span class="section-count" id="timezone-count">等待加载</span></div>
         </div>
         <div id="timezone-content"><div class="empty-state"><span class="empty-title">正在读取时区设置…</span></div></div>
+      </section>
+      <section id="theme-settings" class="panel settings-block">
+        <div class="panel-heading">
+          <div><div class="section-kicker">Appearance</div><h2>外观主题</h2><p class="section-description">白天、夜间各选一套配色，跟随系统时按系统明暗自动套用。</p></div>
+          <div class="section-meta"><span class="section-count" id="theme-count">等待加载</span></div>
+        </div>
+        <div id="theme-palettes"></div>
       </section>
       <section id="display-settings" class="panel settings-block">
         <div class="panel-heading">

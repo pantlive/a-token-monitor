@@ -1,5 +1,5 @@
   <script>
-    // 主题预置：在样式解析前写入 data-theme / data-theme-mode，避免切换主题时闪白或闪黑。
+    // 主题预置：在样式解析前写入 data-theme / data-theme-mode / data-palette，避免切换主题时闪白或闪黑。
     (() => {
       try {
         const stored = window.localStorage.getItem('a-token-monitor-theme');
@@ -8,12 +8,21 @@
           ? window.matchMedia('(prefers-color-scheme: light)').matches
           : false;
         const light = mode === 'light' || (mode === 'system' && prefersLight);
+        const palettes = {
+          light: ['default', 'paper', 'mint', 'sky', 'rose'],
+          dark: ['default', 'midnight', 'forest', 'mocha', 'contrast']
+        };
+        const resolved = light ? 'light' : 'dark';
+        const storedPalette = window.localStorage.getItem('a-token-monitor-theme-' + resolved);
+        const palette = palettes[resolved].includes(storedPalette) ? storedPalette : 'default';
         const root = document.documentElement;
-        root.dataset.theme = light ? 'light' : 'dark';
+        root.dataset.theme = resolved;
         root.dataset.themeMode = mode;
+        root.dataset.palette = palette;
       } catch (error) {
         document.documentElement.dataset.theme = 'dark';
         document.documentElement.dataset.themeMode = 'dark';
+        document.documentElement.dataset.palette = 'default';
       }
     })();
   </script>

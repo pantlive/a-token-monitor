@@ -1,5 +1,6 @@
 
-    :root {
+    :root,
+    .palette-swatch[data-theme="dark"][data-palette="default"] {
       color-scheme: dark;
       --bg: #0b0f14;
       --sidebar: #0d131a;
@@ -74,7 +75,8 @@
 
     /* 中文注释：白天模式复用同一组语义变量，只覆盖取值；JS 在 <html> 上切换
        data-theme，保证所有组件（含 SVG 图表、健康徽标、告警等级）一起变色。 */
-    html[data-theme="light"] {
+    html[data-theme="light"],
+    .palette-swatch[data-theme="light"][data-palette="default"] {
       color-scheme: light;
       --bg: #f5f7fb;
       --sidebar: #ffffff;

@@ -754,6 +754,29 @@
       if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">保存时区失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
     }
   };
+  const renderThemePalettes = () => {
+    const container = document.getElementById('theme-palettes');
+    const api = window.tokenMonitorTheme;
+    if (!container || !api) return;
+    const groups = [
+      { mode: 'light', title: '白天主题' },
+      { mode: 'dark', title: '夜间主题' }
+    ];
+    container.innerHTML = groups.map((group) => {
+      const selected = api.readPalette(group.mode);
+      const buttons = (api.palettes[group.mode] || []).map((item) => {
+        const checked = item.id === selected;
+        return `<button type="button" class="palette-swatch" role="radio" aria-checked="${checked ? 'true' : 'false'}" data-theme="${escapeHtml(group.mode)}" data-palette="${escapeHtml(item.id)}" title="${escapeHtml(item.label)}"><span class="palette-swatch-preview" aria-hidden="true"><span class="palette-swatch-panel"></span><span class="palette-swatch-accent"></span></span><span class="palette-swatch-label">${escapeHtml(item.label)}</span></button>`;
+      }).join('');
+      return `<div class="palette-group"><div class="palette-group-title">${escapeHtml(group.title)}</div><div class="palette-swatches" role="radiogroup" aria-label="${escapeHtml(group.title)}">${buttons}</div></div>`;
+    }).join('');
+    container.querySelectorAll('.palette-swatch').forEach((button) => {
+      button.addEventListener('click', () => {
+        api.setPalette(button.getAttribute('data-theme'), button.getAttribute('data-palette'));
+        renderThemePalettes();
+      });
+    });
+  };
   // 字号：小 / 标准 / 大 / 特大，选择存 localStorage，切换不需要刷新页面。
   const FONT_SCALE_STORAGE_KEY = 'a-token-monitor-font-scale';
   const FONT_SCALE_VALUES = ['0.9', '1', '1.12', '1.25'];
@@ -803,6 +826,7 @@
     renderFontScale();
   });
 __THEME_SCRIPT__
+  renderThemePalettes();
   refreshScanDirs();
   refreshHistory();
   refreshRedact();

@@ -93,7 +93,7 @@ without byte counts.
   its file open. Sessions that run too many turns or carry too much context get a
   "start a new session" nudge.
 - **Install it and forget it.** Eleven agents, many accounts, zero runtime
-  dependencies; Chinese and English UI, light and dark themes.
+  dependencies; Chinese and English UI, 5 palettes each for light and dark.
 
 Amounts are API-equivalent estimates from each vendor's public price list; they use a
 different meter from your subscription bill.
