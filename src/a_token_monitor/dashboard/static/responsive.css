@@ -31,11 +31,11 @@
       .topbar { min-height: 60px; }
       .topbar .live-indicator { display: none; }
       .page-hero { align-items: flex-start; flex-direction: column; gap: 14px; }
-      h1 { font-size: 28px; }
+      h1 { font-size: calc(28px * var(--font-scale, 1)); }
       .hero-context { padding-bottom: 0; }
       .kpi-grid { gap: 9px; }
       .kpi-card { min-height: 128px; padding: 14px; }
-      .kpi-value { font-size: 24px; }
+      .kpi-value { font-size: calc(24px * var(--font-scale, 1)); }
       .section-block { padding: 16px; }
       .panel-heading { align-items: flex-start; flex-direction: column; gap: 9px; }
       .account-list { grid-template-columns: minmax(0, 1fr); }
@@ -52,6 +52,6 @@
     }
     @media (max-width: 430px) {
       .kpi-grid { grid-template-columns: 1fr; }
-      .breadcrumb { font-size: 11px; }
+      .breadcrumb { font-size: calc(11px * var(--font-scale, 1)); }
       .refresh-button span { display: none; }
     }

@@ -754,12 +754,53 @@
       if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">保存时区失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
     }
   };
+  // 字号：小 / 标准 / 大 / 特大，选择存 localStorage，切换不需要刷新页面。
+  const FONT_SCALE_STORAGE_KEY = 'a-token-monitor-font-scale';
+  const FONT_SCALE_VALUES = ['0.9', '1', '1.12', '1.25'];
+  const FONT_SCALE_LABELS = { '0.9': '小', '1': '标准', '1.12': '大', '1.25': '特大' };
+  const readFontScale = () => {
+    try {
+      const stored = window.localStorage.getItem(FONT_SCALE_STORAGE_KEY);
+      return FONT_SCALE_VALUES.includes(stored) ? stored : '1';
+    } catch (error) {
+      return '1';
+    }
+  };
+  const applyFontScale = (value) => {
+    const scale = FONT_SCALE_VALUES.includes(value) ? value : '1';
+    const root = document.documentElement;
+    root.style.setProperty('--font-scale', scale);
+    root.dataset.fontScale = scale;
+  };
+  const renderFontScale = () => {
+    const container = document.getElementById('font-scale-content');
+    if (!container) return;
+    const current = readFontScale();
+    applyFontScale(current);
+    container.innerHTML = `<div class="toolbar-actions">${FONT_SCALE_VALUES.map((value) => {
+      const selected = value === current ? ' primary' : '';
+      return `<button class="btn mini${selected}" type="button" data-font-scale="${value}">${FONT_SCALE_LABELS[value]}</button>`;
+    }).join('')}</div>`;
+    container.querySelectorAll('[data-font-scale]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const next = button.dataset.fontScale || '1';
+        try {
+          window.localStorage.setItem(FONT_SCALE_STORAGE_KEY, next);
+        } catch (error) {
+          // 隐私模式下写不了 localStorage：本次仍然生效，只是不记忆。
+        }
+        applyFontScale(next);
+        renderFontScale();
+      });
+    });
+  };
   document.getElementById('scan-dirs-refresh-button')?.addEventListener('click', () => {
     refreshScanDirs();
     refreshHistory();
     refreshRedact();
     refreshSubscriptionPrices();
     refreshTimezone();
+    renderFontScale();
   });
 __THEME_SCRIPT__
   refreshScanDirs();
@@ -767,3 +808,4 @@ __THEME_SCRIPT__
   refreshRedact();
   refreshSubscriptionPrices();
   refreshTimezone();
+  renderFontScale();
