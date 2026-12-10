@@ -1,0 +1,14 @@
+  <script>
+    // 字号预置：在样式解析前写入 --font-scale，避免刷新时先以标准字号画出再跳变。
+    (() => {
+      try {
+        const stored = window.localStorage.getItem('a-token-monitor-font-scale');
+        if (!['0.9', '1', '1.12', '1.25'].includes(stored)) return;
+        const root = document.documentElement;
+        root.style.setProperty('--font-scale', stored);
+        root.dataset.fontScale = stored;
+      } catch (error) {
+        // 拿不到存储就用 CSS 兜底值，不写任何东西。
+      }
+    })();
+  </script>
