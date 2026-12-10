@@ -174,6 +174,19 @@ _MODEL_PRICING: dict[str, ModelPricing] = {
         output_usd=14,
         long_context_threshold=272_000,
     ),
+    # 中文注释：官方 Grok 4.7 API 定价页（2026-12-09 查阅）列出通用价 $2/$0.5/$6；
+    # 区域端点有 10% 加价。本地日志没有端点信息，因此按通用价估算。达到 200K prompt
+    # tokens 后，输入、缓存与输出均按 2 倍计价。
+    "grok-4.7": ModelPricing(
+        input_usd=2,
+        cached_input_usd=0.5,
+        output_usd=6,
+        long_context_threshold=200_000,
+        long_context_inclusive=True,
+        long_input_multiplier=2.0,
+        long_cached_multiplier=2.0,
+        long_output_multiplier=2.0,
+    ),
     "grok-4.6": ModelPricing(
         input_usd=2,
         cached_input_usd=0.5,
