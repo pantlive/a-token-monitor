@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from a_token_monitor.banked_resets import (
@@ -129,6 +129,75 @@ class BankedResetsPersistenceTests(unittest.TestCase):
             state_dir = Path(directory)
             self.assertEqual(load_entries(state_dir), {})
 
+    def test_minute_precision_round_trips(self) -> None:
+        """带分钟的过期时间能保存，并原样读回。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            record = add_reset(
+                state_dir,
+                product="codex",
+                account_key="account-1",
+                expires_at="2026-12-10T09:15",
+                note="分钟级",
+            )
+            self.assertEqual(record["expires_at"], "2026-12-10T09:15")
+            entries = load_entries(state_dir)
+            self.assertEqual(entries[("codex", "account-1")], [record])
+
+    def test_space_separator_is_normalized_to_t(self) -> None:
+        """用空格分隔的时间统一存成 T。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            record = add_reset(
+                state_dir,
+                product="codex",
+                account_key="account-1",
+                expires_at="2026-12-10 09:15",
+            )
+            self.assertEqual(record["expires_at"], "2026-12-10T09:15")
+            entries = load_entries(state_dir)
+            self.assertEqual(
+                entries[("codex", "account-1")][0]["expires_at"],
+                "2026-12-10T09:15",
+            )
+
+    def test_legacy_date_only_records_are_still_readable(self) -> None:
+        """老数据只有日期，读出来还是日期，不会报错。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            path = state_dir / "settings.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "banked_resets": {
+                            "accounts": [
+                                {
+                                    "product": "codex",
+                                    "account_key": "account-1",
+                                    "items": [
+                                        {
+                                            "id": "old-1",
+                                            "expires_at": "2026-12-10",
+                                            "note": "老数据",
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            entries = load_entries(state_dir)
+            self.assertEqual(len(entries[("codex", "account-1")]), 1)
+            self.assertEqual(
+                entries[("codex", "account-1")][0]["expires_at"],
+                "2026-12-10",
+            )
+
 
 class BankedResetsValidationTests(unittest.TestCase):
     """非法输入必须被拒绝。"""
@@ -150,6 +219,21 @@ class BankedResetsValidationTests(unittest.TestCase):
                     account_key="account-1",
                     expires_at="not-a-date",
                 )
+
+    def test_invalid_minute_is_rejected(self) -> None:
+        """分钟越界（25 点、75 分）一律拒绝。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            for value in ("2026-12-10T25:00", "2026-12-10T09:75", "2026-12-10T09:60"):
+                with self.subTest(value=value):
+                    with self.assertRaises(BankedResetError):
+                        add_reset(
+                            state_dir,
+                            product="codex",
+                            account_key="account-1",
+                            expires_at=value,
+                        )
 
     def test_note_longer_than_80_chars_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -234,6 +318,67 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(result["count"], 2)
         self.assertEqual(result["nearest_expires_at"], "2026-12-05")
         self.assertEqual(result["level"], "warn")
+
+
+class SummarizeMinuteTests(unittest.TestCase):
+    """``summarize`` 传 now 时按时刻判断过期，而不是只看日期。"""
+
+    def test_same_day_moment_before_now_is_expired(self) -> None:
+        items = [{"id": "a", "expires_at": "2026-12-10T09:00", "note": ""}]
+        result = summarize(
+            items,
+            date(2026, 12, 10),
+            warn_days=3,
+            now=datetime(2026, 12, 10, 10, 0),
+        )
+        self.assertEqual(result["level"], "expired")
+        self.assertEqual(result["days_left"], 0)
+        self.assertEqual(result["nearest_expires_at"], "2026-12-10T09:00")
+
+    def test_same_day_moment_after_now_is_warn(self) -> None:
+        items = [{"id": "a", "expires_at": "2026-12-10T11:00", "note": ""}]
+        result = summarize(
+            items,
+            date(2026, 12, 10),
+            warn_days=3,
+            now=datetime(2026, 12, 10, 10, 0),
+        )
+        self.assertEqual(result["level"], "warn")
+        self.assertEqual(result["days_left"], 0)
+
+    def test_date_only_record_is_not_expired_before_end_of_day(self) -> None:
+        """纯日期按当天 23:59 过期，23:00 时还没过期。"""
+
+        items = [{"id": "a", "expires_at": "2026-12-10", "note": ""}]
+        result = summarize(
+            items,
+            date(2026, 12, 10),
+            warn_days=3,
+            now=datetime(2026, 12, 10, 23, 0),
+        )
+        self.assertEqual(result["level"], "warn")
+        self.assertEqual(result["nearest_expires_at"], "2026-12-10")
+
+    def test_mixed_formats_pick_the_earliest_moment(self) -> None:
+        """日期和带分钟的记录混在一起时，按真正的时刻挑最早的一张。"""
+
+        items = [
+            {"id": "a", "expires_at": "2026-12-20", "note": ""},
+            {"id": "b", "expires_at": "2026-12-05T08:00", "note": ""},
+        ]
+        result = summarize(items, date(2026, 12, 4), warn_days=3)
+        self.assertEqual(result["nearest_expires_at"], "2026-12-05T08:00")
+        self.assertEqual(result["level"], "warn")
+
+    def test_same_day_date_only_is_later_than_the_morning_moment(self) -> None:
+        """同一天的纯日期（23:59）比当天的早晨时刻晚。"""
+
+        items = [
+            {"id": "a", "expires_at": "2026-12-05", "note": ""},
+            {"id": "b", "expires_at": "2026-12-05T08:00", "note": ""},
+        ]
+        result = summarize(items, date(2026, 12, 4), warn_days=3)
+        self.assertEqual(result["nearest_expires_at"], "2026-12-05T08:00")
 
 
 class SnapshotTests(unittest.TestCase):

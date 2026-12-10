@@ -6,6 +6,25 @@
   const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[char]);
+  // 中文注释：重置卡的过期时间可能是纯日期（老数据），也可能精确到分钟；
+  // 完整模式给 YYYY-MM-DD HH:MM，简短模式给 M-D HH:MM。
+  const formatResetExpiry = (value, short = false) => {
+    const text = String(value ?? '').trim();
+    if (!text) return '';
+    const match = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+    if (!match) return text;
+    const year = match[1];
+    const month = String(Number(match[2]));
+    const day = String(Number(match[3]));
+    const hour = match[4];
+    const minute = match[5];
+    if (!hour) {
+      return short ? `${month}-${day}` : `${year}-${match[2]}-${match[3]}`;
+    }
+    return short
+      ? `${month}-${day} ${hour}:${minute}`
+      : `${year}-${match[2]}-${match[3]} ${hour}:${minute}`;
+  };
   // 中文注释：时间显示跟服务端生效的时区一致（出差时可手动指定）；
   // 读不到时区时退回浏览器时区，行为与之前一致。
   let activeTimeZone = null;
@@ -755,7 +774,7 @@
         title: reset.level === 'expired'
           ? `${name} 的重置卡已过期`
           : `${name} 的重置卡即将过期`,
-        detail: reset.nearest_expires_at ? `最近一张 ${reset.nearest_expires_at} 过期 · 共 ${reset.count} 张` : '',
+        detail: reset.nearest_expires_at ? `最近一张 ${formatResetExpiry(reset.nearest_expires_at)} 过期 · 共 ${reset.count} 张` : '',
         href: '/#account-list',
         link: '查看账号'
       });
@@ -2587,12 +2606,12 @@
       const autoUnavailable = Boolean(autoReset && autoReset.count == null);
       const autoCount = hasAutoReset ? Number(autoReset.count) : 0;
       const autoExpiry = hasAutoReset && autoReset.nearest_expires_at
-        ? String(autoReset.nearest_expires_at).replace(/^\d{4}-0?(\d{1,2})-0?(\d{1,2})$/, '$1-$2')
+        ? formatResetExpiry(autoReset.nearest_expires_at, true)
         : '';
       const autoSource = product;
       const bankedReset = account.banked_resets;
       const bankedResetExpiry = bankedReset && bankedReset.nearest_expires_at
-        ? bankedReset.nearest_expires_at.replace(/^\d{4}-0?(\d{1,2})-0?(\d{1,2})$/, '$1-$2')
+        ? formatResetExpiry(bankedReset.nearest_expires_at, true)
         : '';
       const bankedResetText = hasAutoReset
         ? `重置卡 ${autoCount} 张（${autoSource} 自动读取）${autoExpiry ? ` · 最近 ${autoExpiry} 过期` : ''}`
@@ -2611,7 +2630,7 @@
       const resetItems = Array.isArray(account.banked_reset_items) ? account.banked_reset_items : [];
       const resetCount = bankedReset && bankedReset.count != null ? bankedReset.count : resetItems.length;
       // 中文注释：日期放在标题行而不是 .account-meta 里——后者有 line-clamp 2，会被前面的
-      // Account ID、Profile、来源截掉，自动捕获的过期日就看不到了。
+      // Account ID、Profile、来源截掉，自动捕获的过期时间就看不到了。
       const resetCountLabel = hasAutoReset
         ? (autoExpiry
           ? `自动 ${autoCount} 张 · 最近 ${autoExpiry} 过期 · 手动 ${resetCount} 张`
@@ -2639,7 +2658,7 @@
           </div>
         </div>
         ${bankedReset && (bankedReset.level === 'warn' || bankedReset.level === 'expired')
-          ? `<div class="alert-banner ${bankedReset.level === 'expired' ? 'danger' : 'warn'}">${bankedReset.level === 'expired' ? '重置卡已过期' : '重置卡即将过期'}：最近一张 ${escapeHtml(bankedReset.nearest_expires_at || '')} 过期，共 ${escapeHtml(bankedReset.count)} 张，可在本账号卡片管理。</div>`
+          ? `<div class="alert-banner ${bankedReset.level === 'expired' ? 'danger' : 'warn'}">${bankedReset.level === 'expired' ? '重置卡已过期' : '重置卡即将过期'}：最近一张 ${escapeHtml(formatResetExpiry(bankedReset.nearest_expires_at))} 过期，共 ${escapeHtml(bankedReset.count)} 张，可在本账号卡片管理。</div>`
           : ''}
         ${resetSection}
         <div class="account-subtitle"><span>额度窗口 ${quotaStaleBadge(accountQuotas)}</span><span class="muted">${accountQuotas.length} 个窗口</span></div>
@@ -2714,17 +2733,17 @@
       title.textContent = displayName ? `管理重置卡 · ${displayName}` : '管理重置卡';
     }
     const rows = (Array.isArray(items) ? items : []).map((item) => `<tr data-reset-id="${escapeHtml(item.id || '')}">
-        <td>${escapeHtml(item.expires_at || '')}</td>
+        <td>${escapeHtml(formatResetExpiry(item.expires_at))}</td>
         <td>${escapeHtml(item.note || '')}</td>
         <td><button class="btn mini danger banked-reset-remove" type="button"${writable ? '' : ' disabled'}>删除</button></td>
       </tr>`).join('');
     const table = rows
-      ? `<div class="table-wrap"><table class="tight"><thead><tr><th>过期日</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ? `<div class="table-wrap"><table class="tight"><thead><tr><th>过期时间</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
       : '<div class="empty-state"><span class="empty-title">还没有重置卡</span></div>';
-    // 中文注释：自动捕获的重置卡来自 CLI 额度 metadata，最近过期日也一并带出来；
+    // 中文注释：自动捕获的重置卡来自 CLI 额度 metadata，最近过期时间也一并带出来；
     // 手动记录只用于到期提醒，两边不混在一起，免得把自动数据误删。
     const autoExpiryDate = autoReset && autoReset.nearest_expires_at
-      ? String(autoReset.nearest_expires_at)
+      ? formatResetExpiry(autoReset.nearest_expires_at)
       : '';
     const autoHint = autoReset && autoReset.count != null
       ? `CLI 已提供 ${autoReset.count} 张${autoExpiryDate ? `，最近一张 ${autoExpiryDate} 过期` : ''}，手动记录只用于到期提醒`
@@ -2734,7 +2753,7 @@
     const locked = writable ? '' : '<p class="quota-note">Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。</p>';
     const form = writable
       ? `<div class="banked-reset-form">
-          <label class="field"><span class="field-label">过期日</span><input class="banked-reset-date" type="date"></label>
+          <label class="field"><span class="field-label">过期时间</span><input class="banked-reset-date" type="datetime-local" step="60"></label>
           <label class="field wide"><span class="field-label">备注</span><input class="banked-reset-note" type="text" maxlength="80" placeholder="备注（最多 80 字，可留空）"></label>
           <button class="btn mini primary banked-reset-add" type="button">新增重置卡</button>
         </div>`
@@ -2798,7 +2817,7 @@
     const expiresAt = dialog.querySelector('.banked-reset-date')?.value || '';
     const note = dialog.querySelector('.banked-reset-note')?.value || '';
     if (!expiresAt) {
-      if (result) result.innerHTML = '<div class="empty-state"><span class="empty-title">请先选择过期日</span></div>';
+      if (result) result.innerHTML = '<div class="empty-state"><span class="empty-title">请先选择过期时间</span></div>';
       return;
     }
     try {
