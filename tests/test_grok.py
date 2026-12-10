@@ -22,7 +22,12 @@ from a_token_monitor.grok import (
     resolve_grok_homes,
 )
 from a_token_monitor.registry import MultiSessionRegistry
-from a_token_monitor.usage import TokenUsage, UsageAggregator, _estimate_usage
+from a_token_monitor.usage import (
+    TokenUsage,
+    UsageAggregator,
+    _estimate_usage,
+    _lookup_pricing,
+)
 
 
 class GrokUsageTests(unittest.TestCase):
@@ -276,6 +281,52 @@ class GrokUsageTests(unittest.TestCase):
 
         self.assertEqual(short["estimated_cost_usd"], 0.405998)
         self.assertEqual(long["estimated_cost_usd"], 0.812)
+
+    def test_grok_47_pricing_and_latest_alias(self) -> None:
+        pricing = _lookup_pricing("grok-4.7")
+        latest_pricing = _lookup_pricing("grok-4.7-latest")
+
+        self.assertIsNotNone(pricing)
+        self.assertIs(latest_pricing, pricing)
+        assert pricing is not None
+        self.assertEqual(
+            (pricing.input_usd, pricing.cached_input_usd, pricing.output_usd),
+            (2, 0.5, 6),
+        )
+
+    def test_grok_47_pricing_uses_official_200k_threshold(self) -> None:
+        short = _estimate_usage(
+            TokenUsage(input_tokens=199_999, output_tokens=1_000),
+            "grok-4.7",
+        )
+        long = _estimate_usage(
+            TokenUsage(input_tokens=200_000, output_tokens=1_000),
+            "grok-4.7",
+        )
+
+        self.assertAlmostEqual(short["estimated_cost_usd"], 0.405998)
+        self.assertAlmostEqual(long["estimated_cost_usd"], 0.812)
+
+    def test_grok_47_pricing_applies_cached_input_rate(self) -> None:
+        short = _estimate_usage(
+            TokenUsage(
+                input_tokens=100_000,
+                cached_input_tokens=100_000,
+                output_tokens=1_000,
+            ),
+            "grok-4.7",
+        )
+        long = _estimate_usage(
+            TokenUsage(
+                input_tokens=200_000,
+                cached_input_tokens=200_000,
+                output_tokens=1_000,
+            ),
+            "grok-4.7",
+        )
+
+        self.assertAlmostEqual(short["estimated_cost_usd"], 0.056)
+        self.assertAlmostEqual(long["estimated_cost_usd"], 0.212)
 
     def test_skips_non_inference_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
