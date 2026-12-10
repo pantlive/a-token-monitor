@@ -55,6 +55,7 @@ from a_token_monitor.health import HealthTracker
 from a_token_monitor.i18n import substitute
 from a_token_monitor.retention import RetentionController, RetentionError
 from a_token_monitor.speed import SpeedTracker
+from a_token_monitor.updates import ISSUES_URL, PROJECT_URL, RELEASES_URL
 from a_token_monitor.multi_models import (
     DetectionConfidence,
     SessionStatus,
@@ -2862,6 +2863,44 @@ class FontScaleTests(unittest.TestCase):
                 style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
                 dark = re.search(r":root(?:\s*,[^{]+)?\s*\{(.*?)\}", style, re.S).group(1)
                 self.assertNotIn("--font-scale", dark)
+
+
+class ProjectLinkTests(unittest.TestCase):
+    """项目仓库链接：地址统一来自 updates.py。"""
+
+    def test_both_pages_link_to_the_repository(self) -> None:
+        """两页顶栏都有带文字的仓库链接，且占位符已全部替换。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                self.assertIn(f'class="github-link" href="{PROJECT_URL}"', page)
+                self.assertIn("<span>GitHub</span>", page)
+                self.assertIsNone(re.search(r"__(?:PROJECT|RELEASES|ISSUES)_\w+__", page))
+
+    def test_settings_page_has_the_about_block(self) -> None:
+        """设置页有关于区块、侧栏锚点以及发布说明和问题反馈链接。"""
+
+        self.assertIn('id="about-settings"', _SETTINGS_HTML)
+        self.assertIn('href="#about-settings"', _SETTINGS_HTML)
+        self.assertIn(f'href="{RELEASES_URL}"', _SETTINGS_HTML)
+        self.assertIn(f'href="{ISSUES_URL}"', _SETTINGS_HTML)
+
+    def test_update_panel_links_to_releases_and_repository(self) -> None:
+        """升级面板同时给出发布说明与项目仓库。"""
+
+        self.assertIn(f'id="update-link" class="update-link" href="{RELEASES_URL}"', _DASHBOARD_HTML)
+        self.assertIn(
+            f'id="update-repository" class="update-link" href="{PROJECT_URL}"', _DASHBOARD_HTML
+        )
+
+    def test_english_pages_label_the_repository(self) -> None:
+        """英文页面里的新增文案已翻译。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            with self.subTest(page=name):
+                self.assertIn("Project GitHub repository", substitute(page, "en"))
+        self.assertIn(">Project repository</a>", substitute(_DASHBOARD_HTML, "en"))
+        self.assertIn("<dt>Project repository</dt>", substitute(_SETTINGS_HTML, "en"))
 
 
 class SidebarCollapseTests(unittest.TestCase):

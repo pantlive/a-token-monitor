@@ -7,6 +7,7 @@ from importlib import resources
 
 from .. import __version__
 from ..i18n import substitute
+from ..updates import ISSUES_URL, PROJECT_REPOSITORY, PROJECT_URL, RELEASES_URL
 from .favicon import (
     _FAVICON_LINK,
     _brand_mark_svg,
@@ -135,6 +136,11 @@ _PAGE_THEME_REPLACEMENTS = (
     ("__UPDATE_PANEL__", _UPDATE_PANEL_HTML),
     ("__SIDEBAR_NAV__", _SIDEBAR_NAV_HTML),
     ("__VERSION__", __version__),
+    # 中文注释：仓库地址以 updates.py 为准；片段里也含这些占位符，必须排在片段注入之后。
+    ("__PROJECT_REPOSITORY__", PROJECT_REPOSITORY),
+    ("__PROJECT_URL__", PROJECT_URL),
+    ("__RELEASES_URL__", RELEASES_URL),
+    ("__ISSUES_URL__", ISSUES_URL),
 )
 
 
