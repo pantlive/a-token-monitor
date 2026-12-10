@@ -7106,6 +7106,72 @@ class BankedResetDashboardTests(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_add_with_minute_precision_round_trips(self) -> None:
+        """带分钟的过期时间能保存，并原样读回。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "monitor")
+            registry.save_quota(
+                QuotaSnapshot(
+                    observed_at=100,
+                    plan_type="plus",
+                    source="app-server",
+                    windows=(
+                        QuotaWindow(
+                            limit_id="codex",
+                            name="primary",
+                            used_percent=10,
+                            window_minutes=300,
+                            resets_at=200,
+                        ),
+                    ),
+                )
+            )
+            server = DashboardServer(
+                registry=registry,
+                config=DashboardConfig(port=0),
+                homes=self._empty_homes(),
+                state_dir=root / "state",
+            )
+            server.start()
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(f"{base_url}/api/banked-resets", timeout=5) as response:
+                    listed = json.load(response)
+                account = listed["accounts"][0]
+                with self._post(
+                    f"{base_url}/api/banked-resets",
+                    {
+                        "action": "add",
+                        "product": account["product"],
+                        "account_key": account["account_key"],
+                        "expires_at": "2026-12-10T09:15",
+                        "note": "分钟级",
+                    },
+                ) as response:
+                    added = json.load(response)
+                self.assertTrue(added["ok"])
+                self.assertEqual(
+                    added["accounts"][0]["items"][0]["expires_at"],
+                    "2026-12-10T09:15",
+                )
+
+                with urlopen(f"{base_url}/api/state?refresh=1", timeout=5) as response:
+                    state = json.load(response)
+                state_account = state["accounts"][0]
+                self.assertEqual(
+                    state_account["banked_reset_items"][0]["expires_at"],
+                    "2026-12-10T09:15",
+                )
+                self.assertEqual(
+                    state_account["banked_resets"]["nearest_expires_at"],
+                    "2026-12-10T09:15",
+                )
+                self.assertEqual(state_account["banked_resets"]["count"], 1)
+            finally:
+                server.close()
+
     def test_read_only_mode_rejects_post_with_403(self) -> None:
         with (
             tempfile.TemporaryDirectory() as temporary_directory,
@@ -7307,7 +7373,8 @@ class BankedResetDashboardTests(unittest.TestCase):
                 account = before["accounts"][0]
                 auto = account["banked_resets_auto"]
                 self.assertEqual(auto["count"], 2)
-                self.assertEqual(auto["nearest_expires_at"], "2025-12-10")
+                self.assertEqual(auto["nearest_expires_at"], "2025-12-10 00:00")
+                self.assertEqual(auto["nearest_expires_ts"], 1765296000.0)
                 self.assertEqual(auto["source"], "Codex CLI")
                 self.assertEqual(auto["observed_at"], 100)
                 self.assertEqual(account["banked_resets"]["count"], 0)
@@ -7395,7 +7462,8 @@ class BankedResetDashboardTests(unittest.TestCase):
                     self.assertEqual(len(claude_accounts), 1)
                     auto = claude_accounts[0]["banked_resets_auto"]
                     self.assertEqual(auto["count"], 3)
-                    self.assertEqual(auto["nearest_expires_at"], "2025-12-10")
+                    self.assertEqual(auto["nearest_expires_at"], "2025-12-10 00:00")
+                    self.assertEqual(auto["nearest_expires_ts"], 1765296000.0)
                     self.assertEqual(auto["source"], "Claude Code")
                 finally:
                     server.close()
@@ -7553,6 +7621,10 @@ class BankedResetDashboardTests(unittest.TestCase):
         self.assertIn("最近一张 ${autoExpiryDate} 过期", page)
         # 账号卡片的重置卡标签带上日期（放在标题行，不依赖会被 line-clamp 截断的 .account-meta）。
         self.assertIn("自动 ${autoCount} 张 · 最近 ${autoExpiry} 过期 · 手动 ${resetCount} 张", page)
+        # 中文注释：过期时间精确到分钟：统一走 formatResetExpiry，输入框用 datetime-local。
+        self.assertIn("formatResetExpiry", page)
+        self.assertIn('type="datetime-local"', page)
+        self.assertIn("请先选择过期时间", page)
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证重置卡日期渲染")
     def test_auto_captured_reset_expiry_date_is_rendered(self) -> None:
@@ -7647,6 +7719,17 @@ renderBankedResetDialog({
 assert.ok(dialogBody.innerHTML.includes(UNAVAILABLE_HINT), '弹窗应说明接口不返回重置卡');
 assert.ok(!dialogBody.innerHTML.includes('CLI 已提供 0'), '弹窗不能把 count=null 显示成 0 张');
 assert.ok(!dialogBody.innerHTML.includes('CLI reported 0'), '英文弹窗也不能把 count=null 显示成 0');
+
+// 5) 自动数据精确到分钟：卡片标题行显示 M-D HH:MM，弹窗显示完整的 YYYY-MM-DD HH:MM。
+state.accounts[0].banked_resets_auto = {count: 1, nearest_expires_at: '2026-12-25 08:30', source: 'Codex CLI'};
+renderAccounts(state);
+assert.ok(card.innerHTML.includes('12-25 08:30'), '卡片标题行应显示到分钟的过期时间');
+assert.ok(!card.innerHTML.includes('2026-12-25 08:30'), '卡片标题行用简写日期');
+renderBankedResetDialog({
+  product: 'codex', accountKey: 'codex-main', displayName: 'codex-main',
+  items: [], writable: true, autoReset: state.accounts[0].banked_resets_auto
+});
+assert.ok(dialogBody.innerHTML.includes('2026-12-25 08:30'), '弹窗提示语应出现精确到分钟的过期时间');
 console.log('ok');
 """
         )

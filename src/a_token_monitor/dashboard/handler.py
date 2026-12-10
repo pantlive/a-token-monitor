@@ -47,7 +47,7 @@ from ..banked_resets import (
     snapshot as banked_resets_snapshot,
     summarize as summarize_banked_resets,
 )
-from ..local_time import current_timezone_info, local_day_key, to_local
+from ..local_time import current_timezone_info, to_local
 from ..timezone_settings import (
     TimezoneSettingsError,
     apply_saved_timezone,
@@ -285,7 +285,11 @@ class _DashboardContext:
                 entries = load_banked_resets(self.state_dir)
             except BankedResetError:
                 self.logger.exception("读取重置卡摘要失败")
-        today = to_local(time.time()).date()
+        # 中文注释：过期时间精确到分钟，判断「今天是否已过期」要用当前时刻，
+        # 不能只看日期——当天 09:00 到期的卡在 10:00 就已经过期了。
+        now = to_local(time.time())
+        today = now.date()
+        now_naive = now.replace(tzinfo=None)
         for account in accounts:
             if not isinstance(account, dict):
                 continue
@@ -308,7 +312,9 @@ class _DashboardContext:
                 "account_key": account_key,
             }
             account["banked_reset_items"] = public_items
-            account["banked_resets"] = summarize_banked_resets(items, today)
+            account["banked_resets"] = summarize_banked_resets(
+                items, today, now=now_naive
+            )
             auto = _auto_banked_resets(account, product)
             if auto is not None:
                 account["banked_resets_auto"] = auto
@@ -345,15 +351,20 @@ def _auto_banked_resets(
     if count < 0:
         return None
     nearest: str | None = None
+    nearest_ts: float | None = None
     raw_expires = metadata.get("reset_credits_nearest_expires_at")
     if raw_expires not in (None, ""):
         try:
-            nearest = local_day_key(float(str(raw_expires).strip()))
+            nearest_ts = float(str(raw_expires).strip())
         except (TypeError, ValueError, OverflowError):
-            nearest = None
+            nearest_ts = None
+        if nearest_ts is not None:
+            # 中文注释：自动读到的到期时间是秒级时间戳，按当前生效的时区显示到分钟。
+            nearest = to_local(nearest_ts).strftime("%Y-%m-%d %H:%M")
     return {
         "count": count,
         "nearest_expires_at": nearest,
+        "nearest_expires_ts": nearest_ts,
         "source": product_label(product),
         "observed_at": quota.get("observed_at"),
     }

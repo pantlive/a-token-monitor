@@ -8,6 +8,9 @@ Codex 0.174 起从 ``account/rateLimits/read`` 提供 ``rateLimitResetCredits``�
 自动读取与手动录入不相加，避免同一张卡算两次。手动记录仍用于到期提醒。
 存储照搬 ``subscription_pricing.py``：写进状态目录的 ``settings.json``，
 使用独立的键，保留文件里已有的其它键（订阅月费、保留期配置等）。
+
+过期时间精确到分钟：新记录写成 ``YYYY-MM-DDTHH:MM``（当前生效时区的本地时间），
+纯日期（``YYYY-MM-DD``）的老记录照常读出，按当天 23:59 过期。
 """
 
 from __future__ import annotations
@@ -15,16 +18,19 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from .local_time import to_local
 from .retention import SETTINGS_FILENAME, RetentionSettings
 
 
 SETTINGS_KEY = "banked_resets"
 MAX_NOTE_LENGTH = 80
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# 中文注释：过期时间精确到分钟；分隔符允许空格（前端提交的是 T，统一存成 T）。
+_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}$")
 
 
 class BankedResetError(ValueError):
@@ -60,14 +66,49 @@ def _write_document(path: Path, document: Mapping[str, object]) -> None:
 
 
 def _validate_date(expires_at: object) -> str:
+    """校验过期时间并返回规范写法。
+
+    接受 ``YYYY-MM-DD`` 与 ``YYYY-MM-DDTHH:MM``（空格也认，存之前统一成 ``T``）。
+    """
+
     text = str(expires_at).strip()
-    if not _DATE_RE.match(text):
-        raise BankedResetError("过期日期格式必须是 YYYY-MM-DD")
-    try:
-        date.fromisoformat(text)
-    except ValueError as error:
-        raise BankedResetError("过期日期不合法") from error
-    return text
+    if _DATE_RE.match(text):
+        try:
+            date.fromisoformat(text)
+        except ValueError as error:
+            raise BankedResetError("过期时间不合法") from error
+        return text
+    if _DATETIME_RE.match(text):
+        normalized = text.replace(" ", "T")
+        try:
+            datetime.fromisoformat(normalized)
+        except ValueError as error:
+            raise BankedResetError("过期时间不合法") from error
+        return normalized
+    raise BankedResetError("过期时间格式必须是 YYYY-MM-DD HH:MM")
+
+
+def _expiry_datetime(text: str) -> datetime:
+    """把存储的过期时间转成不带时区的本地时刻；纯日期按当天 23:59 算。"""
+
+    value = str(text).strip()
+    if _DATETIME_RE.match(value):
+        return datetime.fromisoformat(value.replace(" ", "T"))
+    return datetime.combine(date.fromisoformat(value), time(23, 59))
+
+
+def _reference_now(now: datetime | None, today: date) -> datetime:
+    """判断过期用的参照时刻（不带时区的本地时间）。
+
+    不传时按 ``today`` 的 00:00 算；传了带时区的时刻就换算到当前生效的时区，
+    免得和存储里的墙上时间对不上。
+    """
+
+    if now is None:
+        return datetime.combine(today, time.min)
+    if now.tzinfo is None:
+        return now
+    return to_local(now.timestamp()).replace(tzinfo=None)
 
 
 def _validate_note(note: object) -> str:
@@ -230,11 +271,15 @@ def summarize(
     items: Sequence[Mapping[str, object]],
     today: date,
     warn_days: int = 3,
+    now: datetime | None = None,
 ) -> dict[str, object]:
-    """汇总可用张数、最近过期日、剩余天数和告警级别。
+    """汇总可用张数、最近过期时间、剩余天数和告警级别。
 
     ``level``：``ok``（正常）、``warn``（``warn_days`` 天内过期，含刚好
     ``warn_days`` 天的边界）、``expired``（已过期）。
+
+    ``now`` 是不带时区的本地时刻，用来判断「今天几点」是否已经过期；不传时按
+    ``today`` 的 00:00 算，只有日期的记录按当天 23:59 过期。
     """
 
     count = len(items)
@@ -245,10 +290,14 @@ def summarize(
             "days_left": None,
             "level": "ok",
         }
-    dates = sorted(date.fromisoformat(str(item["expires_at"])) for item in items)
-    nearest = dates[0]
-    days_left = (nearest - today).days
-    if days_left < 0:
+    expiry = sorted(
+        (_expiry_datetime(str(item["expires_at"])), str(item["expires_at"]))
+        for item in items
+    )
+    nearest_dt, nearest_text = expiry[0]
+    days_left = (nearest_dt.date() - today).days
+    reference = _reference_now(now, today)
+    if nearest_dt < reference:
         level = "expired"
     elif days_left <= warn_days:
         level = "warn"
@@ -256,7 +305,7 @@ def summarize(
         level = "ok"
     return {
         "count": count,
-        "nearest_expires_at": nearest.isoformat(),
+        "nearest_expires_at": nearest_text,
         "days_left": days_left,
         "level": level,
     }
