@@ -1392,7 +1392,23 @@ EN.update({
     "请填写时区，例如 Asia/Tokyo 或 UTC+9；想跟随系统请点「跟随系统」。": "Enter a time zone such as Asia/Tokyo or UTC+9; use Follow the system to go back to the time zone of this machine.",
     "当前生效：": "In effect: ",
     "。留空或点「跟随系统」表示使用机器本身的时区。": ". Leave it empty or use Follow the system to use the time zone of this machine.",
-    "Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费和时区；之后的设置项会以平级子块追加到本页。": "Online settings for the dashboard. Currently scan directories, history data, secret redaction, subscription price and time zone; later settings will be appended here as sibling blocks.",
+    "Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费、时区和外观主题；之后的设置项会以平级子块追加到本页。": "Online settings for the dashboard. Currently scan directories, history data, secret redaction, subscription price, time zone and appearance themes; later settings will be appended here as sibling blocks.",
     "出差时手动指定时区，首页时间、「今日」用量和按天热力图都按当地日历切分。留空表示跟随系统时区。日志里的时间始终按机器本身的时区解析，不受这里影响。": "Set the time zone manually while travelling; the dashboard times, the usage of today and the daily heatmap all follow the local calendar. Leave it empty to follow the time zone of the system. Times inside logs are always read in the time zone of the machine and are not affected by this setting.",
     "这个固定偏移没有对应的 IANA 时区名，网页上的时间会按浏览器所在时区显示；按天用量与「今天」仍按上面的偏移计算。改用地区名（如 Asia/Kolkata）可以让网页时间也对齐。": "This fixed offset has no matching IANA time zone name, so the times on the page follow the time zone of the browser; the daily usage and today still use the offset above. Use a region name (such as Asia/Kolkata) to align the times on the page as well.",
+})
+
+EN.update({
+    # 中文注释：外观主题——白天 / 夜间各 5 套配色，选择存在 localStorage。
+    "外观主题": "Appearance",
+    "白天、夜间各选一套配色，跟随系统时按系统明暗自动套用。": "Pick one palette for light and one for dark. Follow system applies the matching palette when the system appearance changes.",
+    "白天主题": "Light themes",
+    "夜间主题": "Dark themes",
+    "暖纸": "Warm paper",
+    "薄荷": "Mint",
+    "晴空": "Clear sky",
+    "樱粉": "Cherry pink",
+    "午夜蓝": "Midnight blue",
+    "森林": "Forest",
+    "摩卡": "Mocha",
+    "高对比黑": "High-contrast black",
 })

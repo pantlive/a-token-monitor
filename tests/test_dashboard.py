@@ -2573,19 +2573,85 @@ class RecentProviderFileTests(unittest.TestCase):
 class ThemeTests(unittest.TestCase):
     """验证白天 / 夜间主题的变量覆盖与切换入口。"""
 
+    CORE_PALETTE_VARS = frozenset(
+        {
+            "--bg",
+            "--sidebar",
+            "--panel",
+            "--text",
+            "--muted",
+            "--line",
+            "--track",
+            "--violet",
+            "--violet-soft",
+            "--violet-border",
+            "--violet-border-accent",
+            "--violet-border-strong",
+            "--violet-border-active",
+            "--violet-border-selected",
+            "--violet-text",
+            "--violet-text-accent",
+            "--violet-text-soft",
+            "--violet-text-strong",
+            "--violet-glow",
+            "--heatmap-0",
+            "--heatmap-1",
+            "--heatmap-2",
+            "--heatmap-3",
+            "--heatmap-4",
+            "--focus-ring",
+            "--shadow",
+            "--overlay-hover",
+            "--overlay-chip",
+            "--overlay-scrim",
+        }
+    )
+    THEME_BLOCK = re.compile(
+        r"[^{}]*?(?::root|\[data-theme=\"(?:light|dark)\"\]|\.palette-swatch)[^{]*\{[^{}]*\}",
+        re.S,
+    )
+    PALETTE_SELECTOR = re.compile(
+        r'\[data-theme="(light|dark)"\]\[data-palette="([a-z0-9-]+)"\]'
+    )
+
     @staticmethod
     def _variables(block: str) -> set[str]:
         return set(re.findall(r"(--[a-z0-9-]+)\s*:", block))
 
+    @staticmethod
+    def _page_style(page: str) -> str:
+        return re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+
     def _blocks(self) -> tuple[str, str]:
-        style = re.search(r"<style>(.*?)</style>", _DASHBOARD_HTML, re.S).group(1)
-        dark = re.search(r":root\s*\{(.*?)\}", style, re.S).group(1)
+        style = self._page_style(_DASHBOARD_HTML)
+        dark = re.search(r":root(?:\s*,[^{]+)?\s*\{(.*?)\}", style, re.S).group(1)
         light = re.search(
-            r'\[data-theme="light"\]\s*\{(.*?)\}',
+            r'html\[data-theme="light"\](?:\s*,[^{]+)?\s*\{(.*?)\}',
             style,
             re.S,
         ).group(1)
         return dark, light
+
+    def _palette_ids_from_css(self, style: str) -> dict[str, set[str]]:
+        ids: dict[str, set[str]] = {"light": {"default"}, "dark": {"default"}}
+        for theme, palette in self.PALETTE_SELECTOR.findall(style):
+            ids[theme].add(palette)
+        return ids
+
+    @staticmethod
+    def _palette_ids_from_js(page: str, mode: str) -> list[str]:
+        start = page.index("const THEME_PALETTES")
+        chunk = page[start : start + 2000]
+        block = re.search(rf"\b{mode}:\s*\[(.*?)\]", chunk, re.S)
+        assert block is not None, f"THEME_PALETTES 缺少 {mode}"
+        return re.findall(r"\bid:\s*'([a-z0-9-]+)'", block.group(1))
+
+    @staticmethod
+    def _palette_ids_from_boot(page: str, mode: str) -> list[str]:
+        boot = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
+        block = re.search(rf"\b{mode}:\s*\[([^\]]+)\]", boot)
+        assert block is not None, f"theme-boot 缺少 {mode} 白名单"
+        return re.findall(r"'([a-z0-9-]+)'", block.group(1))
 
     def test_light_theme_overrides_every_dark_variable(self) -> None:
         """白天模式必须覆盖全部语义变量，否则会漏出深色底。"""
@@ -2605,20 +2671,76 @@ class ThemeTests(unittest.TestCase):
 
         for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
             with self.subTest(page=name):
-                style = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
-                body = re.sub(r":root\s*\{.*?\}", "", style, flags=re.S)
-                body = re.sub(
-                    r'\[data-theme="light"\]\s*\{.*?\}',
-                    "",
-                    body,
-                    flags=re.S,
-                )
-
+                style = self._page_style(page)
+                body = self.THEME_BLOCK.sub("", style)
                 leftovers = re.findall(
                     r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)",
                     body,
                 )
                 self.assertEqual(leftovers, [])
+
+    def test_each_mode_has_at_least_five_palettes(self) -> None:
+        """白天、夜间各至少 5 套配色（含 default），同一模式内 id 不重复。"""
+
+        style = self._page_style(_DASHBOARD_HTML)
+        ids = self._palette_ids_from_css(style)
+        for mode in ("light", "dark"):
+            with self.subTest(mode=mode):
+                self.assertGreaterEqual(len(ids[mode]), 5)
+                self.assertIn("default", ids[mode])
+        html_ids = re.findall(
+            r'html\[data-theme="(light|dark)"\]\[data-palette="([a-z0-9-]+)"\]',
+            style,
+        )
+        self.assertEqual(
+            len(html_ids),
+            len(set(html_ids)),
+            "同一模式的 palette id 在 html 选择器里必须唯一",
+        )
+
+    def test_palette_blocks_cover_core_variables(self) -> None:
+        """每个配色块都要覆盖底色、文字、violet、heatmap 等核心变量。"""
+
+        style = self._page_style(_DASHBOARD_HTML)
+        dark, light = self._blocks()
+        for name, block in (("dark-default", dark), ("light-default", light)):
+            with self.subTest(palette=name):
+                missing = sorted(self.CORE_PALETTE_VARS - self._variables(block))
+                self.assertEqual(missing, [])
+        for match in re.finditer(
+            r'html\[data-theme="(light|dark)"\]\[data-palette="([a-z0-9-]+)"\][^{]*\{(.*?)\}',
+            style,
+            re.S,
+        ):
+            theme, palette, block = match.groups()
+            with self.subTest(theme=theme, palette=palette):
+                missing = sorted(self.CORE_PALETTE_VARS - self._variables(block))
+                self.assertEqual(missing, [])
+
+    def test_palette_ids_match_across_css_js_and_boot(self) -> None:
+        """theme-boot 与 theme.js 的白名单必须和 CSS 里的 id 一致。"""
+
+        for name, page in (("dashboard", _DASHBOARD_HTML), ("settings", _SETTINGS_HTML)):
+            style = self._page_style(page)
+            css_ids = self._palette_ids_from_css(style)
+            with self.subTest(page=name):
+                for mode in ("light", "dark"):
+                    js_ids = self._palette_ids_from_js(page, mode)
+                    boot_ids = self._palette_ids_from_boot(page, mode)
+                    self.assertEqual(set(js_ids), css_ids[mode])
+                    self.assertEqual(set(boot_ids), css_ids[mode])
+                    self.assertEqual(js_ids[0], "default")
+                    self.assertEqual(boot_ids[0], "default")
+
+    def test_settings_page_has_theme_palette_block(self) -> None:
+        """设置页有外观主题区块和侧栏锚点。"""
+
+        self.assertIn('id="theme-settings"', _SETTINGS_HTML)
+        self.assertIn('href="#theme-settings"', _SETTINGS_HTML)
+        self.assertIn('id="theme-palettes"', _SETTINGS_HTML)
+        self.assertIn('id="theme-count"', _SETTINGS_HTML)
+        self.assertIn("window.tokenMonitorTheme", _SETTINGS_HTML)
+        self.assertIn("window.tokenMonitorTheme", _DASHBOARD_HTML)
 
     def test_theme_toggle_is_wired(self) -> None:
         """页面要有切换按钮、localStorage 记忆与系统偏好监听。"""
@@ -2645,6 +2767,54 @@ class ThemeTests(unittest.TestCase):
                 # 一处用于首屏预置，一处用于跟随系统时的运行时监听
                 self.assertEqual(page.count("prefers-color-scheme: light"), 2)
                 self.assertIn('id="theme-label"', page)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证配色切换")
+    def test_set_palette_writes_storage_and_dataset(self) -> None:
+        """setPalette 写入 localStorage，当前模式立刻改 data-palette。"""
+
+        start = _SETTINGS_HTML.index("  const THEME_STORAGE_KEY")
+        end = _SETTINGS_HTML.index("  const LANGUAGE_STORAGE_KEY")
+        theme_js = _SETTINGS_HTML[start:end]
+        script = f"""
+const assert = require('node:assert/strict');
+const store = {{
+  'a-token-monitor-theme': 'dark',
+  'a-token-monitor-theme-dark': 'not-a-palette'
+}};
+const root = {{dataset: {{}}}};
+global.document = {{
+  documentElement: root,
+  getElementById: () => null
+}};
+global.window = {{
+  localStorage: {{
+    getItem: (key) => Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null,
+    setItem: (key, value) => {{ store[key] = String(value); }}
+  }},
+  matchMedia: () => ({{matches: false, addEventListener() {{}}}})
+}};
+{theme_js}
+const api = window.tokenMonitorTheme;
+assert.equal(root.dataset.theme, 'dark');
+assert.equal(root.dataset.palette, 'default', '非法配色 id 应回退到 default');
+api.setPalette('dark', 'mocha');
+assert.equal(store['a-token-monitor-theme-dark'], 'mocha');
+assert.equal(root.dataset.palette, 'mocha');
+api.setPalette('light', 'paper');
+assert.equal(store['a-token-monitor-theme-light'], 'paper');
+assert.equal(root.dataset.palette, 'mocha', '改另一组只保存，不切换当前配色');
+api.setPalette('dark', 'nope');
+assert.equal(root.dataset.palette, 'default');
+console.log('ok');
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ok")
 
 
 class StylesheetIntegrityTests(unittest.TestCase):
