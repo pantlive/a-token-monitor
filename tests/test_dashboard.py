@@ -1200,6 +1200,8 @@ assert.ok(!card.innerHTML.includes('分钟前'));
             "renderAlerts",
             "renderTrend",
             "usage-trend",
+            "trend-axis",
+            "hours-panel",
             "renderUsageHeatmap",
             "usage-heatmap",
             "data-heatmap-metric",
