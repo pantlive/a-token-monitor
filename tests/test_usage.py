@@ -25,6 +25,7 @@ from a_token_monitor.usage import (
     _lookup_pricing,
     _UsageIndexStore,
     _UsageSource,
+    enrich_session_views,
     search_since_days,
 )
 
@@ -2391,8 +2392,43 @@ class SessionUsageTests(unittest.TestCase):
         self.assertIsNotNone(default)
         self.assertEqual(default["kind"], "session")
         self.assertIn("300.0K", default["message"])
+        self.assertEqual(default["label"], self._SESSION)
+        self.assertIn(self._SESSION, default["title"])
         self.assertEqual(by_turns["reasons"], ["已进行 2 轮"])
         self.assertIsNone(quiet)
+
+    def test_reminder_names_the_session_by_label(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            aggregator, path = self._aggregator(Path(temporary_directory))
+
+            usage = aggregator.session_usages([str(path)])[str(path)]
+            named = usage.reminder(
+                SessionSwitchThresholds(),
+                label=" /home/dev/theta ",
+            )
+            blank = usage.reminder(SessionSwitchThresholds(), label="  ")
+
+        self.assertEqual(named["title"], "会话 /home/dev/theta 建议切换新会话")
+        self.assertIn("/home/dev/theta", named["message"])
+        self.assertNotIn(self._SESSION, named["message"])
+        self.assertEqual(named["label"], "/home/dev/theta")
+        self.assertEqual(named["session_id"], self._SESSION)
+        self.assertEqual(blank["label"], self._SESSION)
+
+    def test_enriched_views_name_reminders_by_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            aggregator, path = self._aggregator(Path(temporary_directory))
+
+            views, reminders = enrich_session_views(
+                [{"jsonl_path": str(path), "cwd": "/home/dev/theta"}],
+                aggregator,
+            )
+
+        self.assertEqual(
+            reminders[0]["title"],
+            "会话 /home/dev/theta 建议切换新会话",
+        )
+        self.assertEqual(views[0]["usage"]["reminder"]["label"], "/home/dev/theta")
 
     def test_thresholds_are_validated(self) -> None:
         with self.assertRaises(ValueError):

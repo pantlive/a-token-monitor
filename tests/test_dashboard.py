@@ -5043,6 +5043,10 @@ class HousekeepingDashboardTests(unittest.TestCase):
         advice = state["session_advice"]
         self.assertEqual(advice["count"], 1)
         self.assertEqual(advice["sessions"][0]["session_id"], self._SESSION)
+        self.assertEqual(
+            advice["sessions"][0]["title"],
+            "会话 /home/dev/iota 建议切换新会话",
+        )
         self.assertEqual(advice["sessions"][0]["context_tokens"], 500_000)
         self.assertEqual(
             state["sessions"][0]["usage"]["turns"],

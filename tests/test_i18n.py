@@ -274,6 +274,27 @@ class PayloadLocalizationTests(unittest.TestCase):
             "Session 01a06a2f: consider starting a new one",
         )
         self.assertEqual(
+            i18n.translate("会话 /path with space/项目 建议切换新会话", "en"),
+            "Session /path with space/项目: consider starting a new one",
+        )
+        self.assertEqual(
+            i18n.translate(
+                "会话 /path with space/项目（旧）（gpt-6-sol）最近一次上下文 "
+                "218.2K token，建议收尾并开启新会话",
+                "en",
+            ),
+            "Session /path with space/项目（旧） (gpt-6-sol): latest context "
+            "218.2K tokens. Consider wrapping up and starting a new session.",
+        )
+        self.assertNotIn(
+            "上下文",
+            i18n.translate(
+                "gpt-6-sol · 最近一次上下文 218.2K token。超长会话每一轮都按全量上下文"
+                "重新计费；任务做到阶段收尾后让模型总结要点，再开新会话更省 token。",
+                "en",
+            ),
+        )
+        self.assertEqual(
             i18n.translate(
                 "DeepSeek Harness (pid 2286183) 在 15 秒内向外发送 9.14 MiB，"
                 "目录 /home/lsl/tmp，主要对端 172.17.176.1:108",

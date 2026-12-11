@@ -26,6 +26,20 @@ from a_token_monitor.monitor import MonitorConfig
 from a_token_monitor.multi_account import MultiAccountMonitor
 from a_token_monitor.traffic import TrafficAlert
 from a_token_monitor.quota import QuotaSnapshot, QuotaWindow
+from a_token_monitor.usage import SessionUsage
+
+
+class _FakeUsageAggregator:
+    """给每个路径返回一条超过轮数阈值的会话用量。"""
+
+    def session_usages(self, paths: list[str]) -> dict[str, SessionUsage]:
+        return {
+            path: SessionUsage(path, 10_000, 1, 1, None, None, None, None)
+            for path in paths
+        }
+
+    def refresh_index(self, *args: object) -> None:
+        return None
 
 
 class _FakeAppServer:
@@ -334,9 +348,16 @@ class AccountTests(unittest.TestCase):
                     )
                 )
                 paths = monitor._active_session_paths()
+                monitor._advice_aggregator = _FakeUsageAggregator()
+                advice = monitor._session_advice(1_000.0)
                 monitor.close()
 
         self.assertEqual(paths, {str(root / "sessions" / "active.jsonl")})
+        # 长会话提醒用工作目录指代会话，而不是会话 ID。
+        self.assertEqual(
+            [item["title"] for item in advice],
+            [f"会话 {root} 建议切换新会话"],
+        )
 
 
     def test_build_account_specs_without_codex_home_returns_empty(self) -> None:

@@ -144,7 +144,10 @@ def enrich_session_views(
         if usage is None:
             continue
         payload = usage.to_dict()
-        reminder = usage.reminder(resolved)
+        reminder = usage.reminder(
+            resolved,
+            label=view.get("project") or view.get("cwd"),
+        )
         payload["reminder"] = reminder
         view["usage"] = payload
         # 中文注释：统一模型的 token 字段由用量索引回填，discovery 阶段为 0。

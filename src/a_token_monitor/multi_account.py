@@ -321,11 +321,13 @@ class MultiAccountMonitor:
     def _session_advice(self, now: float) -> list[dict[str, object]]:
         """返回活动会话中需要提醒切换新会话的条目。"""
 
-        paths: list[str] = []
+        # 中文注释：JSONL 路径 → 项目目录，提醒里用目录指代会话。
+        projects: dict[str, str | None] = {}
         for item in self.account_monitors:
             for session in item.registry.list_sessions(active_only=True):
                 if session.jsonl_path:
-                    paths.append(str(session.jsonl_path))
+                    projects[str(session.jsonl_path)] = session.resolved_project
+        paths = list(projects)
         if not paths:
             return []
         aggregator = self._advice_aggregator
@@ -344,7 +346,8 @@ class MultiAccountMonitor:
         except (OSError, ValueError):
             return []
         reminders = [
-            usage.reminder(self.session_thresholds) for usage in usages.values()
+            usage.reminder(self.session_thresholds, label=projects.get(usage.path))
+            for usage in usages.values()
         ]
         return [item for item in reminders if item is not None]
 
