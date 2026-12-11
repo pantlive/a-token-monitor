@@ -1361,6 +1361,7 @@ EN.update({
     "张，可在本账号卡片管理。": ". You can manage them on this account card.",
     "张": "",
     "管理重置卡": "Manage banked reset cards",
+    "拖动调整卡片位置": "Drag to reorder cards",
     "管理重置卡 · ${displayName}": "Manage banked reset cards · ${displayName}",
     "关闭窗口": "Close window",
     "查看账号": "View account",
