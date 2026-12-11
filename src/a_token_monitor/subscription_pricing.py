@@ -22,6 +22,9 @@ DEFAULT_MONTHLY_USD: dict[str, dict[str, float]] = {
     "codex": {"plus": 20.0, "prolite": 100.0, "pro": 200.0},
     "claude": {"pro": 20.0, "max5x": 100.0, "max20x": 200.0},
     "grok": {"supergrok": 30.0, "heavy": 300.0},
+    # 中文注释：这两个产品的月费由用户按账号填写。
+    "kimi": {},
+    "command-code": {},
 }
 
 PLAN_LABELS: dict[tuple[str, str], str] = {
@@ -39,6 +42,8 @@ PRODUCT_LABELS = {
     "claude": "Claude Code",
     "codex": "Codex",
     "grok": "Grok",
+    "kimi": "Kimi",
+    "command-code": "Command Code",
 }
 
 COMPARE_PRODUCTS = frozenset(DEFAULT_MONTHLY_USD)
@@ -71,6 +76,8 @@ _PLAN_ALIASES: dict[str, dict[str, str]] = {
         "super_grok_heavy": "heavy",
         "supergrok_heavy": "heavy",
     },
+    "kimi": {},
+    "command-code": {},
 }
 
 

@@ -13,11 +13,13 @@ import math
 import sqlite3
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Mapping, Sequence
 
+from .claude import read_claude_account, read_claude_quota
+from .commandcode import read_commandcode_account, read_commandcode_quota
 from .discovery import JsonlSessionReader
 from .grok import (
     grok_unified_log,
@@ -25,16 +27,17 @@ from .grok import (
     read_grok_billing_snapshots,
     read_grok_quota,
 )
-from .claude import read_claude_account, read_claude_quota
+from .kimi import read_kimi_account, read_kimi_quota
 from .provider_quota_baseline import (
     ProviderQuotaBaselineError,
     ProviderQuotaBaselineStore,
 )
+from .providers import ProviderAccount
 from .quota import QuotaSnapshot, QuotaWindow, quota_period
 from .usage import TokenUsage, _UsageIndexStore, _estimate_usage
 
 
-COMPARE_PRODUCTS = frozenset({"claude", "codex", "grok"})
+COMPARE_PRODUCTS = frozenset({"claude", "codex", "grok", "kimi", "command-code"})
 PERIOD_FIVE_HOURS = "five_hours"
 PERIOD_WEEK = "week"
 COMPARE_PERIODS = frozenset({PERIOD_FIVE_HOURS, PERIOD_WEEK})
@@ -241,7 +244,7 @@ class QuotaCycleStore:
         *,
         source: str = SOURCE_LIVE,
     ) -> tuple[QuotaCycle, ...]:
-        """记录一次快照。只收 Claude、Codex、Grok 的 5 小时和周窗口。
+        """记录对比产品的 5 小时和周窗口快照。
 
         返回本轮因此结束、需要结算的旧周期。Claude Design 窗口直接跳过。
         """
@@ -1010,12 +1013,13 @@ def backfill_grok_cycles(
 
 
 _ReadQuota = Callable[..., QuotaSnapshot | None]
+_ReadAccount = Callable[[Path], ProviderAccount]
 _HomesProvider = Callable[[], Mapping[str, Sequence[Path]]]
 _SessionsProvider = Callable[[], Sequence[tuple[str, Path]]]
 
 
 class QuotaSampler:
-    """后台拉取 Claude / Grok 额度，并顺手结算、回填周期表。
+    """后台采样 Claude、Grok、Kimi 和 Command Code，结算并回填周期表。
 
     Codex 仍由监控主循环写入。这里不调用 ``clear_quota_caches``，读取函数
     自带的成功缓存和 429 退避继续生效。
@@ -1031,6 +1035,8 @@ class QuotaSampler:
         baseline_store: ProviderQuotaBaselineStore | None = None,
         read_claude: _ReadQuota | None = None,
         read_grok: _ReadQuota | None = None,
+        read_kimi: _ReadQuota | None = None,
+        read_commandcode: _ReadQuota | None = None,
         codex_sessions: _SessionsProvider | None = None,
         grok_accounts: _SessionsProvider | None = None,
         logger: logging.Logger | None = None,
@@ -1044,8 +1050,17 @@ class QuotaSampler:
         self.usage_index = usage_index or (self.state_dir / "usage-index.sqlite3")
         self.cycle_store = cycle_store
         self.baseline_store = baseline_store
-        self._read_claude = read_claude or read_claude_quota
-        self._read_grok = read_grok or read_grok_quota
+        # 中文注释：周期库与用量索引使用产品 ID，目录映射使用 provider 配置键。
+        self._product_readers: dict[str, tuple[str, _ReadAccount, _ReadQuota]] = {
+            "claude": ("claude", read_claude_account, read_claude or read_claude_quota),
+            "grok": ("grok", read_grok_account, read_grok or read_grok_quota),
+            "kimi": ("kimi", read_kimi_account, read_kimi or read_kimi_quota),
+            "command-code": (
+                "commandcode",
+                read_commandcode_account,
+                read_commandcode or read_commandcode_quota,
+            ),
+        }
         self._codex_sessions = codex_sessions or (lambda: ())
         self._grok_accounts = grok_accounts
         self.logger = logger or _LOGGER
@@ -1094,12 +1109,12 @@ class QuotaSampler:
         self._backfill_thread = None
 
     def run_once(self, now: float | None = None) -> None:
-        """同步采一轮，供测试和临近重置时的加采复用。"""
+        """同步采样所有后台采样产品并结算周期。"""
 
         self._ensure_stores()
         moment = time.time() if now is None else float(now)
-        self._sample_product("claude", moment)
-        self._sample_product("grok", moment)
+        for product in self._product_readers:
+            self._sample_product(product, moment)
         self._settle(moment)
 
     def _ensure_stores(self) -> None:
@@ -1115,22 +1130,25 @@ class QuotaSampler:
     def _run(self) -> None:
         if self._stop.wait(self.initial_delay):
             return
-        next_claude = 0.0
-        next_grok = 0.0
+        next_sample = dict.fromkeys(self._product_readers, 0.0)
         while not self._stop.is_set():
             moment = time.time()
             try:
-                if moment >= next_claude:
-                    self._sample_product("claude", moment)
-                    next_claude = moment + self.claude_interval
-                if moment >= next_grok:
-                    self._sample_product("grok", moment)
-                    next_grok = moment + self.grok_interval
+                # 中文注释：Claude 保留原有间隔，其余产品沿用 Grok 的采样间隔。
+                for product, due_at in next_sample.items():
+                    if moment >= due_at:
+                        self._sample_product(product, moment)
+                        interval = (
+                            self.claude_interval
+                            if product == "claude"
+                            else self.grok_interval
+                        )
+                        next_sample[product] = moment + interval
                 self._sample_pre_reset(moment)
                 self._settle(moment)
             except Exception as error:  # noqa: BLE001 - 采样失败不能关掉守护线程
                 self.logger.warning("额度周期采样失败: %s", error)
-            delay = min(15.0, max(1.0, min(next_claude, next_grok) - time.time()))
+            delay = min(15.0, max(1.0, min(next_sample.values()) - time.time()))
             if self._stop.wait(delay):
                 return
 
@@ -1191,7 +1209,7 @@ class QuotaSampler:
             self.logger.warning("读取临近重置的额度周期失败: %s", error)
             return
         for cycle in open_cycles:
-            if cycle.resets_at is None:
+            if cycle.product not in self._product_readers or cycle.resets_at is None:
                 continue
             remaining = cycle.resets_at - now
             if not 0 < remaining <= self.pre_reset_lead:
@@ -1200,26 +1218,22 @@ class QuotaSampler:
             if key in self._pre_reset_done:
                 continue
             self._pre_reset_done.add(key)
-            if cycle.product in {"claude", "grok"}:
-                due.add(cycle.product)
+            due.add(cycle.product)
         for product in sorted(due):
             self._sample_product(product, now)
 
     def _sample_product(self, product: str, now: float) -> None:
-        homes = tuple(self._homes().get(product, ()))
-        if not homes:
-            return
-        reader = self._read_claude if product == "claude" else self._read_grok
-        account_reader = read_claude_account if product == "claude" else read_grok_account
         store = self.cycle_store
         if store is None:
             return
-        for home in homes:
+        home_key, account_reader, quota_reader = self._product_readers[product]
+        for home in self._homes().get(home_key, ()):
             if self._stop.is_set():
                 return
             try:
-                account = account_reader(Path(home))
-                snapshot = reader(Path(home), now=now)
+                path = Path(home)
+                account = account_reader(path)
+                snapshot = quota_reader(path, now=now)
             except Exception as error:  # noqa: BLE001 - 单个目录失败不影响其他账号
                 self.logger.warning("%s 额度采样失败: %s", product, error)
                 continue

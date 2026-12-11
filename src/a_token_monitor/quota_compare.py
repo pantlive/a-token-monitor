@@ -1,4 +1,4 @@
-"""把 Claude Code、Codex、Grok 的 5 小时和周窗口放在同一张对比表里。
+"""对比 Claude Code、Codex、Grok、Kimi 和 Command Code 的 5 小时和周窗口。
 
 当前窗口同时给出性价比（每 1% 额度的 API 等价美元、用满窗口的美元、
 周窗口的回本倍数）和消耗速度。历史来自周期表，5 小时看最近 12 个周期，
@@ -34,7 +34,7 @@ from .subscription_pricing import (
 
 _HISTORY_LIMIT = {PERIOD_FIVE_HOURS: 12, PERIOD_WEEK: 8}
 _DEFAULT_MINUTES = {PERIOD_FIVE_HOURS: 300.0, PERIOD_WEEK: 10080.0}
-_PRODUCT_ORDER = {"claude": 0, "codex": 1, "grok": 2}
+_PRODUCT_ORDER = {"claude": 0, "codex": 1, "grok": 2, "kimi": 3, "command-code": 4}
 _SAMPLE_FLOOR = 5.0
 _SHARED_PRODUCTS = frozenset({"claude", "grok"})
 
@@ -211,12 +211,14 @@ def _current_row(
     quota = account.get("quota")
     window = _best_window(quota, period) if isinstance(quota, Mapping) else None
     if window is None:
-        base["missing_snapshot"] = True
-        base["notes"] = [NOTE_NO_SNAPSHOT]
+        # 中文注释：新接入的产品可能只提供部分周期，已有快照时单独标出无此窗口。
+        no_window = product in {"kimi", "command-code"} and isinstance(quota, Mapping)
+        base["no_window"] = no_window
+        base["missing_snapshot"] = not no_window
+        notes = [NOTE_NO_WINDOW if no_window else NOTE_NO_SNAPSHOT]
         if unknown:
-            notes = list(base["notes"])
             notes.append(NOTE_UNKNOWN_PLAN)
-            base["notes"] = notes
+        base["notes"] = notes
         return base
     observed_at = _number(quota.get("observed_at")) if isinstance(quota, Mapping) else None
     used = _number(window.get("used_percent"))

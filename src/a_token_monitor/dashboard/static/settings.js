@@ -575,7 +575,7 @@
     const accounts = Array.isArray(payload.accounts) ? payload.accounts : [];
     if (countLabel) countLabel.textContent = `${accounts.length} 个账号`;
     if (!accounts.length) {
-      container.innerHTML = '<div class="empty-state"><span class="empty-title">还没有可设置的订阅账号</span><span class="empty-hint">监控跑起来并读到 Claude Code、Codex 或 Grok 后会出现在这里。</span></div>';
+      container.innerHTML = '<div class="empty-state"><span class="empty-title">还没有可设置的订阅账号</span><span class="empty-hint">监控跑起来并读到 Claude Code、Codex、Grok、Kimi 或 Command Code 后会出现在这里。</span></div>';
       return;
     }
     const plans = payload.plans || {};
