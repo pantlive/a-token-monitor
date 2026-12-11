@@ -4672,6 +4672,97 @@ class UsageSearchDashboardTests(unittest.TestCase):
         self.assertIn("暂无已结算的美元数据", cost)
         self.assertNotIn("<svg", cost)
 
+    def test_quota_history_gives_every_account_a_distinct_stable_color(self) -> None:
+        """每个账号一个颜色：超过调色板长度也不重复，且与数据顺序无关。"""
+
+        charts = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaPercent =") : _DASHBOARD_HTML.index(
+                "  const quotaPaceLevel ="
+            )
+        ] + _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaPeakScale =") : _DASHBOARD_HTML.index(
+                "  const quotaDetailTable ="
+            )
+        ]
+        week = 7 * 86400
+        cycles = [
+            {
+                "product": "codex",
+                "account_key": f"acc{index:02d}",
+                "cycle_start": index * week,
+                "max_used_percent": 10 + index,
+                "tokens": 1000 * (index + 1),
+                "cost_usd": 1.5 * (index + 1),
+                "incomplete": False,
+                "settled": "done",
+                "live_usage": False,
+            }
+            for index in range(14)
+        ]
+        rows = [
+            {"product": "codex", "account_key": f"acc{index:02d}"}
+            for index in range(14)
+        ]
+        script = (
+            "const escapeHtml = (value) => String(value ?? '');\n"
+            "const formatTime = (value) => String(value);\n"
+            "const timeZoneOptions = () => ({ timeZone: 'UTC' });\n"
+            "const formatNumber = (value) => String(value);\n"
+            "const formatTokens = (value) => `${value} tokens`;\n"
+            "const formatUsdCompact = (value) => `$${Number(value).toFixed(2)}`;\n"
+            "const window = {};\n"
+            "const document = { getElementById: () => null };\n"
+            + charts
+            + f"const cycles = {json.dumps(cycles)};\n"
+            + f"const rows = {json.dumps(rows)};\n"
+            + "const colors = quotaColorMap(rows, cycles);\n"
+            + "const keys = [...colors.keys()].sort();\n"
+            + "const values = keys.map((key) => colors.get(key));\n"
+            + "const shuffled = [...rows].reverse();\n"
+            + "const reversed = quotaColorMap(shuffled, [...cycles].reverse());\n"
+            + "const stable = keys.every((key) => reversed.get(key) === colors.get(key));\n"
+            + "const html = quotaHistoryChart(cycles, colors, 'week', null);\n"
+            + "process.stdout.write(JSON.stringify({"
+            + "count: values.length, unique: new Set(values).size, stable,"
+            + "colors: values, ids: keys, html }));"
+        )
+        result = subprocess.run(
+            [shutil.which("node"), "--input-type=module"],
+            input=script,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["count"], 14)
+        self.assertEqual(payload["unique"], 14, payload["colors"])
+        self.assertTrue(payload["stable"])
+        # 中文注释：图里的线、圆点和图例都要用同一套账号颜色。
+        html = payload["html"]
+        used = payload["colors"]
+        strokes = set(re.findall(r"stroke:([^;\"]+)", html))
+        for color in used:
+            self.assertIn(color, strokes)
+        for swatch in re.findall(r'class="quota-swatch" style="background:([^"]+)"', html):
+            self.assertIn(swatch, used)
+
+    def test_quota_palette_uses_dedicated_series_variables(self) -> None:
+        """调色板不能借用主题强调色，系列色在两个主题块里都要定义。"""
+
+        self.assertNotIn("--violet", _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const QUOTA_PALETTE =") : _DASHBOARD_HTML.index(
+                "  const quotaHasValue ="
+            )
+        ])
+        for index in range(1, 13):
+            name = f"--series-{index}:"
+            self.assertEqual(
+                len(re.findall(rf"(?m)^\s*{re.escape(name)}", _BASE_CSS)),
+                2,
+                f"{name} 需要在暗色和亮色两个主题块里各定义一次",
+            )
+
     def test_usage_section_supports_account_dimension(self) -> None:
         """用量与成本估算区必须能按账号统计：维度切换、账号筛选和账号排行。"""
 
