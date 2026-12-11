@@ -1205,6 +1205,29 @@ class CliTests(unittest.TestCase):
             self.assertIn("加上 --yes", buffer.getvalue())
             self.assertTrue(session.exists())
 
+            # 文本输出要报告实际减少的磁盘占用；用另一份副本跑，不影响下面的 JSON 流程。
+            other_home = root / "text" / ".codex"
+            _write_stale_session(other_home, 100)
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                main(
+                    [
+                        "--state-dir",
+                        str(root / "text" / "state"),
+                        "--codex-home",
+                        str(other_home),
+                        "sessions",
+                        "--archive",
+                        "--older-than",
+                        "30",
+                        "--yes",
+                    ]
+                )
+            self.assertIn("减少磁盘占用", buffer.getvalue())
+
             buffer = io.StringIO()
             with (
                 mock.patch.dict(os.environ, _missing_provider_env(root)),

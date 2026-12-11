@@ -2354,6 +2354,7 @@
         <div><div class="metric-label">文件数</div><div class="metric-value">${escapeHtml(item.count === null || item.count === undefined ? '—' : formatNumber(item.count))}</div></div>
         <div><div class="metric-label">归档大小</div><div class="metric-value">${escapeHtml(formatDataSize(item.bytes || 0))}</div></div>
       </div>
+      ${typeof item.original_bytes === 'number' ? `<div class="usage-note">原始 ${escapeHtml(formatDataSize(item.original_bytes))} → 归档 ${escapeHtml(formatDataSize(item.bytes || 0))}，节省 ${escapeHtml(formatDataSize(item.saved_bytes || 0))}</div>` : ''}
     </article>`).join('');
     container.innerHTML = `<div class="account-subtitle"><span>${escapeHtml(tableTitle)}</span><span class="muted">${tableMeta}</span></div>
       <div class="usage-note">归档会先打包 tar.gz 并写 manifest，校验通过后才删除原文件，可随时恢复；直接清理不可撤销。活动会话、10 分钟内改动过的文件会始终跳过。<br>列表按体积 × 闲置时长排序，最久未用且占用最大的排在最前。</div>
@@ -2601,6 +2602,14 @@
     note.textContent = text;
     return note;
   };
+  // 中文注释：归档结果带 saved_bytes 时报告实际减少的占用；清理和旧响应沿用「释放」文案。
+  const housekeepingDoneText = (label, result) => {
+    if (result.action === 'archive' && result.archive && typeof result.saved_bytes === 'number') {
+      const ratio = result.bytes ? Math.round(((result.archive_bytes || 0) / result.bytes) * 100) : 0;
+      return `归档完成：${result.count || 0} 个文件，原始 ${formatDataSize(result.bytes || 0)}，压缩后 ${formatDataSize(result.archive_bytes || 0)}，减少磁盘占用 ${formatDataSize(result.saved_bytes)}（压缩率 ${ratio}%），归档 ${String(result.archive).split('/').pop()}。`;
+    }
+    return `${label}完成：${result.count || 0} 个文件，释放 ${formatDataSize(result.bytes || 0)}${result.archive ? `，归档 ${String(result.archive).split('/').pop()}` : ''}。`;
+  };
   const pollHousekeepingTask = async (taskId, action, report) => {
     const label = action === 'archive' ? '归档' : '清理';
     const show = report || housekeepingNote;
@@ -2638,7 +2647,7 @@
         return;
       }
       const result = task.result || {};
-      const detail = `${label}完成：${result.count || 0} 个文件，释放 ${formatDataSize(result.bytes || 0)}${result.archive ? `，归档 ${String(result.archive).split('/').pop()}` : ''}。`;
+      const detail = housekeepingDoneText(label, result);
       await refreshHousekeeping();
       show(detail, 'info');
       return;
@@ -2663,8 +2672,6 @@
         await pollHousekeepingTask(payload.task.id, action);
         return;
       }
-      const changed = (payload.result && payload.result.count) || 0;
-      const freed = (payload.result && payload.result.bytes) || 0;
       housekeepingState = { ...payload };
       renderHousekeepingProjects(housekeepingState.projects);
       if (latestState) renderHousekeeping(latestState);
@@ -2672,7 +2679,7 @@
       housekeepingNote(
         action === 'restore'
           ? `已恢复 ${payload.result.restored} 个会话文件到 ${payload.result.destination}。`
-          : `已完成${action === 'archive' ? '归档' : '清理'}：${changed} 个文件，释放 ${formatDataSize(freed)}。`
+          : housekeepingDoneText(action === 'archive' ? '归档' : '清理', payload.result || {})
       );
     } catch (error) {
       if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">操作失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;

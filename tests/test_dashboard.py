@@ -5391,6 +5391,11 @@ class HousekeepingDashboardTests(unittest.TestCase):
         self.assertEqual(unconfirmed.exception.code, 400)
         self.assertEqual(archived["result"]["count"], 1)
         self.assertEqual(archived["result"]["deleted"], 1)
+        self.assertGreater(archived["result"]["archive_bytes"], 0)
+        self.assertEqual(
+            archived["result"]["saved_bytes"],
+            max(0, archived["result"]["bytes"] - archived["result"]["archive_bytes"]),
+        )
         self.assertEqual(restored["result"]["restored"], 1)
         self.assertEqual(escaping.exception.code, 400)
         self.assertEqual(unknown.exception.code, 400)
@@ -5440,6 +5445,8 @@ class HousekeepingDashboardTests(unittest.TestCase):
         self.assertIsNotNone(status)
         self.assertEqual(status["task"]["state"], "done")
         self.assertEqual(status["task"]["result"]["count"], 1)
+        self.assertGreater(status["task"]["result"]["archive_bytes"], 0)
+        self.assertIn("saved_bytes", status["task"]["result"])
         self.assertTrue(status["tasks"])
         self.assertEqual(refreshed["preview"]["count"], 0)
         self.assertEqual(len(refreshed["archives"]), 1)

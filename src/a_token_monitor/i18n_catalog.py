@@ -67,6 +67,8 @@ EN: dict[str, str] = {
     '事件': 'Event',
     '${label}进行中：${phase} ${progress.done}/${progress.total}（${percent}%），已处理 ${formatDataSize(progress.bytes_done || 0)} / ${formatDataSize(progress.total_bytes || 0)}。': '${label} in progress: ${phase} ${progress.done}/${progress.total} (${percent}%), processed ${formatDataSize(progress.bytes_done || 0)} / ${formatDataSize(progress.total_bytes || 0)}.',
     "${label}完成：${result.count || 0} 个文件，释放 ${formatDataSize(result.bytes || 0)}${result.archive ? `，归档 ${String(result.archive).split('/').pop()}` : ''}。": "${label} finished: ${result.count || 0} files, freed ${formatDataSize(result.bytes || 0)}${result.archive ? `, archived ${String(result.archive).split('/').pop()}` : ''}.",
+    "归档完成：${result.count || 0} 个文件，原始 ${formatDataSize(result.bytes || 0)}，压缩后 ${formatDataSize(result.archive_bytes || 0)}，减少磁盘占用 ${formatDataSize(result.saved_bytes)}（压缩率 ${ratio}%），归档 ${String(result.archive).split('/').pop()}。": "Archive finished: ${result.count || 0} files, original ${formatDataSize(result.bytes || 0)}, compressed ${formatDataSize(result.archive_bytes || 0)}, disk usage reduced by ${formatDataSize(result.saved_bytes)} (compression ratio ${ratio}%), archive ${String(result.archive).split('/').pop()}.",
+    '原始 ${escapeHtml(formatDataSize(item.original_bytes))} → 归档 ${escapeHtml(formatDataSize(item.bytes || 0))}，节省 ${escapeHtml(formatDataSize(item.saved_bytes || 0))}': 'Original ${escapeHtml(formatDataSize(item.original_bytes))} → archive ${escapeHtml(formatDataSize(item.bytes || 0))}, saved ${escapeHtml(formatDataSize(item.saved_bytes || 0))}',
     '<li><strong>${escapeHtml(component.label || component.key)}</strong> · ${escapeHtml(statusLabel)} · 上次成功 ${escapeHtml(successAt)}${errorNote}</li>': '<li><strong>${escapeHtml(component.label || component.key)}</strong> · ${escapeHtml(statusLabel)} · last success ${escapeHtml(successAt)}${errorNote}</li>',
     '${escapeHtml(formatNumber(usage.output_tokens))}<div class="cell-sub">推理 ${escapeHtml(formatNumber(usage.reasoning_output_tokens))}</div>': '${escapeHtml(formatNumber(usage.output_tokens))}<div class="cell-sub">reasoning ${escapeHtml(formatNumber(usage.reasoning_output_tokens))}</div>',
     '<div class="empty-state"><span class="empty-title">该运行模式不支持在线管理扫描目录</span><span class="empty-hint">请以 daemon 或 service 模式运行。</span></div>': '<div class="empty-state"><span class="empty-title">Online scan-directory management is unavailable in this run mode</span><span class="empty-hint">Run as a daemon or service instead.</span></div>',
@@ -1064,6 +1066,8 @@ EN: dict[str, str] = {
 # 带插值的句子（后端/CLI 拼好的字符串），按正则匹配后替换。更具体的规则必须排在前面，
 # 否则通用规则先命中会把中文标点吃掉，剩下的残句再也匹配不上。
 PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"^已归档并删除 (?P<count>\d+) 个会话文件，原始 (?P<original>.+?)，归档 (?P<archive>.+?)，减少磁盘占用 (?P<saved>.+?)。$", r"Archived and deleted \g<count> session files: original \g<original>, archive \g<archive>, disk usage reduced by \g<saved>."),
+    (r"^归档文件 (?P<archive>.+?)，manifest (?P<manifest>.+?)。$", r"Archive file \g<archive>, manifest \g<manifest>."),
     (r"^(?P<agent>.+?) 代理已启用: (?P<rest>.+)$", r"\g<agent> proxy enabled: \g<rest>"),
     (r"^(?P<agent>.+?) 代理已移除: (?P<rest>.+)$", r"\g<agent> proxy removed: \g<rest>"),
     (r"^(?P<agent>.+?) hook 已安装: (?P<rest>.+)$", r"\g<agent> hook installed: \g<rest>"),

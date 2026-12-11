@@ -715,6 +715,9 @@ class HousekeepingMonitor:
                 "action": "archive",
                 "count": 0,
                 "bytes": 0,
+                "archive_bytes": 0,
+                "deleted_bytes": 0,
+                "saved_bytes": 0,
                 "archive": None,
                 "manifest": None,
                 "deleted": 0,
@@ -789,6 +792,10 @@ class HousekeepingMonitor:
             signatures=signatures,
         )
         self._invalidate_sessions()
+        # 中文注释：实际减少的占用 = 已删掉的原文件 - 新生成的归档；删除失败的仍占磁盘。
+        archive_bytes = _safe_size(archive_path)
+        deleted_bytes = _deleted_bytes(plan.files, deleted)
+        saved_bytes = max(0, deleted_bytes - archive_bytes)
         manifest = {
             "created_at": observed_at,
             "action": "archive",
@@ -798,6 +805,9 @@ class HousekeepingMonitor:
             "archive_sha256": archive_digest,
             "count": plan.count,
             "bytes": plan.total_bytes,
+            "archive_bytes": archive_bytes,
+            "deleted_bytes": deleted_bytes,
+            "saved_bytes": saved_bytes,
             "deleted": len(deleted),
             "failed": failed,
             "files": [
@@ -810,15 +820,20 @@ class HousekeepingMonitor:
         }
         _write_manifest(manifest_path, manifest)
         self.logger.info(
-            "已归档 %d 个会话文件（%s）到 %s",
+            "已归档 %d 个会话文件（%s）到 %s，归档大小 %s，减少磁盘占用 %s",
             plan.count,
             format_bytes(plan.total_bytes),
             archive_path,
+            format_bytes(archive_bytes),
+            format_bytes(saved_bytes),
         )
         return {
             "action": "archive",
             "count": plan.count,
             "bytes": plan.total_bytes,
+            "archive_bytes": archive_bytes,
+            "deleted_bytes": deleted_bytes,
+            "saved_bytes": saved_bytes,
             "archive": str(archive_path),
             "manifest": str(manifest_path),
             "deleted": len(deleted),
@@ -859,6 +874,7 @@ class HousekeepingMonitor:
             active_paths=self.active_paths,
         )
         self._invalidate_sessions()
+        deleted_bytes = _deleted_bytes(plan.files, deleted)
         if plan.count:
             self.logger.info(
                 "已清理 %d 个会话文件（%s）",
@@ -869,6 +885,9 @@ class HousekeepingMonitor:
             "action": "clean",
             "count": plan.count,
             "bytes": plan.total_bytes,
+            "archive_bytes": 0,
+            "deleted_bytes": deleted_bytes,
+            "saved_bytes": deleted_bytes,
             "archive": None,
             "manifest": None,
             "deleted": len(deleted),
@@ -896,11 +915,23 @@ class HousekeepingMonitor:
                 "bytes": _safe_size(archive),
                 "created_at": None,
                 "count": None,
+                "original_bytes": None,
+                "saved_bytes": None,
             }
             manifest = _read_manifest(manifest_path)
             if manifest is not None:
                 entry["created_at"] = manifest.get("created_at")
                 entry["count"] = manifest.get("count")
+                original = manifest.get("bytes")
+                if isinstance(original, int):
+                    entry["original_bytes"] = original
+                    saved = manifest.get("saved_bytes")
+                    # 中文注释：旧 manifest 没记节省量，用原始大小减归档现有大小推算。
+                    entry["saved_bytes"] = (
+                        saved
+                        if isinstance(saved, int)
+                        else max(0, original - entry["bytes"])
+                    )
             items.append(entry)
         return tuple(items)
 
@@ -1549,6 +1580,13 @@ def _delete_files(
             total_bytes=total_bytes,
         )
     return deleted, failed
+
+
+def _deleted_bytes(files: Sequence[SessionFile], deleted: Sequence[str]) -> int:
+    """只统计确实删掉的原文件大小。"""
+
+    removed = set(deleted)
+    return sum(item.size for item in files if str(item.path) in removed)
 
 
 def _session_file_signature(path: Path) -> tuple[int, ...]:
