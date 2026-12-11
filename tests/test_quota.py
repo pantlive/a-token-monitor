@@ -289,7 +289,8 @@ class QuotaPeriodTests(unittest.TestCase):
             with self.subTest(limit_id=limit_id, name=name, minutes=minutes):
                 self.assertEqual(quota_period(window), expected)
 
-    def test_fixed_rows_are_the_three_canonical_periods(self) -> None:
+    def test_display_periods_are_the_canonical_order(self) -> None:
+        # 主要周期的规范顺序；面板只渲染上游实际返回的周期，不再按它固定占位。
         self.assertEqual(QUOTA_DISPLAY_PERIODS, ("five_hours", "week", "month"))
         self.assertEqual(quota_period_label("five_hours"), "5 小时")
         self.assertEqual(quota_period_label("week"), "周")
