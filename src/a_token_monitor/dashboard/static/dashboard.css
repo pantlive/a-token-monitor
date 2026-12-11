@@ -72,6 +72,12 @@
     .account-refresh:disabled { cursor: wait; opacity: .65; }
     .account-refresh svg { width: 14px; height: 14px; }
     .account-refresh.is-spinning svg { animation: spin .8s linear infinite; }
+    .account-drag-handle { display: inline-grid; width: 25px; height: 25px; flex: 0 0 auto; padding: 0; place-items: center; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); background: var(--panel); cursor: grab; touch-action: none; user-select: none; transition: border-color .15s ease, color .15s ease, background .15s ease; }
+    .account-drag-handle:hover { border-color: var(--violet-border-strong); color: var(--text); background: var(--surface-hover); }
+    .account-drag-handle:active { cursor: grabbing; }
+    .account-drag-handle:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+    .account-drag-handle svg { width: 14px; height: 14px; }
+    .account-block.is-dragging { border-style: dashed; border-color: var(--violet-border-strong); opacity: .6; user-select: none; }
     .plan-badge { padding: 4px 8px; border: 1px solid var(--cyan-border); border-radius: 6px; color: var(--cyan); background: var(--cyan-soft); font-size: calc(11px * var(--font-scale, 1)); }
     .account-speed-note { justify-self: stretch; box-sizing: border-box; width: 0; min-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: calc(10.5px * var(--font-scale, 1)); line-height: 16px; }
     .account-activity { justify-self: stretch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); line-height: 16px; }

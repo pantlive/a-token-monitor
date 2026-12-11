@@ -2716,7 +2716,131 @@
   };
   // 中文注释：账号卡片上的刷新按钮只放图标，避免把账号名（可能含中文）写进按钮。
   const accountRefreshButton = () => `<button class="account-refresh" type="button" data-account-refresh aria-label="Refresh" title="Refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.7-4L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14.7 4L20 15"/><path d="M20 20v-5h-5"/></svg></button>`;
+  // 中文注释：账号卡片可以拖动换位。瀑布流里自由坐标没有意义，只记录先后顺序，
+  // 和主题、侧栏一样存在浏览器本地。
+  const ACCOUNT_ORDER_STORAGE_KEY = 'a-token-monitor-account-order';
+  let unsavedAccountOrder = null;
+  let accountDragActive = false;
+  let pendingAccountState = null;
+  const readAccountOrder = () => {
+    if (unsavedAccountOrder) return unsavedAccountOrder;
+    if (typeof window === 'undefined') return [];
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(ACCOUNT_ORDER_STORAGE_KEY));
+      return Array.isArray(saved) ? saved : [];
+    } catch (error) {
+      return [];
+    }
+  };
+  const writeAccountOrder = (names) => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(ACCOUNT_ORDER_STORAGE_KEY, JSON.stringify(names));
+      unsavedAccountOrder = null;
+    } catch (error) {
+      // 隐私模式下写不了 localStorage：本页仍按新顺序显示，只是刷新页面后不记忆。
+      unsavedAccountOrder = names;
+    }
+  };
+  // 已保存的账号按保存顺序排在前面，新账号按原顺序追加；已经消失的名字忽略。
+  const orderAccountNames = (names, saved) => {
+    const known = [...new Set(Array.isArray(saved) ? saved : [])].filter((name) => names.includes(name));
+    return known.concat(names.filter((name) => !known.includes(name)));
+  };
+  const accountDragHandle = () => `<button class="account-drag-handle" type="button" data-account-drag aria-label="拖动调整卡片位置" title="拖动调整卡片位置"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>`;
+  const accountCards = (container) => [...container.querySelectorAll('.account-block')];
+  const saveAccountCardOrder = (container) => writeAccountOrder(accountCards(container).map((card) => card.dataset.accountName));
+  // 把 card 挪到 reference 之前（null 表示末尾）。只移动其他卡片，card 本身原地不动：
+  // 节点一旦移出 DOM，把手上的指针捕获和键盘焦点都会丢。
+  const moveAccountCard = (card, reference) => {
+    const parent = card.parentElement;
+    const cards = [...parent.children];
+    const from = cards.indexOf(card);
+    const to = reference ? cards.indexOf(reference) : cards.length;
+    if (to === from || to === from + 1) return false;
+    if (to > from) {
+      cards.slice(from + 1, to).forEach((other) => parent.insertBefore(other, card));
+    } else {
+      const next = card.nextElementSibling;
+      cards.slice(to, from).forEach((other) => parent.insertBefore(other, next));
+    }
+    return true;
+  };
+  const startAccountDrag = (event, container, handle) => {
+    if (accountDragActive || event.button !== 0) return;
+    const card = handle.closest('.account-block');
+    if (!card) return;
+    event.preventDefault();
+    accountDragActive = true;
+    handle.setPointerCapture(event.pointerId);
+    card.classList.add('is-dragging');
+    const startY = event.clientY;
+    let x = event.clientX;
+    let y = event.clientY;
+    let scrolling = false;
+    let lastTarget = null;
+    let frame = 0;
+    const place = () => {
+      const target = document.elementFromPoint(x, y)?.closest('.account-block');
+      if (!target || target === card || !container.contains(target)) {
+        lastTarget = null;
+        return;
+      }
+      // 换位后列会重新平衡，指针可能还压在同一张卡片上；离开它之前不再换，避免来回跳。
+      if (target === lastTarget) return;
+      const box = target.getBoundingClientRect();
+      const before = y < box.top + box.height / 2;
+      if (moveAccountCard(card, before ? target : target.nextElementSibling)) lastTarget = target;
+    };
+    // 触屏上把手禁用了原生滚动，单列时卡片又很高，贴近上下边缘要代为滚动页面。
+    const autoScroll = () => {
+      const step = y < 72 ? -12 : (y > window.innerHeight - 72 ? 12 : 0);
+      if (scrolling && step) {
+        window.scrollBy({ top: step, behavior: 'instant' });
+        place();
+      }
+      frame = window.requestAnimationFrame(autoScroll);
+    };
+    const onMove = (moveEvent) => {
+      x = moveEvent.clientX;
+      y = moveEvent.clientY;
+      // 把手本身可能就在视口边缘，指针真正挪动过才开始自动滚动。
+      scrolling = scrolling || Math.abs(y - startY) > 8;
+      place();
+    };
+    const finish = () => {
+      if (!accountDragActive) return;
+      accountDragActive = false;
+      window.cancelAnimationFrame(frame);
+      handle.removeEventListener('pointermove', onMove);
+      ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((type) => handle.removeEventListener(type, finish));
+      card.classList.remove('is-dragging');
+      saveAccountCardOrder(container);
+      const state = pendingAccountState;
+      pendingAccountState = null;
+      if (state) renderAccounts(state);
+    };
+    handle.addEventListener('pointermove', onMove);
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((type) => handle.addEventListener(type, finish));
+    frame = window.requestAnimationFrame(autoScroll);
+  };
+  const moveAccountCardByKey = (event, container, handle) => {
+    const offset = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[event.key];
+    if (!offset) return;
+    event.preventDefault();
+    const card = handle.closest('.account-block');
+    const neighbor = offset < 0 ? card?.previousElementSibling : card?.nextElementSibling;
+    if (!neighbor) return;
+    moveAccountCard(card, offset < 0 ? neighbor : neighbor.nextElementSibling);
+    saveAccountCardOrder(container);
+    handle.scrollIntoView({ block: 'nearest' });
+  };
   const renderAccounts = (state) => {
+    // 中文注释：拖动中重绘会把正在拖的卡片换掉，先记下最新状态，松手后补画。
+    if (accountDragActive) {
+      pendingAccountState = state;
+      return;
+    }
     const container = document.getElementById('account-list');
     const quotas = Array.isArray(state.quotas) ? state.quotas : [];
     const sessions = Array.isArray(state.sessions) ? state.sessions : [];
@@ -2738,7 +2862,9 @@
       container.innerHTML = '<div class="empty-state"><span class="empty-title">暂无账号</span><span class="empty-hint">还没有配置任何 agent 数据目录，可在设置页添加扫描目录。</span></div>';
       return;
     }
-    container.innerHTML = names.map((name) => {
+    // 中文注释：定时重绘会换掉把手节点，记下焦点所在账号，画完交还给键盘用户。
+    const focusedName = document.activeElement?.closest?.('[data-account-drag]')?.closest('.account-block')?.dataset.accountName;
+    container.innerHTML = orderAccountNames(names, readAccountOrder()).map((name) => {
       const account = configuredAccounts.find((item) => item.name === name) || {};
       const accountQuotas = quotas.filter((quota) => (quota.account || 'codex') === name);
       const accountSessions = sessions.filter((session) => (session.account || 'codex') === name);
@@ -2803,11 +2929,11 @@
           ? 'Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。'
           : '还没有可设置的账号');
       const resetSection = `<div class="account-subtitle"><span>重置卡</span><span class="account-subtitle-actions"><span class="muted"${resetCountTitle ? ` title="${escapeHtml(resetCountTitle)}"` : ''}>${escapeHtml(resetCountLabel)}</span><button class="btn mini" type="button" data-banked-reset-open data-product="${escapeHtml(resetProduct)}" data-account-key="${escapeHtml(resetAccountKey)}"${resetsWritable ? '' : ' disabled'} title="${escapeHtml(resetManageTitle)}">管理重置卡</button></span></div>`;
-      return `<article class="account-block">
+      return `<article class="account-block" data-account-name="${escapeHtml(name)}">
         <div class="account-heading">
           <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono"${accountIdTitle}>${escapeHtml(accountDisplay)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}${bankedResetMeta}</div></div></div>
           <div class="account-side">
-            <div class="account-actions">${speedBadge(account.speed)}${accountRefreshButton()}</div>
+            <div class="account-actions">${accountDragHandle()}${speedBadge(account.speed)}${accountRefreshButton()}</div>
             <span class="account-speed-note" title="${escapeHtml(speedNoteText)}">${escapeHtml(speedNoteText)}</span>
             <span class="account-activity">${escapeHtml(activeCount)} 个活动</span>
           </div>
@@ -2854,6 +2980,14 @@
     container.querySelectorAll('[data-banked-reset-open]').forEach((button) => {
       button.addEventListener('click', () => openBankedResetDialog(button));
     });
+    container.querySelectorAll('[data-account-drag]').forEach((handle) => {
+      handle.addEventListener('pointerdown', (event) => startAccountDrag(event, container, handle));
+      handle.addEventListener('keydown', (event) => moveAccountCardByKey(event, container, handle));
+    });
+    if (focusedName !== undefined) {
+      accountCards(container).find((card) => card.dataset.accountName === focusedName)
+        ?.querySelector('[data-account-drag]')?.focus({ preventScroll: true });
+    }
   };
   // 中文注释：重置卡编辑表单放在 account-list 外的单例浮层里，避免 5 秒刷新冲掉正在输入的内容。
   const bankedResetDialog = () => document.getElementById('banked-reset-dialog');

@@ -276,6 +276,117 @@ assert.equal(card.dataset.count, '0');
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证账号卡片排序")
+    def test_account_cards_keep_dragged_order(self) -> None:
+        """卡片按本地保存的顺序渲染；拖动期间定时刷新不能重绘卡片。"""
+
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const escapeHtml =") : _DASHBOARD_HTML.index(
+                "  const formatRelativeTime ="
+            )
+        ]
+        renderer = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaStaleBadge =") : _DASHBOARD_HTML.index(
+                "  // 运行健康徽标"
+            )
+        ]
+        script = (
+            helpers
+            + renderer
+            + """
+const assert = require('node:assert/strict');
+const card = {innerHTML: '', dataset: {}, querySelectorAll: () => []};
+const document = {getElementById: (id) => id === 'account-list' ? card : {}};
+const stored = {};
+const window = {localStorage: {
+  getItem: (key) => stored[key] ?? null,
+  setItem: (key, value) => { stored[key] = String(value); },
+}};
+const accountProfileLabel = (value) => value;
+const accountProductLabel = () => 'Claude Code';
+const planLabel = (value) => value || '';
+const distinctSorted = (values) => [...new Set(values.filter(Boolean))].sort();
+const subscriptionInitials = () => 'CC';
+const speedBadge = () => '';
+const speedNote = () => '';
+const renderQuotaRows = () => '';
+const renderSessionTable = () => '';
+const rendered = () => [...card.innerHTML.matchAll(/data-account-name="([^"]*)"/g)].map((match) => match[1]);
+
+const names = ['a', 'b', 'c'];
+assert.deepEqual(orderAccountNames(names, ['c', 'a', 'b']), ['c', 'a', 'b']);
+assert.deepEqual(orderAccountNames(names, ['b']), ['b', 'a', 'c']);
+assert.deepEqual(orderAccountNames(names, ['gone', 'c', 'c']), ['c', 'a', 'b']);
+for (const saved of [[], null, undefined, 'cba', {a: 1}]) {
+  assert.deepEqual(orderAccountNames(names, saved), names);
+}
+
+const state = {accounts: [{name: 'a'}, {name: 'b'}, {name: '<"x">'}]};
+for (const broken of ['not json', '{"a":1}']) {
+  stored[ACCOUNT_ORDER_STORAGE_KEY] = broken;
+  renderAccounts(state);
+  assert.deepEqual(rendered(), ['a', 'b', '&lt;&quot;x&quot;&gt;']);
+}
+writeAccountOrder(['<"x">', 'b']);
+renderAccounts(state);
+assert.deepEqual(rendered(), ['&lt;&quot;x&quot;&gt;', 'b', 'a']);
+assert.equal(card.innerHTML.split('class="account-drag-handle"').length - 1, 3);
+
+const before = card.innerHTML;
+accountDragActive = true;
+renderAccounts({accounts: [{name: 'new'}]});
+assert.equal(card.innerHTML, before);
+assert.equal(pendingAccountState.accounts[0].name, 'new');
+accountDragActive = false;
+
+window.localStorage.setItem = () => { throw new Error('quota'); };
+writeAccountOrder(['a', 'b']);
+renderAccounts(state);
+assert.deepEqual(rendered(), ['a', 'b', '&lt;&quot;x&quot;&gt;']);
+
+// 只用到 children / insertBefore 的假节点，核对换位结果且被拖节点从未移出。
+const parent = {children: [], insertBefore(node, reference) {
+  assert.notEqual(node, dragged);
+  this.children.splice(this.children.indexOf(node), 1);
+  const index = reference ? this.children.indexOf(reference) : this.children.length;
+  this.children.splice(index, 0, node);
+}};
+let dragged;
+const make = (id) => ({id, parentElement: parent, get nextElementSibling() {
+  return parent.children[parent.children.indexOf(this) + 1] || null;
+}});
+for (let from = 0; from < 4; from += 1) {
+  for (let to = 0; to <= 4; to += 1) {
+    const items = ['p', 'q', 'r', 's'].map(make);
+    parent.children = [...items];
+    dragged = items[from];
+    const expected = items.filter((item) => item !== dragged);
+    expected.splice(to > from ? to - 1 : to, 0, dragged);
+    assert.equal(moveAccountCard(dragged, items[to] || null), to !== from && to !== from + 1);
+    assert.deepEqual(parent.children.map((item) => item.id), expected.map((item) => item.id));
+  }
+}
+"""
+        )
+        for language in ("zh", "en"):
+            with self.subTest(language=language):
+                source = substitute(script, language)
+                result = subprocess.run(
+                    [shutil.which("node"), "-e", source],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            'title="Drag to reorder cards"', substitute(renderer, "en")
+        )
+
+    def test_account_drag_handle_styles(self) -> None:
+        self.assertIn(".account-drag-handle {", _DASHBOARD_CSS)
+        self.assertIn("touch-action: none;", _DASHBOARD_CSS)
+        self.assertIn(".account-block.is-dragging {", _DASHBOARD_CSS)
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证额度重置文案")
     def test_quota_reset_shows_days_hours_and_minutes(self) -> None:
         """长额度窗口先拆出天数，再用「h + m」紧凑展示，不再只堆成几千分钟。"""
