@@ -3511,11 +3511,53 @@
     if (period === 'week') groups.push(quotaBarGroup(comparable, colors, 'payback_multiple', '回本倍数', (value) => `${value.toFixed(2)}x`, 1));
     return `<div class="quota-chart"><h3 class="quota-chart-title">性价比</h3><div class="quota-value-groups">${groups.join('')}</div></div>`;
   };
-  const quotaHistoryChart = (cycles, colors, period, payload) => {
-    const title = period === '5h' ? '最近 12 个 5 小时窗口' : '最近 8 周';
-    if (!cycles.length) {
-      return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3><div class="empty-state">还没有历史周期</div></div>`;
+  const quotaPeakScale = (peak) => {
+    if (!(peak > 0)) return 1;
+    // 中文注释：留 10% 顶部余量后取整到好读的数，四等分刻度不会出现零碎小数。
+    const target = peak * 1.1;
+    const magnitude = 10 ** Math.floor(Math.log10(target));
+    const step = [1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8].find((value) => value * magnitude >= target) || 10;
+    return step * magnitude;
+  };
+  const quotaHistoryMetrics = [
+    {
+      key: 'max_used_percent',
+      title: '额度使用率',
+      scale: () => 100,
+      tick: (value) => `${value}%`,
+      hollow: (item) => item.incomplete || item.settled === 'pending',
+      hollowLabel: '空心＝采样不完整/待结算',
+      tip: (item) => [quotaPercent(item.max_used_percent), quotaHasValue(item.cost_usd) ? formatUsdCompact(item.cost_usd) : '—'],
+      flags: (item) => [item.incomplete ? '采样不完整' : '', item.live_usage ? '进行中' : item.settled === 'pending' ? '待结算' : '']
+    },
+    {
+      key: 'tokens',
+      title: '每窗口消耗 Token',
+      emptyText: '暂无已结算的 Token 数据',
+      scale: quotaPeakScale,
+      // 中文注释：刻度去掉多余的小数零，窄屏大字号下才放得进左边距。
+      tick: (value) => formatTokens(value).replace(/\.?0+(?=[KMB]$)/, ''),
+      hollow: (item) => item.live_usage,
+      hollowLabel: '空心＝进行中',
+      tip: (item) => [`${formatNumber(item.tokens)} tokens`],
+      flags: (item) => [item.live_usage ? '进行中' : '']
+    },
+    {
+      key: 'cost_usd',
+      title: '每窗口 API 等价美元',
+      emptyText: '暂无已结算的美元数据',
+      scale: quotaPeakScale,
+      tick: (value) => formatUsdCompact(value).replace(/\.00$/, ''),
+      hollow: (item) => item.live_usage,
+      hollowLabel: '空心＝进行中',
+      tip: (item) => [formatUsdCompact(item.cost_usd)],
+      flags: (item) => [item.live_usage ? '进行中' : '']
     }
+  ];
+  const quotaHistoryTitle = (period) => (period === '5h' ? '最近 12 个 5 小时窗口' : '最近 8 周');
+  const quotaHistoryEmpty = (title, text) => `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3><div class="empty-state">${text}</div></div>`;
+  const quotaLineChart = (cycles, colors, period, payload, metric) => {
+    const title = `${quotaHistoryTitle(period)} · ${metric.title}`;
     // 中文注释：SVG 的 viewBox 直接使用容器实际像素宽度，避免宽屏下整张图
     // 被等比放大，连带坐标字、圆点和线宽一起变粗。
     const compact = typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 720px)').matches;
@@ -3524,7 +3566,8 @@
     const chartPadding = compact ? 26 : 34;
     const width = Math.max(320, hostWidth ? hostWidth - chartPadding : (compact ? 320 : 640));
     const height = compact ? 180 : 210;
-    const left = compact ? 36 : 40;
+    // 中文注释：三张图共用同一个左边距，横轴上下对齐；宽度按最大字号下的美元刻度留。
+    const left = compact ? 58 : 66;
     const right = 12;
     const top = compact ? 10 : 12;
     const bottom = compact ? 22 : 26;
@@ -3546,14 +3589,14 @@
         if (Number.isFinite(updatedAt) && value > updatedAt + 1) return false;
         return true;
       });
-      if (!cycles.length) {
-        return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3><div class="empty-state">还没有历史周期</div></div>`;
-      }
     }
     const times = cycles.map((item) => Number(item.cycle_start)).filter((value) => Number.isFinite(value));
-    if (!times.length) {
-      return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3><div class="empty-state">还没有历史周期</div></div>`;
-    }
+    if (!times.length) return quotaHistoryEmpty(title, '还没有历史周期');
+    // 中文注释：null 表示没有数据（未结算或未计价），不能当 0 画。
+    const hasMetric = (item) => quotaHasValue(item[metric.key]) && Number.isFinite(Number(item[metric.key]));
+    const values = cycles.filter(hasMetric).map((item) => Number(item[metric.key]));
+    if (!values.length) return quotaHistoryEmpty(title, metric.emptyText || '还没有历史周期');
+    const yMax = metric.scale(Math.max(...values));
     const dataMin = Math.min(...times);
     const dataMax = Math.max(...times);
     let minT = Number.isFinite(historySince) ? historySince : dataMin;
@@ -3563,13 +3606,16 @@
       maxT = dataMax;
     }
     const xOf = (value) => (maxT === minT ? left + plotW / 2 : left + (Number(value) - minT) / (maxT - minT) * plotW);
-    const yOf = (value) => top + plotH - quotaClamp(value) / 100 * plotH;
-    const grid = [0, 25, 50, 75, 100].map((tick) => `<line class="quota-hline" x1="${left}" x2="${width - right}" y1="${yOf(tick)}" y2="${yOf(tick)}"/><text class="quota-axis" x="${left - 6}" y="${yOf(tick) + 3.5}" text-anchor="end">${tick}%</text>`).join('');
+    const yOf = (value) => top + plotH - Math.min(yMax, Math.max(0, Number(value))) / yMax * plotH;
+    const grid = [0, 0.25, 0.5, 0.75, 1].map((ratio) => {
+      const tick = Number((yMax * ratio).toPrecision(12));
+      return `<line class="quota-hline" x1="${left}" x2="${width - right}" y1="${yOf(tick)}" y2="${yOf(tick)}"/><text class="quota-axis" x="${left - 6}" y="${yOf(tick) + 3.5}" text-anchor="end">${escapeHtml(metric.tick(tick))}</text>`;
+    }).join('');
     let tickValues = [];
     if (maxT === minT) {
       tickValues = [minT];
     } else if (period === '5h') {
-      const labelCount = Math.max(4, Math.min(6, Math.floor(plotW / 110)));
+      const labelCount = Math.max(2, Math.min(6, Math.floor(plotW / 110)));
       tickValues = Array.from({ length: labelCount }, (_, index) => (
         minT + (maxT - minT) * index / (labelCount - 1)
       ));
@@ -3599,6 +3645,11 @@
       const segments = [];
       let segment = [];
       points.forEach((item) => {
+        if (!hasMetric(item)) {
+          if (segment.length) segments.push(segment);
+          segment = [];
+          return;
+        }
         if (segment.length) {
           const previous = Number(segment[segment.length - 1].cycle_start);
           if (Number(item.cycle_start) - previous > periodSeconds * 1.5) {
@@ -3610,24 +3661,27 @@
       });
       if (segment.length) segments.push(segment);
       const lines = segments.filter((items) => items.length > 1).map((items) => {
-        const path = items.map((item) => `${xOf(item.cycle_start).toFixed(1)},${yOf(item.max_used_percent).toFixed(1)}`).join(' ');
+        const path = items.map((item) => `${xOf(item.cycle_start).toFixed(1)},${yOf(item[metric.key]).toFixed(1)}`).join(' ');
         return `<polyline class="quota-line" style="stroke:${color}" points="${path}"/>`;
       }).join('');
-      const dots = points.map((item) => {
-        const hollow = item.incomplete || item.settled === 'pending';
-        const flags = [item.incomplete ? '采样不完整' : '', item.settled === 'pending' ? '待结算' : '', quotaSourceLabels[item.source] || ''].filter(Boolean).join(' · ');
-        const cost = quotaHasValue(item.cost_usd) ? formatUsdCompact(item.cost_usd) : '—';
-        const tip = `${group.name}\n${formatTime(item.cycle_start)} · ${quotaPercent(item.max_used_percent)} · ${cost}${flags ? `\n${flags}` : ''}`;
-        return `<circle class="quota-dot${hollow ? ' hollow' : ''}" cx="${xOf(item.cycle_start).toFixed(1)}" cy="${yOf(item.max_used_percent).toFixed(1)}" r="3" style="${hollow ? 'fill:var(--panel);' : `fill:${color};`}stroke:${color}"><title>${escapeHtml(tip)}</title></circle>`;
+      const dots = points.filter(hasMetric).map((item) => {
+        const hollow = metric.hollow(item);
+        const flags = [...metric.flags(item), quotaSourceLabels[item.source] || ''].filter(Boolean).join(' · ');
+        const tip = `${group.name}\n${[formatTime(item.cycle_start), ...metric.tip(item)].join(' · ')}${flags ? `\n${flags}` : ''}`;
+        return `<circle class="quota-dot${hollow ? ' hollow' : ''}" cx="${xOf(item.cycle_start).toFixed(1)}" cy="${yOf(item[metric.key]).toFixed(1)}" r="3" style="${hollow ? 'fill:var(--panel);' : `fill:${color};`}stroke:${color}"><title>${escapeHtml(tip)}</title></circle>`;
       }).join('');
       return lines + dots;
     }).join('');
-    const entries = [...groups.entries()];
+    const entries = [...groups.entries()].filter(([, group]) => group.points.some(hasMetric));
     const legend = entries.map(([id, group]) => `<span title="${escapeHtml(group.name)}"><i class="quota-swatch" style="background:${colors.get(id) || QUOTA_PALETTE[0]}"></i><span class="quota-legend-label">${escapeHtml(group.name)}</span></span>`).join('');
     const legendClass = entries.length > 4 ? 'quota-legend quota-legend-dense' : 'quota-legend';
     return `<div class="quota-chart"><h3 class="quota-chart-title">${title}</h3>
-      <div class="${legendClass}">${legend}<span><i class="quota-swatch hollow"></i><span class="quota-legend-label">空心＝采样不完整/待结算</span></span></div>
+      <div class="${legendClass}">${legend}<span><i class="quota-swatch hollow"></i><span class="quota-legend-label">${metric.hollowLabel}</span></span></div>
       <svg class="quota-history-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${title}">${grid}${xTicks}${series}</svg></div>`;
+  };
+  const quotaHistoryChart = (cycles, colors, period, payload) => {
+    if (!cycles.length) return quotaHistoryEmpty(quotaHistoryTitle(period), '还没有历史周期');
+    return quotaHistoryMetrics.map((metric) => quotaLineChart(cycles, colors, period, payload, metric)).join('');
   };
   const quotaDetailTable = (rows, openState) => {
     const body = rows.map((row) => {

@@ -4577,6 +4577,9 @@ class UsageSearchDashboardTests(unittest.TestCase):
             "quotaPaceChart",
             "quotaValueChart",
             "quotaHistoryChart",
+            "quotaLineChart",
+            "key: 'tokens'",
+            "key: 'cost_usd'",
             "quotaDetailTable",
             "<details",
             "<svg",
@@ -4595,6 +4598,77 @@ class UsageSearchDashboardTests(unittest.TestCase):
         for library in ("chart.js", "d3.js", "echarts", "plotly", "highcharts"):
             with self.subTest(library=library):
                 self.assertNotIn(library, html.lower())
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证额度历史曲线")
+    def test_quota_history_draws_usage_token_and_cost_charts(self) -> None:
+        """执行真实绘图函数：空值断线不补零，进行中的周期画空心点。"""
+
+        formatters = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const formatNumber =") : _DASHBOARD_HTML.index(
+                "  const formatTokens ="
+            )
+        ] + _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const formatTokens =") : _DASHBOARD_HTML.index(
+                "\n  };\n", _DASHBOARD_HTML.index("  const formatTokens =")
+            )
+            + len("\n  };\n")
+        ]
+        usd = re.search(r"  const formatUsdCompact = .*\n", _DASHBOARD_HTML).group(0)
+        charts = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaPercent =") : _DASHBOARD_HTML.index(
+                "  const quotaPaceLevel ="
+            )
+        ] + _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaPeakScale =") : _DASHBOARD_HTML.index(
+                "  const quotaDetailTable ="
+            )
+        ]
+        week = 7 * 86400
+        cycles = [
+            {
+                "product": "codex",
+                "account_key": "a",
+                "cycle_start": index * week,
+                "max_used_percent": 10 * (index + 1),
+                "tokens": tokens,
+                "cost_usd": None,
+                "incomplete": False,
+                "settled": "pending" if index == 4 else "done",
+                "live_usage": index == 4,
+            }
+            for index, tokens in enumerate([1000, 2000, None, 3000, 4000])
+        ]
+        script = (
+            "const escapeHtml = (value) => String(value ?? '');\n"
+            "const formatTime = (value) => String(value);\n"
+            "const timeZoneOptions = () => ({ timeZone: 'UTC' });\n"
+            "const window = {};\n"
+            "const document = { getElementById: () => null };\n"
+            + formatters
+            + usd
+            + charts
+            + f"const cycles = {json.dumps(cycles)};\n"
+            + "process.stdout.write(quotaHistoryChart(cycles, new Map(), 'week', null));"
+        )
+        result = subprocess.run(
+            [shutil.which("node"), "--input-type=module"],
+            input=script,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        percent, tokens, cost = result.stdout.split('<div class="quota-chart">')[1:]
+        self.assertEqual(percent.count("<circle"), 5)
+        self.assertEqual(percent.count("<polyline"), 1)
+        # 中文注释：第三个周期没有 token，只剩 4 个点、前后两段线。
+        self.assertEqual(tokens.count("<circle"), 4)
+        self.assertEqual(tokens.count("<polyline"), 2)
+        self.assertEqual(tokens.count('class="quota-dot hollow"'), 1)
+        self.assertIn("进行中", tokens)
+        self.assertIn("4,000 tokens", tokens)
+        self.assertIn("暂无已结算的美元数据", cost)
+        self.assertNotIn("<svg", cost)
 
     def test_usage_section_supports_account_dimension(self) -> None:
         """用量与成本估算区必须能按账号统计：维度切换、账号筛选和账号排行。"""

@@ -15,7 +15,9 @@ from .quota import QuotaWindow, project_quota_exhaustion
 from .quota_cycles import (
     PERIOD_FIVE_HOURS,
     PERIOD_WEEK,
+    SETTLED_PENDING,
     QuotaCycleStore,
+    _quantum_for,
     is_design_window,
     normalize_period,
     period_api_name,
@@ -94,6 +96,7 @@ def build_quota_compare(
             if cycle.cycle_start < history_since:
                 continue
             history.append(_history_row(cycle, names))
+    _merge_live_usage(history, rows, period=normalized, now=moment)
     return {
         "period": period_api_name(normalized),
         "period_key": normalized,
@@ -359,7 +362,42 @@ def _history_row(
         "source": getattr(cycle, "source"),
         "settled": getattr(cycle, "settled"),
         "sample_count": getattr(cycle, "sample_count"),
+        "live_usage": False,
     }
+
+
+def _merge_live_usage(
+    history: Sequence[dict[str, object]],
+    rows: Sequence[Mapping[str, object]],
+    *,
+    period: str,
+    now: float,
+) -> None:
+    """进行中的周期还没结算，用当前窗口实时汇总的 token 和美元补上。"""
+
+    current = {(row["product"], row["account_key"]): row for row in rows}
+    # 中文注释：周期表里的起点是取整过的，和快照推出的起点最多差一个去抖网格，
+    # 匹配容差必须和周期表复用起点时一致。
+    tolerance = _quantum_for(period)
+    matched: dict[tuple[object, object], tuple[float, dict[str, object]]] = {}
+    for item in history:
+        key = (item["product"], item["account_key"])
+        row = current.get(key)
+        if row is None or row["tokens"] is None or row["cycle_start"] is None:
+            continue
+        if item["settled"] != SETTLED_PENDING or item["tokens"] is not None:
+            continue
+        # 中文注释：重置时间已过的周期不算进行中，旧快照的部分用量留给结算。
+        resets_at = item["resets_at"]
+        if resets_at is not None and float(resets_at) <= now:
+            continue
+        gap = abs(float(row["cycle_start"]) - float(item["cycle_start"]))
+        if gap < tolerance and (key not in matched or gap < matched[key][0]):
+            matched[key] = (gap, item)
+    for key, (_, item) in matched.items():
+        item["tokens"] = current[key]["tokens"]
+        item["cost_usd"] = current[key]["cost_usd"]
+        item["live_usage"] = True
 
 
 def _number(value: object) -> float | None:
