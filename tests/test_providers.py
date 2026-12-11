@@ -12,7 +12,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from a_token_monitor import agents, alert_context, claude, commandcode, grok, housekeeping, kimi
+from a_token_monitor import (
+    agents,
+    alert_context,
+    antigravity,
+    claude,
+    commandcode,
+    grok,
+    housekeeping,
+    kimi,
+)
 from a_token_monitor.cli import build_parser
 from a_token_monitor.providers import (
     PROVIDER_SPECS,
@@ -26,9 +35,13 @@ from a_token_monitor.service import ServiceConfig
 
 # 功能 -> 不需要接入该功能的产品 ID 及原因。
 EXEMPT = {
-    "archive_rules": {"opencode": "会话存在单个 SQLite 库里，没有可单独归档的文件"},
+    "archive_rules": {
+        "opencode": "会话存在单个 SQLite 库里，没有可单独归档的文件",
+        "antigravity": "会话存在 SQLite 里，暂不解析，不做归档清理",
+    },
     "speed_source": {
-        "opencode": "会话存在单个 SQLite 库里，没有可逐行采样的 JSONL 会话文件"
+        "opencode": "会话存在单个 SQLite 库里，没有可逐行采样的 JSONL 会话文件",
+        "antigravity": "会话存在 SQLite 里，暂不解析，没有可逐行采样的会话文件",
     },
 }
 
@@ -159,6 +172,7 @@ class QuotaCacheClearTests(unittest.TestCase):
 
     def test_clear_quota_caches_clears_every_cached_provider(self) -> None:
         with (
+            mock.patch.object(antigravity, "_clear_quota_cache") as clear_antigravity,
             mock.patch.object(claude, "_clear_quota_cache") as clear_claude,
             mock.patch.object(commandcode, "_clear_quota_cache") as clear_commandcode,
             mock.patch.object(grok, "_clear_quota_cache") as clear_grok,
@@ -167,7 +181,13 @@ class QuotaCacheClearTests(unittest.TestCase):
             clear_quota_caches()
             clear_quota_caches()
 
-        for clear in (clear_claude, clear_commandcode, clear_grok, clear_kimi):
+        for clear in (
+            clear_antigravity,
+            clear_claude,
+            clear_commandcode,
+            clear_grok,
+            clear_kimi,
+        ):
             self.assertEqual(clear.call_count, 2)
 
 
@@ -191,6 +211,21 @@ class QuotaReaderErrorTests(unittest.TestCase):
                     result = reader(Path(temporary), http_get_json=mock.Mock())
                 self.assertIsNone(result)
                 self.assertIn("KeyError", captured.output[0])
+
+    def test_antigravity_errors_log_only_the_exception_type(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                mock.patch.object(
+                    antigravity,
+                    "_fetch_antigravity_quota",
+                    side_effect=KeyError("private-output"),
+                ),
+                self.assertLogs(antigravity.__name__, level="WARNING") as captured,
+            ):
+                result = antigravity.read_antigravity_quota(Path(temporary))
+        self.assertIsNone(result)
+        self.assertIn("KeyError", captured.output[0])
+        self.assertNotIn("private-output", captured.output[0])
 
 
 if __name__ == "__main__":

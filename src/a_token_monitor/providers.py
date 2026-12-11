@@ -20,8 +20,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import claude, commandcode, grok, kimi
+from . import antigravity, claude, commandcode, grok, kimi
 from .accounts import default_codex_home
+from .antigravity import (
+    default_antigravity_home,
+    read_antigravity_account,
+    read_antigravity_quota,
+    resolve_antigravity_homes,
+)
 from .claude import (
     default_claude_home,
     list_claude_active_sessions,
@@ -273,6 +279,21 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
             login_field="logged_in",
         ),
         ProviderSpec(
+            key="antigravity",
+            display_name="Antigravity",
+            cli_option="--antigravity-home",
+            markers=("log", "conversations"),
+            default_home=default_antigravity_home,
+            resolver=resolve_antigravity_homes,
+            cli_help=(
+                "Antigravity CLI 数据目录，可重复传入；"
+                "默认在存在时使用 ~/.gemini/antigravity-cli 或 ANTIGRAVITY_CLI_HOME"
+            ),
+            read_account=read_antigravity_account,
+            read_quota=read_antigravity_quota,
+            login_field="logged_in",
+        ),
+        ProviderSpec(
             key="opencode",
             display_name="OpenCode",
             cli_option="--opencode-home",
@@ -397,11 +418,13 @@ def update_provider_homes(
 def clear_quota_caches() -> None:
     """清空需要访问官方接口的额度缓存。
 
-    Claude、Kimi、Command Code、Grok 的额度读取各有一份网络结果缓存；用户点
-    「立即刷新」时先清掉它们，下一次状态构建才会真正重新请求。Codex、DSH 的
-    额度来自本地快照/日志，没有对应的网络缓存，无需清理。
+    Claude、Kimi、Command Code、Grok 的额度读取各有一份网络结果缓存，
+    Antigravity 缓存的是 ``agy usage`` 的结果；用户点「立即刷新」时先清掉它们，
+    下一次状态构建才会真正重新请求。Codex、DSH 的额度来自本地快照/日志，没有
+    对应的网络缓存，无需清理。
     """
 
+    antigravity._clear_quota_cache()
     claude._clear_quota_cache()
     commandcode._clear_quota_cache()
     grok._clear_quota_cache()

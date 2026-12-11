@@ -5395,7 +5395,7 @@ class ScanDirsDashboardTests(unittest.TestCase):
         self.assertTrue(payload["available"])
         self.assertIn("updated_at", payload)
         self.assertEqual(payload["priority"], ["web", "cli", "auto"])
-        self.assertEqual(len(payload["providers"]), 11)
+        self.assertEqual(len(payload["providers"]), 12)
         self.assertEqual(
             [provider["key"] for provider in payload["providers"]],
             [
@@ -5405,6 +5405,7 @@ class ScanDirsDashboardTests(unittest.TestCase):
                 "dsh",
                 "grok",
                 "kimi",
+                "antigravity",
                 "opencode",
                 "cursor",
                 "gemini",

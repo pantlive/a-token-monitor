@@ -282,7 +282,9 @@
     </div>`;
   };
   const renderQuotaRows = (quotas) => {
-    const windows = (Array.isArray(quotas) ? quotas : []).flatMap((quota) => quota.windows || []);
+    const list = Array.isArray(quotas) ? quotas : [];
+    const grouped = list.some((quota) => quota.product === 'antigravity');
+    const windows = list.flatMap((quota) => quota.windows || []);
     if (!windows.length) {
       return '<div class="quota-note">暂无额度窗口数据，这里只统计用量</div>';
     }
@@ -294,9 +296,16 @@
     });
     // 固定三段永远渲染；额外的周期（如「日」或判不出的「其它」）按规范顺序插进去，
     // 宁可多一行也不丢信息。
+    // 中文注释：Antigravity 各模型分组的额度互相独立，不能只取最紧的一条，
+    // 每个「分组 + 周期」单独一行。
     const rows = QUOTA_PERIOD_ORDER
       .filter((period) => QUOTA_FIXED_PERIODS.includes(period) || buckets.has(period))
-      .map((period) => renderQuotaRow(period, quotaPeriodLabel(period), buckets.get(period) || []));
+      .flatMap((period) => {
+        const items = buckets.get(period) || [];
+        const label = quotaPeriodLabel(period);
+        if (!grouped || !items.length) return [renderQuotaRow(period, label, items)];
+        return items.map((window) => renderQuotaRow(period, `${window.name} · ${label}`, [window]));
+      });
     return `<div class="quota-rows">${rows.join('')}</div>`;
   };
   // 活动会话整块默认折叠，点击按钮再展开；折叠状态在 5 秒自动刷新之间保持。
@@ -552,7 +561,8 @@
         : matches('dsh') ? 'DeepSeek Harness'
           : matches('command-code') ? 'Command Code'
             : matches('claude') ? 'Claude Code'
-              : 'Codex';
+              : matches('antigravity') ? 'Antigravity'
+                : 'Codex';
   };
   // 中文注释：profile 名称（claude / codex）在多个数据目录下会重复；补上目录名，
   // 用户才能一眼区分 ~/.claude 与 ~/.claude-work 这类同产品账号。

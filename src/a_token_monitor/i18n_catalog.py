@@ -106,6 +106,8 @@ EN: dict[str, str] = {
     '${escapeHtml(formatDataSize(kind.estimated_free_bytes))}（预计）': '${escapeHtml(formatDataSize(kind.estimated_free_bytes))} (estimated)',
     '<span class="chip warn">合并 ${Number(alert.count)} 次</span> ': '<span class="chip warn">${Number(alert.count)} merged</span> ',
     'Kimi Code 数据目录，可重复传入；默认在存在时使用 ~/.kimi-code 或 KIMI_CODE_HOME': 'Kimi Code data directory; repeatable; defaults to ~/.kimi-code or KIMI_CODE_HOME when present',
+    'Antigravity CLI 数据目录，可重复传入；默认在存在时使用 ~/.gemini/antigravity-cli 或 ANTIGRAVITY_CLI_HOME': 'Antigravity CLI data directory; repeatable; defaults to ~/.gemini/antigravity-cli or ANTIGRAVITY_CLI_HOME when present',
+    '配额暂不可读（未安装 agy、未登录或命令失败），可运行 agy usage 查看': 'Quota is unreadable (agy not installed, not signed in, or the command failed); run agy usage to check',
     '实时查看账号额度、活动会话、本地用量与 token 历史，掌握异常流量告警，并管理磁盘占用和历史会话的归档与清理。': 'Live view of account quotas, active sessions, local usage and token history, plus traffic-anomaly alerts and disk/session archiving.',
     '单账号时覆盖 session JSONL 根目录；多账号请让它使用各自 CODEX_HOME/sessions': 'Override the session JSONL root for a single account; for multiple accounts let each use its own CODEX_HOME/sessions',
     'DeepSeek Harness 数据目录，可重复传入；默认在存在时使用 ~/.dsh 或 DSH_HOME': 'DeepSeek Harness data directory; repeatable; defaults to ~/.dsh or DSH_HOME when present',
