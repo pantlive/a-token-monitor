@@ -87,6 +87,7 @@ _AGENT_BINARIES = {
     "gemini": "gemini",
     "qwen": "qwen",
     "qwen-code": "qwen",
+    "agy": "antigravity",
 }
 
 PRODUCT_LABELS = {
@@ -101,6 +102,7 @@ PRODUCT_LABELS = {
     "aider": "Aider",
     "gemini": "Gemini CLI",
     "qwen": "Qwen Code",
+    "antigravity": "Antigravity",
 }
 
 
@@ -136,6 +138,9 @@ def identify_agent(
     if any(marker in joined for marker in _MONITOR_MARKERS):
         return None
     argv0 = _basename(parts[0]) if parts else ""
+    # 中文注释：``agy usage`` 是监控器自己查额度用的短命令，不是 agent 会话。
+    if argv0 == "agy" and parts[1:] == ("usage",):
+        return None
     product = _AGENT_BINARIES.get(argv0)
     if product is not None:
         return product

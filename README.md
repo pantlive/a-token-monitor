@@ -10,7 +10,7 @@ English | [中文](README.zh-CN.md)
 
 **One local dashboard for every coding agent you pay for.** Quota windows, live
 sessions, token spend and suspicious uploads for Codex, Claude Code, Grok, Kimi Code and
-seven more agents, on one always-on page. Nothing leaves your machine, and it runs on the
+eight more agents, on one always-on page. Nothing leaves your machine, and it runs on the
 Python standard library alone.
 
 ![a-token-monitor Dashboard overview: traffic, sessions, quota windows and today's cost](https://raw.githubusercontent.com/pantlive/a-token-monitor/main/docs/screenshots/overview-en.png)
@@ -92,7 +92,7 @@ without byte counts.
 - **Catch runaway sessions early.** A session counts as active only while a process has
   its file open. Sessions that run too many turns or carry too much context get a
   "start a new session" nudge.
-- **Install it and forget it.** Eleven agents, many accounts, zero runtime
+- **Install it and forget it.** Twelve agents, many accounts, zero runtime
   dependencies; Chinese and English UI, 5 palettes each for light and dark.
 
 Amounts are API-equivalent estimates from each vendor's public price list; they use a
@@ -137,7 +137,7 @@ quotas, sessions, usage, traffic and disk in one always-on process.
 | --- | --- | --- | --- |
 | Form | Always-on daemon, web Dashboard, CLI | On-demand CLI reports | TUI, menu bar, or one-shot dashboard |
 | Runtime dependencies | Python standard library only | Node.js | Varies |
-| Official quota windows | Codex / Grok / Kimi / Command Code / Claude Code | Mostly local logs | Usually one or two vendors |
+| Official quota windows | Codex / Grok / Kimi / Command Code / Claude Code / Antigravity | Mostly local logs | Usually one or two vendors |
 | Local token usage | 11 agents, incremental searchable index | Broader log coverage, one-shot reports | Usually one or two |
 | Live sessions | Files the process actually has open | No live discovery | Rare |
 | Traffic anomalies | Per-process egress bytes on Linux, with activity context | No | No |
@@ -386,6 +386,7 @@ endpoints; click it for details about the failing components.
 | Codex | App Server `account/rateLimits/read` | Open session JSONL + App Server state | Incremental session JSONL index |
 | Grok | Quota endpoint (including plan name) | Open session files, falling back to working-directory matching | unified logs |
 | Kimi Code | `GET {base}/usages` (including booster-wallet reconciliation) | Open `state.json` / `wire.jsonl` | wire logs |
+| Antigravity | Local `agy usage` command (one window per model group) | Not detected yet | Not collected yet |
 | DeepSeek Harness | No local quota window | Open `session.lock` | projcache |
 | Command Code | `/alpha/whoami`, `/alpha/billing/*`, `/alpha/usage/summary` | Open session JSONL, falling back to a working-directory lookup | Session JSONL |
 | Claude Code | OAuth usage endpoint (5-hour / week / Design windows) | Open session JSONL (only the file header is read) | `message.usage` in session JSONL |

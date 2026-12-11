@@ -144,6 +144,7 @@ class ReadmeBilingualTest(unittest.TestCase):
                 "Codex",
                 "Grok",
                 "Kimi Code",
+                "Antigravity",
                 "DeepSeek Harness",
                 "Command Code",
                 "Claude Code",

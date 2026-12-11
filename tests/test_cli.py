@@ -75,6 +75,7 @@ def _missing_provider_env(root: Path) -> dict[str, str]:
         "GEMINI_CLI_HOME": str(root / "missing-gemini"),
         "QWEN_HOME": str(root / "missing-qwen"),
         "AIDER_HOME": str(root / "missing-aider"),
+        "ANTIGRAVITY_CLI_HOME": str(root / "missing-antigravity"),
     }
 
 

@@ -351,7 +351,14 @@ class HousekeepingMonitor:
         directories: list[dict[str, Any]] = []
         cleanable: list[SessionFile] = []
         for target in self.targets:
-            size, files, top_children = _walk_usage(target.path)
+            # 中文注释：数据目录可能嵌套（~/.gemini/antigravity-cli 在 Gemini CLI
+            # 目录里），子目录归它自己的条目，父目录不再计入，避免合计重复。
+            nested = frozenset(
+                other.path
+                for other in self.targets
+                if other.product != "state" and target.path in other.path.parents
+            )
+            size, files, top_children = _walk_usage(target.path, exclude=nested)
             sessions = scan_session_files(target, project_cache=self._project_cache)
             cleanable.extend(sessions)
             directories.append(
@@ -1442,6 +1449,7 @@ def _archive_name_hint(criteria: CleanupCriteria) -> str | None:
 def _walk_usage(
     root: Path,
     max_entries: int = 500_000,
+    exclude: frozenset[Path] = frozenset(),
 ) -> tuple[int, int, list[dict[str, Any]]]:
     """一次遍历同时得到总占用、文件数和占用最大的若干一级子目录/文件。
 
@@ -1469,7 +1477,9 @@ def _walk_usage(
                 if entry.is_symlink():
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    stack.append((Path(entry.path), name))
+                    child = Path(entry.path)
+                    if child not in exclude:
+                        stack.append((child, name))
                     continue
                 size = entry.stat(follow_symlinks=False).st_size
             except OSError:

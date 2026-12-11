@@ -354,6 +354,7 @@ class ScanDirsControllerTests(unittest.TestCase):
                     "dsh",
                     "grok",
                     "kimi",
+                    "antigravity",
                     "opencode",
                     "cursor",
                     "gemini",

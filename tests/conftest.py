@@ -46,3 +46,9 @@ tempfile.tempdir = os.path.realpath(tempfile.gettempdir())
 # 中文注释：版本更新提醒在交互终端里会补一次网络检查；测试进程从不联网，
 # 需要联网行为的用例（tests/test_updates.py）自己用 FakeFetcher 打桩。
 os.environ["A_TOKEN_MONITOR_NO_UPDATE_CHECK"] = "1"
+
+# 中文注释：本机装了 Antigravity 时，自动探测到默认目录会让用例真的执行
+# ``agy usage``（读取本人账号额度）；默认指向不存在的路径，需要的用例自行覆盖。
+os.environ["ANTIGRAVITY_CLI_HOME"] = os.path.join(
+    tempfile.gettempdir(), "a-token-monitor-tests-missing-antigravity"
+)

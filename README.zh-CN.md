@@ -9,7 +9,7 @@
 [English](README.md) | 中文
 
 **你在付费用的每个 code agent，一张本地网页全看清。** Codex、Claude Code、Grok、
-Kimi Code 等 11 个 agent 的额度窗口、活动会话、token 花费和异常上传，放在同一个常驻
+Kimi Code 等 12 个 agent 的额度窗口、活动会话、token 花费和异常上传，放在同一个常驻
 页面里。数据不出本机，只用 Python 标准库就能跑。
 
 ![a-token-monitor Dashboard 总览：流量、会话、额度窗口和今日金额](https://raw.githubusercontent.com/pantlive/a-token-monitor/main/docs/screenshots/overview-zh.png)
@@ -77,7 +77,7 @@ Linux 上按 agent 进程统计外发 TCP 字节（回环不计入，从不读�
   可按天、账号、模型、项目查看，带月度预算进度、缓存节省和可检索的历史。
 - **跑偏的会话早发现。** 只有进程正打开着会话文件才算活动会话；轮数太多、上下文太长的
   会话会提示「建议开新会话」。
-- **装好就不用管。** 11 个 agent、多账号、零运行时依赖；中英文界面，白天 / 夜间各 5 套主题。
+- **装好就不用管。** 12 个 agent、多账号、零运行时依赖；中英文界面，白天 / 夜间各 5 套主题。
 
 金额是按各家公开价目表换算的 API 等价估算，和订阅账单是两套口径。
 
@@ -115,7 +115,7 @@ token 数量一律压缩显示（`5.86B`、`23.76M`、`181.2K`），不用再一
 | --- | --- | --- | --- |
 | 形态 | 常驻 daemon、网页 Dashboard、CLI | 按需 CLI 报表 | TUI、菜单栏或一次性 Dashboard |
 | 运行时依赖 | 仅 Python 标准库 | Node.js | 各不相同 |
-| 官方额度窗口 | Codex / Grok / Kimi / Command Code / Claude Code | 以本地日志为主 | 通常一两家 |
+| 官方额度窗口 | Codex / Grok / Kimi / Command Code / Claude Code / Antigravity | 以本地日志为主 | 通常一两家 |
 | 本地 token 用量 | 11 个 agent，增量索引可检索 | 日志源更广，一次命令出报表 | 通常一两家 |
 | 活动会话 | 以进程打开的会话文件为准 | 无实时发现 | 少见 |
 | 异常流量 | Linux 按进程统计外发字节，可回看操作 | 无 | 无 |
@@ -330,6 +330,7 @@ Dashboard 顶栏据此显示「正常 / 部分降级 / 启动中 / 异常」徽�
 | Codex | App Server `account/rateLimits/read` | 打开的 session JSONL + App Server 状态 | session JSONL 增量索引 |
 | Grok | 额度接口（含套餐名） | 打开的会话文件，退回按工作目录匹配 | unified 日志 |
 | Kimi Code | `GET {base}/usages`（含 booster 钱包对账） | 打开的 `state.json` / `wire.jsonl` | wire 日志 |
+| Antigravity | 本机 `agy usage` 命令（按模型分组各一个窗口） | 暂不识别 | 暂不统计 |
 | DeepSeek Harness | 无本地额度窗口 | 打开的 `session.lock` | projcache |
 | Command Code | `/alpha/whoami`、`/alpha/billing/*`、`/alpha/usage/summary` | 打开的会话 JSONL，退回按工作目录反查 | 会话 JSONL |
 | Claude Code | OAuth usage 接口（5 小时 / 周 / Design 窗口） | 打开的会话 JSONL（只读文件头部） | 会话 JSONL 的 `message.usage` |

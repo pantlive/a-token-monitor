@@ -418,6 +418,11 @@ _SOURCES: dict[str, _AlertSource] = {
         ),
         extract=_by_path(_extract_qwen),
     ),
+    # 中文注释：Antigravity 的会话存在 SQLite 里，暂不解析，没有候选会话。
+    "antigravity": _AlertSource(
+        candidates=lambda roots, cwd, start, end: [],
+        extract=lambda candidate, start, end: _Extraction((), False, 0, 0),
+    ),
     "aider": _AlertSource(
         candidates=lambda roots, cwd, start, end: _aider_candidates(
             roots.aider_homes, cwd, start

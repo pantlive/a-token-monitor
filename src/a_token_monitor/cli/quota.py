@@ -126,7 +126,7 @@ def _show_quota(args: argparse.Namespace) -> int:
     if not results and not errors:
         sys.stdout.write(
             "未发现任何账号：本机没有 CODEX_HOME，也没有配置 Grok / Kimi / "
-            "DeepSeek Harness / Claude Code / Command Code 数据目录。\n"
+            "DeepSeek Harness / Claude Code / Command Code / Antigravity 数据目录。\n"
         )
         return 2
 
@@ -257,6 +257,26 @@ def _show_quota(args: argparse.Namespace) -> int:
             sys.stdout.write(
                 "配额暂不可读（网络、限速或登录状态问题），可在 claude CLI 中"
                 "用 /usage 查看；本地用量与成本统计不受影响\n"
+            )
+        printed += 1
+    for summary in results:
+        if summary.get("product") != "antigravity":
+            continue
+        if printed:
+            sys.stdout.write("\n")
+        sys.stdout.write(f"Profile: {summary.get('profile_name')}\n")
+        sys.stdout.write(f"ANTIGRAVITY_CLI_HOME: {summary.get('codex_home')}\n")
+        logged_in = "已登录" if summary.get("logged_in") else "未找到登录凭据"
+        sys.stdout.write(f"登录状态: {logged_in}\n")
+        antigravity_windows = summary.get("windows")
+        if isinstance(antigravity_windows, list) and antigravity_windows:
+            sys.stdout.write(
+                f"查询时间: {_format_timestamp(summary.get('observed_at'))}\n"
+            )
+            _write_quota_windows(antigravity_windows)
+        else:
+            sys.stdout.write(
+                "配额暂不可读（未安装 agy、未登录或命令失败），可运行 agy usage 查看\n"
             )
         printed += 1
     for error in errors:
