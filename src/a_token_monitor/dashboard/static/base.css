@@ -71,6 +71,20 @@
       --heatmap-2: #3f2f78;
       --heatmap-3: #5d41b8;
       --heatmap-4: #8b5cf6;
+      /* 中文注释：多账号曲线图的账号系列色，色相各自独立、不跟随主题强调色；
+         换主题时只调明暗不改色相，否则 6 个以内的账号也会撞色。 */
+      --series-1: #60a5fa;
+      --series-2: #fb923c;
+      --series-3: #34d399;
+      --series-4: #e879f9;
+      --series-5: #22d3ee;
+      --series-6: #facc15;
+      --series-7: #a78bfa;
+      --series-8: #fb7185;
+      --series-9: #a3e635;
+      --series-10: #c08457;
+      --series-11: #f9a8d4;
+      --series-12: #94a3b8;
     }
 
     /* 中文注释：白天模式复用同一组语义变量，只覆盖取值；JS 在 <html> 上切换
@@ -147,6 +161,19 @@
       --heatmap-3: #a98bff;
       --heatmap-4: #7c5cff;
       --shadow: 0 12px 28px rgba(15, 32, 56, .10);
+      /* 中文注释：白底上用深一档的同色相，12 个账号的线条和圆点都够看清。 */
+      --series-1: #2563eb;
+      --series-2: #d97706;
+      --series-3: #0f9d63;
+      --series-4: #c026d3;
+      --series-5: #0e7490;
+      --series-6: #a16207;
+      --series-7: #7c3aed;
+      --series-8: #d6455d;
+      --series-9: #4d7c0f;
+      --series-10: #92400e;
+      --series-11: #db2777;
+      --series-12: #475569;
     }
     * { box-sizing: border-box; }
     body {

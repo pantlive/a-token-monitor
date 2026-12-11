@@ -3438,7 +3438,14 @@
     backfill_codex: '会话回填',
     backfill_grok_sparse: '稀疏回填'
   };
-  const QUOTA_PALETTE = ['var(--blue)', 'var(--violet)', 'var(--cyan)', 'var(--green)', 'var(--yellow)', 'var(--red)'];
+  // 中文注释：曲线图用账号专用的系列色，不再借用 --violet 等主题强调色：
+  // themes.css 会把 --violet 改成主题色（sky/midnight 等于蓝，forest 等于绿），
+  // 6 个以内的账号也会撞色。
+  const QUOTA_PALETTE = [
+    'var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)',
+    'var(--series-5)', 'var(--series-6)', 'var(--series-7)', 'var(--series-8)',
+    'var(--series-9)', 'var(--series-10)', 'var(--series-11)', 'var(--series-12)'
+  ];
   const quotaHasValue = (value) => value !== null && value !== undefined;
   const quotaClamp = (value) => Math.min(100, Math.max(0, Number(value) || 0));
   const quotaAccountId = (item) => `${item.product}|${item.account_key}`;
@@ -3459,13 +3466,19 @@
     const minutes = (timeParts.find((part) => part.type === 'minute') || {}).value || '00';
     return `${short} ${hours}:${minutes}`;
   };
-  // 中文注释：同一个账号在三张图里用同一种颜色，先按当前行排序，历史里多出来的账号再往后补。
+  // 中文注释：同一个账号在三张图和性价比柱状图里用同一种颜色。颜色按账号 id
+  // 排序后的序号分配，而不是按数据出现顺序：这样切 5h/周 标签、刷新数据后
+  // 同一账号不会换色。调色板用完以后用黄金角在色环上取色，账号再多也不重色。
+  const quotaSeriesColor = (index) => {
+    if (index < QUOTA_PALETTE.length) return QUOTA_PALETTE[index];
+    const hue = (index * 137.508) % 360;
+    return `hsl(${hue.toFixed(1)} 72% 58%)`;
+  };
   const quotaColorMap = (rows, cycles) => {
+    const ids = new Set();
+    [...rows, ...cycles].forEach((item) => ids.add(quotaAccountId(item)));
     const colors = new Map();
-    [...rows, ...cycles].forEach((item) => {
-      const id = quotaAccountId(item);
-      if (!colors.has(id)) colors.set(id, QUOTA_PALETTE[colors.size % QUOTA_PALETTE.length]);
-    });
+    [...ids].sort().forEach((id, index) => colors.set(id, quotaSeriesColor(index)));
     return colors;
   };
   const quotaPaceLevel = (row) => {
