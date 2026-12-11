@@ -1448,3 +1448,13 @@ EN.update({
     "收起侧栏": "Collapse sidebar",
     "展开侧栏": "Expand sidebar",
 })
+
+EN.update({
+    # 中文注释：总览「需要关注」区域的已读 / 忽略操作。
+    "忽略": "Ignore",
+    "恢复": "Restore",
+    "全部已处理": "All handled",
+    "已忽略 ${ignored.length} 条": "${ignored.length} ignored",
+    "${shown} 条 · 未读 ${unread.length}": "${shown} items · ${unread.length} unread",
+    "${shown} 条 · 全部已处理": "${shown} items · All handled",
+})

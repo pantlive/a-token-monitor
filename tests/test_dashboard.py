@@ -844,6 +844,31 @@ assert.equal(card.dataset.count, '0');
         self.assertLess(account_list, traffic)
         self.assertLess(session_notice, overview)
 
+    def test_attention_alerts_can_be_marked_read_or_ignored(self) -> None:
+        """「需要关注」的已读 / 忽略记在浏览器本地，每类提醒都要有稳定的 key。"""
+
+        page = _DASHBOARD_HTML
+        self.assertIn("const ALERT_DISMISS_KEY = ", page)
+        self.assertIn("window.localStorage.getItem(ALERT_DISMISS_KEY)", page)
+        self.assertIn("window.localStorage.setItem(ALERT_DISMISS_KEY", page)
+        self.assertIn("data-attention-action", page)
+        self.assertIn("data-attention-key", page)
+        start = page.index("const renderAlerts = () => {")
+        body = page[start:page.index("const parseHeatmapDate", start)]
+        self.assertIn("loadAlertDismissals()", body)
+        for marker in (
+            "key: quotaAlertKey(`${scope}exhausted|`",
+            "key: quotaAlertKey(`${scope}warn|`",
+            "key: `traffic|",
+            "const key = `budget|",
+            "alerts.push({ key, level: 'danger'",
+            "alerts.push({ key, level: 'warn'",
+            "key: `disk|",
+            "key: `session|",
+            "key: `${scope}${reset.level}|",
+        ):
+            self.assertIn(marker, body)
+
     def test_state_includes_kimi_account_without_quota(self) -> None:
         """Kimi 配额接口不可用时应只展示账号身份。"""
 
