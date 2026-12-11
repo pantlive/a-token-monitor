@@ -980,6 +980,165 @@ for (let from = 0; from < 4; from += 1) {
         ):
             self.assertIn(marker, body)
 
+    def test_long_session_alert_link_carries_session_focus_path(self) -> None:
+        """长会话提醒带着定位属性；额度提醒仍只跳到账号区。"""
+
+        page = _DASHBOARD_HTML
+        self.assertIn("data-session-focus-path", page)
+        self.assertIn("data-session-focus-account", page)
+        self.assertIn("data-session-path", page)
+        self.assertIn("focusSessionRow", page)
+        self.assertIn("session-row-focus", page)
+        self.assertIn("closest('[data-session-focus-path]')", page)
+        self.assertIn("href: '/#account-list'", page)
+        self.assertIn(
+            "#account-list, #packages-block, #housekeeping-actions, .session-table tr { scroll-margin-top: 88px; }",
+            _DASHBOARD_CSS,
+        )
+        self.assertIn(".session-row-focus", _DASHBOARD_CSS)
+        self.assertIn("session-row-focus-fade", _DASHBOARD_CSS)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证长会话提醒定位")
+    def test_long_session_alert_focuses_the_session_row(self) -> None:
+        """执行真实渲染：查看会话会展开对应账号并高亮目标行。"""
+
+        names = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const statusNames =") : _DASHBOARD_HTML.index(
+                "  const escapeHtml ="
+            )
+        ]
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const escapeHtml =") : _DASHBOARD_HTML.index(
+                "  const formatRelativeTime ="
+            )
+        ]
+        numbers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const formatNumber =") : _DASHBOARD_HTML.index(
+                "  // 中文注释：实时速度展示"
+            )
+        ]
+        status = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const statusClass =") : _DASHBOARD_HTML.index(
+                "  // 额度窗口按周期成行"
+            )
+        ]
+        sessions = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index(
+                "  const expandedSessionTables = new Set();"
+            ) : _DASHBOARD_HTML.index("  let selectedUsagePeriod = 'today';")
+        ]
+        alerts = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const ALERT_VISIBLE_ROWS = 3;") : _DASHBOARD_HTML.index(
+                "  const focusSessionRow ="
+            )
+        ]
+        focus = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const focusSessionRow =") : _DASHBOARD_HTML.index(
+                "  // 按钮随轮询重建，点击统一在容器上处理。"
+            )
+        ]
+        script = (
+            names
+            + helpers
+            + numbers
+            + status
+            + sessions
+            + """
+const assert = require('node:assert/strict');
+let now = 1700000000000;
+Date.now = () => now;
+let latestState = null;
+let latestUsageState = null;
+const budgetUsd = () => null;
+const shown = [];
+const scrolled = [];
+const showPage = (id, options) => { shown.push({id, options}); };
+const window = {localStorage: {getItem: () => '{}', setItem: () => {}}};
+const alertBox = {innerHTML: ''};
+const accountList = {
+  innerHTML: '',
+  querySelector(selector) {
+    const text = String(selector);
+    if (text.includes('data-session-path=') && this.innerHTML.includes('data-session-path=')) {
+      return {scrollIntoView: (opts) => { scrolled.push(['row', text, opts]); }};
+    }
+    if (text.includes('data-account-name=')) return null;
+    return null;
+  },
+  scrollIntoView: (opts) => { scrolled.push(['list', opts]); }
+};
+const document = {
+  getElementById: (id) => ({'alert-list': alertBox, 'account-list': accountList})[id] || null
+};
+const renderAccounts = (state) => {
+  const name = 'codex';
+  const rows = (state.sessions || []).filter((session) => (session.account || 'codex') === name);
+  accountList.innerHTML = renderSessionTable(rows, name);
+};
+"""
+            + alerts
+            + focus
+            + """
+const sessionPath = '/home/dev/proj/session.jsonl';
+const session = {
+  session_id: 'sess-1',
+  thread_id: 'thread-1',
+  jsonl_path: sessionPath,
+  account: 'codex',
+  source: 'cli',
+  status: 'running',
+  pids: [11],
+  process_backed: true,
+  cwd: '/home/dev/proj',
+  last_event_type: 'turn',
+  last_event_at: 1,
+  usage: {turns: 80, context_tokens: 1000, total_tokens: 2000, reminder: true},
+  archive: {eligible: false, reason: 'active'}
+};
+latestState = {
+  session_advice: {sessions: [{
+    session_id: 'sess-1',
+    title: 'long session',
+    detail: '80 turns',
+    path: sessionPath,
+    account: 'codex'
+  }]},
+  sessions: [session],
+  accounts: [{name: 'codex'}]
+};
+renderAlerts();
+assert.ok(alertBox.innerHTML.includes('data-session-focus-path="/home/dev/proj/session.jsonl"'));
+assert.ok(alertBox.innerHTML.includes('data-session-focus-account="codex"'));
+assert.ok(alertBox.innerHTML.includes('href="/#account-list"'));
+const collapsed = renderSessionTable([session], 'codex');
+assert.ok(collapsed.includes('data-session-path="/home/dev/proj/session.jsonl"'));
+assert.ok(!collapsed.includes('session-row-focus'));
+focusSessionRow('codex', sessionPath);
+assert.equal(expandedSessionTables.has('codex'), true);
+assert.ok(accountList.innerHTML.includes('session-row-focus'));
+assert.ok(accountList.innerHTML.includes('data-session-path="/home/dev/proj/session.jsonl"'));
+assert.deepEqual(shown[0], {id: 'overview', options: {push: true, hash: '#account-list'}});
+assert.equal(scrolled[0][0], 'row');
+now += 5000;
+const expired = renderSessionTable([session], 'codex');
+assert.equal(expandedSessionTables.has('codex'), true);
+assert.ok(!expired.includes('session-row-focus'));
+scrolled.length = 0;
+latestState.sessions = [];
+focusSessionRow('codex', sessionPath);
+assert.equal(scrolled[0][0], 'list');
+"""
+        )
+        for language in ("zh", "en"):
+            with self.subTest(language=language):
+                result = subprocess.run(
+                    [shutil.which("node"), "-e", substitute(script, language)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_state_includes_kimi_account_without_quota(self) -> None:
         """Kimi 配额接口不可用时应只展示账号身份。"""
 
