@@ -44,6 +44,9 @@ _ZAI_API_PRICING_SOURCE = "https://docs.z.ai/guides/overview/pricing"
 _STEPFUN_API_PRICING_SOURCE = "https://platform.stepfun.com/docs/zh/guides/pricing/details"
 
 
+_GEMINI_API_PRICING_SOURCE = "https://ai.google.dev/gemini-api/docs/pricing"
+
+
 @dataclass(frozen=True)
 class ModelPricing:
     """一个模型的 credits 和 API 等价单价，单位均为每百万 token。"""
@@ -94,6 +97,20 @@ def _claude_pricing(input_usd: float, cached_input_usd: float, output_usd: float
         input_usd=input_usd,
         cached_input_usd=cached_input_usd,
         output_usd=output_usd,
+        long_input_multiplier=1.0,
+        long_cached_multiplier=1.0,
+        long_output_multiplier=1.0,
+    )
+
+
+def _gemini_flat_pricing(input_usd: float, cached_input_usd: float, output_usd: float) -> ModelPricing:
+    """不分档的 Gemini 模型单价；写明阈值和 1.0 倍率，避免套用 GPT 长上下文规则。"""
+
+    return ModelPricing(
+        input_usd=input_usd,
+        cached_input_usd=cached_input_usd,
+        output_usd=output_usd,
+        long_context_threshold=_LONG_CONTEXT_INPUT_THRESHOLD,
         long_input_multiplier=1.0,
         long_cached_multiplier=1.0,
         long_output_multiplier=1.0,
@@ -393,6 +410,38 @@ _MODEL_PRICING: dict[str, ModelPricing] = {
     "claude-3-7-sonnet": _claude_pricing(3, 0.3, 15),
     "claude-3-5-sonnet": _claude_pricing(3, 0.3, 15),
     "claude-3-5-haiku": _claude_pricing(0.8, 0.08, 4),
+    # 中文注释：Gemini 单价取自 _GEMINI_API_PRICING_SOURCE 的付费 Standard 档（输入 /
+    # 缓存读取 / 输出，每百万 token，输出含思考 token）。音频输入的单独价格和缓存存储费
+    # 本地日志无法区分，不计。Antigravity 把思考档位写进模型 ID（如
+    # gemini-4-hydrogen-high），按前缀归到同一份价格；键里不能出现 gemini-3 这类系列名。
+    # Gemini 4 Carbon，官方价格页 2026-12-10 查阅。
+    "gemini-4-carbon": _gemini_flat_pricing(4, 0.2, 20),
+    # Gemini 4 Neon，官方价格页 2026-12-10 查阅。
+    "gemini-4-neon": _gemini_flat_pricing(3, 0.15, 15),
+    # Gemini 4 Hydrogen，官方价格页 2026-12-10 查阅。
+    "gemini-4-hydrogen": _gemini_flat_pricing(1.5, 0.075, 7.5),
+    # Gemini 4 Argon（已弃用），官方价格页 2026-12-10 查阅。
+    "gemini-4-argon": _gemini_flat_pricing(4, 0.2, 20),
+    # Gemini 3.8 Flash 到 2026-12-31 的价格，官方价格页 2026-12-10 查阅；涨价见 _PRICE_CHANGES。
+    "gemini-3.8-flash": _gemini_flat_pricing(0.75, 0.075, 3.75),
+    # Gemini 3.6 Flash 到 2026-12-31 的价格，官方价格页 2026-12-10 查阅；涨价见 _PRICE_CHANGES。
+    "gemini-3.6-flash": _gemini_flat_pricing(0.75, 0.075, 3.75),
+    # Gemini 3.5 Flash-Lite，官方价格页 2026-12-10 查阅。
+    "gemini-3.5-flash-lite": _gemini_flat_pricing(0.3, 0.03, 2.5),
+    # Gemini 3.1 Flash-Lite，官方价格页 2026-12-10 查阅。
+    "gemini-3.1-flash-lite": _gemini_flat_pricing(0.25, 0.025, 1.5),
+    # Gemini 3.1 Pro（官方 ID 带 -preview），官方价格页 2026-12-10 查阅：提示超过 200K 时
+    # 输入与缓存 2 倍、输出 1.5 倍（$4 / $0.4 / $18）。
+    "gemini-3.1-pro": ModelPricing(
+        input_usd=2,
+        cached_input_usd=0.2,
+        output_usd=12,
+        long_context_threshold=200_000,
+    ),
+    # Gemini 3 Flash（官方 ID 带 -preview），官方价格页 2026-12-10 查阅。
+    "gemini-3-flash": _gemini_flat_pricing(0.5, 0.05, 3),
+    # Gemini 2.5 Flash-Lite，官方价格页 2026-12-10 查阅。
+    "gemini-2.5-flash-lite": _gemini_flat_pricing(0.1, 0.01, 0.4),
 }
 
 # 中文注释：免费期按 0 计价（仍算「有单价」，金额合计里计入 $0，而不是当成未定价）。
@@ -404,6 +453,9 @@ _FREE_PRICING = ModelPricing(input_usd=0, cached_input_usd=0, output_usd=0)
 _PRICE_CHANGES: dict[str, tuple[tuple[float, ModelPricing], ...]] = {
     # 2026-10-08 00:00 UTC 起 codex-auto-review 免费。
     "codex-auto-review": ((1_791_417_600.0, _FREE_PRICING),),
+    # 官方价格页公告：2027-01-01 起 Gemini 3.8 / 3.6 Flash 涨价（页面未写时区，按 UTC）。
+    "gemini-3.8-flash": ((1_798_761_600.0, _gemini_flat_pricing(1.5, 0.15, 7.5)),),
+    "gemini-3.6-flash": ((1_798_761_600.0, _gemini_flat_pricing(1.5, 0.15, 7.5)),),
 }
 
 
@@ -419,6 +471,7 @@ def pricing_metadata() -> dict[str, str]:
         "mimo_api_source": _MIMO_API_PRICING_SOURCE,
         "zai_api_source": _ZAI_API_PRICING_SOURCE,
         "stepfun_api_source": _STEPFUN_API_PRICING_SOURCE,
+        "gemini_api_source": _GEMINI_API_PRICING_SOURCE,
         "cost_kind": "api_equivalent_estimate",
         "credits_kind": "not_available_from_plus_jsonl",
         "note": (
@@ -432,6 +485,7 @@ def pricing_metadata() -> dict[str, str]:
             "小米 MiMo 按开放平台国际站单价估算（官方未公布长上下文加价）；"
             "智谱 GLM 按 Z.ai 官方美元价目估算；阶跃星辰 Step 按开放平台人民币价目"
             "按 7.0 折算（官方未公布长上下文分段）。"
+            "Gemini / Antigravity 按 Google 官方 API 单价估算，不代表订阅扣费。"
             "未定价模型只展示 token，不计入 API 等价值。"
         ),
     }

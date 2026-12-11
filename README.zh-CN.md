@@ -330,7 +330,7 @@ Dashboard 顶栏据此显示「正常 / 部分降级 / 启动中 / 异常」徽�
 | Codex | App Server `account/rateLimits/read` | 打开的 session JSONL + App Server 状态 | session JSONL 增量索引 |
 | Grok | 额度接口（含套餐名） | 打开的会话文件，退回按工作目录匹配 | unified 日志 |
 | Kimi Code | `GET {base}/usages`（含 booster 钱包对账） | 打开的 `state.json` / `wire.jsonl` | wire 日志 |
-| Antigravity | 本机 `agy usage` 命令（按模型分组各一个窗口） | 暂不识别 | 暂不统计 |
+| Antigravity | 本机 `agy usage` 命令（按模型分组各一个窗口） | 暂不识别 | 暂不统计（Gemini 模型单价已内置，见下文） |
 | DeepSeek Harness | 无本地额度窗口 | 打开的 `session.lock` | projcache |
 | Command Code | `/alpha/whoami`、`/alpha/billing/*`、`/alpha/usage/summary` | 打开的会话 JSONL，退回按工作目录反查 | 会话 JSONL |
 | Claude Code | OAuth usage 接口（5 小时 / 周 / Design 窗口） | 打开的会话 JSONL（只读文件头部） | 会话 JSONL 的 `message.usage` |
@@ -358,6 +358,12 @@ Dashboard 顶栏据此显示「正常 / 部分降级 / 启动中 / 异常」徽�
 （`glm-5.3` 系列）与阶跃星辰（`step-5-preview`）；聚合商前缀、大小写和
 官方快照后缀都能命中同一份价格。Claude Code 金额按 Anthropic 公开 API 单价
 换算，缓存写按 1.25× 输入价估算。
+
+Gemini CLI 与 Antigravity 用到的 Gemini 模型（Gemini 4、3.8 / 3.6 / 3 Flash、3.1 Pro、
+Flash-Lite 系列）按 [Google 官方 API 价格页](https://ai.google.dev/gemini-api/docs/pricing)
+的付费 Standard 档估算（2026-12-10 查阅），不代表订阅扣费；3.1 Pro 提示超过 200K 时加价，
+3.8 / 3.6 Flash 自 2027-01-01（UTC）起按公告的新价计算。音频输入单价和缓存存储费不计，
+价格页没有标价的型号（如 Gemini 2.5 Pro）按未定价处理。Antigravity 的会话用量目前仍不统计。
 
 ## 部署与后台服务
 
