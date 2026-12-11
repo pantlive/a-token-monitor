@@ -163,6 +163,16 @@
     .alert-row .alert-detail { margin-top: 3px; color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); overflow-wrap: anywhere; }
     .alert-row .alert-link { color: var(--cyan); font-size: calc(11px * var(--font-scale, 1)); text-decoration: none; white-space: nowrap; }
     .alert-row .alert-link:hover { text-decoration: underline; }
+    .alert-row-tools { display: flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
+    .alert-row.is-read { background: transparent; }
+    .alert-row.is-read .alert-accent { opacity: .35; }
+    .alert-row.is-read .alert-title { color: var(--muted); font-weight: 500; }
+    .alert-row.is-read .alert-detail { opacity: .75; }
+    @media (max-width: 720px) {
+      #alert-list .alert-row { grid-template-columns: 3px minmax(0, 1fr); row-gap: 8px; }
+      #alert-list .alert-accent { grid-row: span 2; }
+      #alert-list .alert-row-tools { grid-column: 2; }
+    }
     .alert-list { display: grid; gap: 8px; }
     .alert-banner { padding: 11px 13px; border: 1px solid var(--line); border-radius: 9px; color: var(--muted-strong); background: var(--surface-raised); font-size: calc(12px * var(--font-scale, 1)); }
     .alert-banner.warn { border-color: var(--yellow-border); color: var(--yellow-text); background: var(--yellow-soft); }

@@ -701,18 +701,90 @@
   // 顶部关注区：把额度、流量、预算、磁盘和长会话提醒收敛成可跳转的紧凑行。
   const ALERT_VISIBLE_ROWS = 3;
   let expandedAlerts = false;
+  // 中文注释：已读 / 忽略只记在本机浏览器。key 带条件指纹，变严重或进入新周期会重新提醒。
+  const ALERT_DISMISS_KEY = 'a-token-monitor-attention-dismissed';
+  const ALERT_RESET_JITTER_SECONDS = 60;
+  const ALERT_DISMISS_TTL_MS = 90 * 24 * 3600 * 1000;
+  let showIgnoredAlerts = false;
+  let lastAlertHtml = '';
+  // 本地存储不可用时退回内存，本次打开页面期间按钮仍然有效。
+  let alertDismissalFallback = null;
+  const loadAlertDismissals = () => {
+    if (alertDismissalFallback) return alertDismissalFallback;
+    try {
+      const parsed = JSON.parse(window.localStorage.getItem(ALERT_DISMISS_KEY) || '{}');
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (error) {
+      return {};
+    }
+  };
+  const saveAlertDismissals = (dismissals) => {
+    try {
+      window.localStorage.setItem(ALERT_DISMISS_KEY, JSON.stringify(dismissals));
+      alertDismissalFallback = null;
+    } catch (error) {
+      alertDismissalFallback = dismissals;
+    }
+  };
+  const setAlertDismissal = (key, state) => {
+    const dismissals = loadAlertDismissals();
+    if (state) dismissals[key] = { state, at: Date.now() };
+    else delete dismissals[key];
+    saveAlertDismissals(dismissals);
+  };
+  // 重置时间会有几秒抖动，容差内沿用已记录的 key。
+  const quotaAlertKey = (prefix, resetsAt, dismissals) => {
+    const current = Number(resetsAt || 0);
+    const known = Object.keys(dismissals).find((key) => key.startsWith(prefix)
+      && Math.abs(Number(key.slice(prefix.length)) - current) <= ALERT_RESET_JITTER_SECONDS);
+    return known || `${prefix}${current}`;
+  };
+  // 只清理数据源已经读到、但提醒不再出现的记录；刚打开页面时用量和磁盘数据
+  // 还没到，不能把对应的记录当成过期删掉。长期不出现的记录按时间兜底清理。
+  const pruneAlertDismissals = (dismissals, alerts, readyScopes) => {
+    const present = new Set(alerts.map((alert) => alert.key));
+    const now = Date.now();
+    const stale = Object.keys(dismissals).filter((key) => !present.has(key)
+      && (readyScopes.some((scope) => key.startsWith(scope))
+        || now - Number(dismissals[key]?.at || 0) > ALERT_DISMISS_TTL_MS));
+    if (!stale.length) return;
+    stale.forEach((key) => delete dismissals[key]);
+    saveAlertDismissals(dismissals);
+  };
+  const alertRow = (alert) => {
+    const key = escapeHtml(alert.key);
+    const button = (action, label) => `<button class="btn mini" type="button" data-attention-action="${action}" data-attention-key="${key}">${label}</button>`;
+    const buttons = alert.state === 'ignored'
+      ? button('restore', '恢复')
+      : `${alert.state === 'read' ? button('restore', '标为未读') : button('read', '已读')}${button('ignore', '忽略')}`;
+    return `<div class="alert-row ${alert.level}${alert.state === 'unread' ? '' : ' is-read'}" role="status">
+        <span class="alert-accent" aria-hidden="true"></span>
+        <div class="alert-body">
+          <div class="alert-title">${escapeHtml(alert.title)}</div>
+          ${alert.detail ? `<div class="alert-detail">${escapeHtml(alert.detail)}</div>` : ''}
+        </div>
+        <div class="alert-row-tools">${alert.href ? `<a class="alert-link" href="${escapeHtml(alert.href)}">${escapeHtml(alert.link || '查看')}</a>` : ''}${buttons}</div>
+      </div>`;
+  };
   const renderAlerts = () => {
     const container = document.getElementById('alert-list');
     if (!container) return;
     const alerts = [];
+    const dismissals = loadAlertDismissals();
+    const readyScopes = latestState ? ['traffic|'] : [];
     const quotas = latestState && Array.isArray(latestState.quotas) ? latestState.quotas : [];
     quotas.forEach((quota) => {
       const account = quota.account || 'codex';
       (quota.windows || []).forEach((window) => {
         const label = `${account} · ${window.limit_id}/${window.name}`;
         const percent = Number(window.used_percent);
+        const scope = `quota|${quota.product || ''}|${account}|${window.limit_id}/${window.name}|`;
+        if (window.is_exhausted || (window.used_percent !== null && window.used_percent !== undefined)) {
+          readyScopes.push(scope);
+        }
         if (window.is_exhausted) {
           alerts.push({
+            key: quotaAlertKey(`${scope}exhausted|`, window.resets_at, dismissals),
             level: 'danger',
             title: `${label} 额度已耗尽`,
             detail: `重置时间 ${formatReset(window.resets_at)}`,
@@ -721,6 +793,7 @@
           });
         } else if (window.used_percent !== null && window.used_percent !== undefined && !Number.isNaN(percent) && percent >= 90) {
           alerts.push({
+            key: quotaAlertKey(`${scope}warn|`, window.resets_at, dismissals),
             level: 'warn',
             title: `${label} 已使用 ${percent.toFixed(1)}%`,
             detail: '接近额度上限，注意剩余用量',
@@ -734,6 +807,8 @@
     (traffic.alerts || []).forEach((alert) => {
       if (!alert || !alert.message) return;
       alerts.push({
+        // 用事件时间而不是文案：文案随界面语言变化，且同样内容的新事件应重新提醒。
+        key: `traffic|${alert.kind}|${alert.remote || ''}|${alert.pid}|${alert.observed_at}`,
         level: alert.level === 'danger' ? 'danger' : 'warn',
         title: alert.message,
         detail: `${alert.kind === 'burst' ? '突发窗口' : '累计窗口'} · 对端 ${alert.remote || '未知'}`,
@@ -746,16 +821,23 @@
       const spent = monthCost(latestUsageState.usage.periods);
       if (spent !== null) {
         const ratio = (spent / budget) * 100;
+        const month = new Intl.DateTimeFormat('en-CA', { ...timeZoneOptions(), year: 'numeric', month: '2-digit' }).format(new Date());
+        const key = `budget|${month}|${ratio >= 100 ? 'danger' : 'warn'}`;
+        // 索引未完成时金额偏低，不能据此清理记录。
+        if (latestUsageState.usage.indexing?.complete !== false) readyScopes.push('budget|');
         if (ratio >= 100) {
-          alerts.push({ level: 'danger', title: `本月 API 等价金额 ${formatUsdCompact(spent)} 已超预算`, detail: `月预算 ${formatUsdCompact(budget)}（${ratio.toFixed(0)}%）`, href: '/usage', link: '查看用量' });
+          alerts.push({ key, level: 'danger', title: `本月 API 等价金额 ${formatUsdCompact(spent)} 已超预算`, detail: `月预算 ${formatUsdCompact(budget)}（${ratio.toFixed(0)}%）`, href: '/usage', link: '查看用量' });
         } else if (ratio >= 80) {
-          alerts.push({ level: 'warn', title: `本月 API 等价金额 ${formatUsdCompact(spent)} 已达预算 ${ratio.toFixed(0)}%`, detail: `月预算 ${formatUsdCompact(budget)}`, href: '/usage', link: '查看用量' });
+          alerts.push({ key, level: 'warn', title: `本月 API 等价金额 ${formatUsdCompact(spent)} 已达预算 ${ratio.toFixed(0)}%`, detail: `月预算 ${formatUsdCompact(budget)}`, href: '/usage', link: '查看用量' });
         }
       }
     }
     const housekeeping = (latestState && latestState.housekeeping) || {};
+    if (housekeeping.available) readyScopes.push('disk|');
     (housekeeping.reminders || []).forEach((reminder) => {
       alerts.push({
+        // 标题里带占用大小，会随目录增长不断变化，所以用目录路径和级别。
+        key: `disk|${reminder.path || 'total'}|${reminder.level}`,
         level: reminder.level === 'danger' ? 'danger' : 'warn',
         title: reminder.title || reminder.message,
         detail: reminder.detail || '',
@@ -764,8 +846,10 @@
       });
     });
     const sessionAdvice = (latestState && latestState.session_advice) || {};
+    if (latestState?.usage_index?.available) readyScopes.push('session|');
     (sessionAdvice.sessions || []).forEach((reminder) => {
       alerts.push({
+        key: `session|${reminder.session_id || reminder.title}`,
         level: 'warn',
         title: reminder.title || reminder.message,
         detail: reminder.detail || '',
@@ -776,9 +860,13 @@
     const configuredAccounts = (latestState && Array.isArray(latestState.accounts)) ? latestState.accounts : [];
     configuredAccounts.forEach((account) => {
       const reset = account && account.banked_resets;
-      if (!reset || (reset.level !== 'warn' && reset.level !== 'expired')) return;
+      if (!reset) return;
+      const scope = `reset|${account.product || ''}|${account.account_id || account.name || ''}|`;
+      readyScopes.push(scope);
+      if (reset.level !== 'warn' && reset.level !== 'expired') return;
       const name = account.name || account.account_id || '账号';
       alerts.push({
+        key: `${scope}${reset.level}|${reset.nearest_expires_at || ''}`,
         level: reset.level === 'expired' ? 'danger' : 'warn',
         title: reset.level === 'expired'
           ? `${name} 的重置卡已过期`
@@ -788,29 +876,49 @@
         link: '查看账号'
       });
     });
-    if (alerts.length === 0) {
-      container.innerHTML = '';
-      return;
+    pruneAlertDismissals(dismissals, alerts, readyScopes);
+    const marked = alerts.map((alert) => ({ ...alert, state: dismissals[alert.key]?.state || 'unread' }));
+    const unread = marked.filter((alert) => alert.state === 'unread');
+    const read = marked.filter((alert) => alert.state === 'read');
+    const ignored = marked.filter((alert) => alert.state === 'ignored');
+    if (!ignored.length) showIgnoredAlerts = false;
+    let html = '';
+    if (marked.length) {
+      // 折叠只限制未读行数；已读行排在后面，仍然可见。
+      const visibleUnread = expandedAlerts ? unread : unread.slice(0, ALERT_VISIBLE_ROWS);
+      const rows = [...visibleUnread, ...read, ...(showIgnoredAlerts ? ignored : [])].map(alertRow).join('');
+      const rest = unread.length - visibleUnread.length;
+      const shown = unread.length + read.length;
+      let count = '全部已处理';
+      if (unread.length) count = `${shown} 条 · 未读 ${unread.length}`;
+      else if (shown) count = `${shown} 条 · 全部已处理`;
+      const ignoredToggle = ignored.length
+        ? `<button class="btn mini" type="button" data-attention-action="toggle-ignored" aria-expanded="${showIgnoredAlerts}">已忽略 ${ignored.length} 条</button>`
+        : '';
+      const toggle = unread.length > ALERT_VISIBLE_ROWS
+        ? `<button id="alert-toggle-button" class="btn mini" type="button" data-attention-action="toggle-rows">${rest > 0 ? `展开其余 ${rest} 条` : '收起'}</button>`
+        : '';
+      html = `<div class="alert-head"><span>需要关注</span><span class="section-count">${count}</span><span class="alert-head-spacer"></span>${ignoredToggle}${toggle}</div>${rows}`;
     }
-    const visible = expandedAlerts ? alerts : alerts.slice(0, ALERT_VISIBLE_ROWS);
-    const rows = visible.map((alert) => `<div class="alert-row ${alert.level}" role="status">
-        <span class="alert-accent" aria-hidden="true"></span>
-        <div class="alert-body">
-          <div class="alert-title">${escapeHtml(alert.title)}</div>
-          ${alert.detail ? `<div class="alert-detail">${escapeHtml(alert.detail)}</div>` : ''}
-        </div>
-        ${alert.href ? `<a class="alert-link" href="${escapeHtml(alert.href)}">${escapeHtml(alert.link || '查看')}</a>` : ''}
-      </div>`).join('');
-    const rest = alerts.length - visible.length;
-    const toggle = alerts.length > ALERT_VISIBLE_ROWS
-      ? `<button id="alert-toggle-button" class="btn mini" type="button">${rest > 0 ? `展开其余 ${rest} 条` : '收起'}</button>`
-      : '';
-    container.innerHTML = `<div class="alert-head"><span>需要关注</span><span class="section-count">${alerts.length} 条</span><span class="alert-head-spacer"></span>${toggle}</div>${rows}`;
-    document.getElementById('alert-toggle-button')?.addEventListener('click', () => {
-      expandedAlerts = !expandedAlerts;
-      renderAlerts();
-    });
+    // 内容没变就不重建节点，避免 5 秒轮询打断焦点和点击。
+    if (html !== lastAlertHtml) {
+      container.innerHTML = html;
+      lastAlertHtml = html;
+    }
   };
+  // 按钮随轮询重建，点击统一在容器上处理。
+  document.getElementById('alert-list')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-attention-action]');
+    if (!button) return;
+    const action = button.dataset.attentionAction;
+    const key = button.dataset.attentionKey;
+    if (action === 'toggle-rows') expandedAlerts = !expandedAlerts;
+    else if (action === 'toggle-ignored') showIgnoredAlerts = !showIgnoredAlerts;
+    else if (action === 'read') setAlertDismissal(key, 'read');
+    else if (action === 'ignore') setAlertDismissal(key, 'ignored');
+    else if (action === 'restore') setAlertDismissal(key, null);
+    renderAlerts();
+  });
   // 中文注释：53 周 × 7 天固定网格，后端已经把起点对齐到周一；这里只负责
   // 按指标分档着色、月份/星期标签和悬浮明细，缺的日期由后端补零。
   const parseHeatmapDate = (value) => {
