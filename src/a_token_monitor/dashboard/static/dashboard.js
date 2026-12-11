@@ -309,6 +309,7 @@
   };
   // 活动会话整块默认折叠，点击按钮再展开；折叠状态在 5 秒自动刷新之间保持。
   const expandedSessionTables = new Set();
+  let focusedSession = { path: '', until: 0 };
   const renderSessionTable = (sessions, accountKey) => {
     if (!sessions || sessions.length === 0) {
       return '<div class="empty-state">没有活动会话</div>';
@@ -333,7 +334,12 @@
         : archive.eligible
           ? `<button class="btn mini" type="button" data-archive-session="${escapeHtml(session.jsonl_path)}" title="把这个会话压缩归档（tar.gz，可恢复）">归档此会话</button>`
           : `<span class="muted" title="${escapeHtml(archive.reason || '当前不可归档')}">不可归档</span>`;
-      return `<tr>
+      const focused = Boolean(
+        focusedSession.path
+        && focusedSession.path === session.jsonl_path
+        && Date.now() < focusedSession.until
+      );
+      return `<tr data-session-path="${escapeHtml(session.jsonl_path)}"${focused ? ' class="session-row-focus"' : ''}>
         <td><div class="session-id">${escapeHtml(session.session_id || session.thread_id)}</div><div class="muted">${escapeHtml(session.source)}</div></td>
         <td><span class="pill ${cssStatus}">${status}</span>${active ? '' : '<div class="cell-sub">已结束</div>'}</td>
         <td>${escapeHtml(pids)}<div class="muted">${session.process_backed ? '已绑定 JSONL' : '无进程证据'}</div></td>
@@ -757,13 +763,16 @@
     const buttons = alert.state === 'ignored'
       ? button('restore', '恢复')
       : `${alert.state === 'read' ? button('restore', '标为未读') : button('read', '已读')}${button('ignore', '忽略')}`;
+    const focusAttrs = alert.focusPath != null
+      ? ` data-session-focus-path="${escapeHtml(alert.focusPath)}" data-session-focus-account="${escapeHtml(alert.focusAccount || 'codex')}"`
+      : '';
     return `<div class="alert-row ${alert.level}${alert.state === 'unread' ? '' : ' is-read'}" role="status">
         <span class="alert-accent" aria-hidden="true"></span>
         <div class="alert-body">
           <div class="alert-title">${escapeHtml(alert.title)}</div>
           ${alert.detail ? `<div class="alert-detail">${escapeHtml(alert.detail)}</div>` : ''}
         </div>
-        <div class="alert-row-tools">${alert.href ? `<a class="alert-link" href="${escapeHtml(alert.href)}">${escapeHtml(alert.link || '查看')}</a>` : ''}${buttons}</div>
+        <div class="alert-row-tools">${alert.href ? `<a class="alert-link" href="${escapeHtml(alert.href)}"${focusAttrs}>${escapeHtml(alert.link || '查看')}</a>` : ''}${buttons}</div>
       </div>`;
   };
   const renderAlerts = () => {
@@ -854,7 +863,9 @@
         title: reminder.title || reminder.message,
         detail: reminder.detail || '',
         href: '/#account-list',
-        link: '查看会话'
+        link: '查看会话',
+        focusPath: reminder.path || '',
+        focusAccount: reminder.account || 'codex'
       });
     });
     const configuredAccounts = (latestState && Array.isArray(latestState.accounts)) ? latestState.accounts : [];
@@ -906,8 +917,49 @@
       lastAlertHtml = html;
     }
   };
+  // 中文注释：长会话提醒带着 jsonl 路径。点「查看会话」时切到总览、展开对应账号的
+  // 会话表，滚到那一行并短暂高亮；5 秒刷新后展开状态仍在，高亮跟有效期走。
+  const focusSessionRow = (account, path) => {
+    showPage('overview', { push: true, hash: '#account-list' });
+    const accountKey = account || 'codex';
+    expandedSessionTables.add(accountKey);
+    focusedSession = { path: path || '', until: Date.now() + 4000 };
+    if (latestState) renderAccounts(latestState);
+    const list = document.getElementById('account-list');
+    if (!list) return;
+    const cssEscape = (value) => (
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(value)
+        : String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    );
+    const row = path ? list.querySelector(`tr[data-session-path="${cssEscape(path)}"]`) : null;
+    if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'center' });
+      return;
+    }
+    const card = list.querySelector(`.account-block[data-account-name="${cssEscape(accountKey)}"]`);
+    const sessionArea = card && (
+      card.querySelector('.session-table')
+      || card.querySelector('.session-toggle')
+      || card
+    );
+    if (sessionArea && typeof sessionArea.scrollIntoView === 'function') {
+      sessionArea.scrollIntoView({ block: 'center' });
+      return;
+    }
+    if (typeof list.scrollIntoView === 'function') list.scrollIntoView();
+  };
   // 按钮随轮询重建，点击统一在容器上处理。
   document.getElementById('alert-list')?.addEventListener('click', (event) => {
+    const focusLink = event.target.closest('[data-session-focus-path]');
+    if (focusLink) {
+      event.preventDefault();
+      focusSessionRow(
+        focusLink.dataset.sessionFocusAccount || 'codex',
+        focusLink.dataset.sessionFocusPath || ''
+      );
+      return;
+    }
     const button = event.target.closest('[data-attention-action]');
     if (!button) return;
     const action = button.dataset.attentionAction;
