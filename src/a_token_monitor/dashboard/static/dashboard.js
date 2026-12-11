@@ -167,11 +167,11 @@
     return raw.charAt(0).toUpperCase() + raw.slice(1);
   };
   const statusClass = (status) => ['running', 'limit_blocked', 'waiting_for_approval', 'failed', 'orphaned'].includes(status) ? status : 'other';
-  // 额度窗口统一成固定行：5 小时 / 周 / 月永远都在、顺序固定，缺的周期显示「不适用」，
-  // 这样不同订阅的卡片同构、同名行横向对齐；完全没有额度窗口的订阅只给一行说明。
+  // 额度窗口按周期成行，顺序固定：周 / 月永远显示，缺的标「不适用」；5 小时只在订阅确实有这个窗口时才显示。
+  // 完全没有额度窗口的订阅只给一行说明。
   const QUOTA_PERIOD_LABELS = { five_hours: '5 小时', day: '日', week: '周', month: '月', other: '其它' };
   const QUOTA_PERIOD_ORDER = ['five_hours', 'day', 'week', 'month', 'other'];
-  const QUOTA_FIXED_PERIODS = ['five_hours', 'week', 'month'];
+  const QUOTA_FIXED_PERIODS = ['week', 'month'];
   // 兜底：万一后端没带 period，就按和后端一致的规则现场判一次（时长优先、名字兜底）。
   const quotaPeriod = (window) => {
     if (window && window.period) return window.period;
@@ -294,8 +294,8 @@
       if (!buckets.has(period)) buckets.set(period, []);
       buckets.get(period).push(window);
     });
-    // 固定三段永远渲染；额外的周期（如「日」或判不出的「其它」）按规范顺序插进去，
-    // 宁可多一行也不丢信息。
+    // 周 / 月永远渲染（缺失时标「不适用」）；5 小时以及额外的周期（如「日」或判不出的「其它」）
+    // 只在有窗口时按规范顺序插进去，宁可多一行也不丢信息。
     // 中文注释：Antigravity 各模型分组的额度互相独立，不能只取最紧的一条，
     // 每个「分组 + 周期」单独一行。
     const rows = QUOTA_PERIOD_ORDER

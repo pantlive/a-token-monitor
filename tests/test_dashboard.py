@@ -4124,10 +4124,10 @@ class FaviconTests(unittest.TestCase):
         self.assertIsNone(windows[2]["projected_exhausted_at"])
 
     def test_quota_rows_are_fixed_and_show_three_states(self) -> None:
-        """每个订阅都渲染固定的 5 小时 / 周 / 月三行，缺的周期显示「不适用」。"""
+        """周 / 月两行每个订阅都渲染，缺的标「不适用」；5 小时只在有该窗口时才出现。"""
 
         page = _DASHBOARD_HTML
-        self.assertIn("const QUOTA_FIXED_PERIODS = ['five_hours', 'week', 'month'];", page)
+        self.assertIn("const QUOTA_FIXED_PERIODS = ['week', 'month'];", page)
         self.assertIn("const QUOTA_PERIOD_ORDER = ['five_hours', 'day', 'week', 'month', 'other'];", page)
         self.assertIn("const renderQuotaRows = (quotas) => {", page)
         self.assertIn("const quotaForecastText = (window) => {", page)
@@ -4139,6 +4139,71 @@ class FaviconTests(unittest.TestCase):
         # 旧的「一个窗口一张卡片」渲染不应该留下任何残骸。
         for stale in ("renderQuotaCards", "quota-card", "quota-grid", "quota-meta"):
             self.assertNotIn(stale, page)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证额度行渲染")
+    def test_quota_rows_hide_five_hours_when_subscription_has_no_such_window(self) -> None:
+        """没有 5 小时窗口的订阅不显示 5 小时行；周 / 月缺失仍标「不适用」，有 5 小时时排在周之前。"""
+
+        # 中文注释：直接截取产品代码里的 QUOTA_PERIOD_LABELS 到 renderQuotaRows 结束的位置，
+        # 避免另写一份渲染逻辑作为测试。
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const QUOTA_PERIOD_LABELS ="): _DASHBOARD_HTML.index(
+                "  // 活动会话整块默认折叠"
+            )
+        ]
+        stubs = (
+            "const escapeHtml = (value) => String(value);\n"
+            "const formatPercent = (value) => `${value}%`;\n"
+            "const formatReset = (value) => `R${value}`;\n"
+            "const formatTime = (value) => `T${value}`;\n"
+        )
+        script = (
+            stubs
+            + helpers
+            + r"""
+const makeWindow = (period) => ({
+  period, limit_id: 'acc', name: period, used_percent: 10, resets_at: 1, duration_label: period,
+});
+const cases = {
+  weekAndMonthOnly: [{product: 'codex', windows: [makeWindow('week'), makeWindow('month')]}],
+  fiveHoursAndWeek: [{product: 'codex', windows: [makeWindow('week'), makeWindow('five_hours')]}],
+  fiveHoursAndMonth: [{product: 'codex', windows: [makeWindow('five_hours'), makeWindow('month')]}],
+  noWindows: [{product: 'codex', windows: []}],
+};
+const summarize = (html) => ({
+  labels: [...html.matchAll(/quota-row-label">([^<]+)</g)].map((match) => match[1]),
+  absent: [...html.matchAll(/class="quota-row absent">\s*<span class="quota-row-label">([^<]+)</g)]
+    .map((match) => match[1]),
+  has5h: html.includes('5 小时'),
+  note: html.includes('暂无额度窗口数据，这里只统计用量'),
+});
+console.log(JSON.stringify(Object.fromEntries(
+  Object.entries(cases).map(([key, quotas]) => [key, summarize(renderQuotaRows(quotas))]),
+)));
+"""
+        )
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+
+        # 没有 5 小时窗口：不出现 5 小时行（也不出现「该订阅没有 5 小时额度」），周 / 月照常显示。
+        self.assertEqual(summary["weekAndMonthOnly"]["labels"], ["周", "月"])
+        self.assertFalse(summary["weekAndMonthOnly"]["has5h"])
+        self.assertEqual(summary["weekAndMonthOnly"]["absent"], [])
+        # 有 5 小时窗口：5 小时排在周之前，缺的月标「不适用」。
+        self.assertEqual(summary["fiveHoursAndWeek"]["labels"], ["5 小时", "周", "月"])
+        self.assertEqual(summary["fiveHoursAndWeek"]["absent"], ["月"])
+        # 周缺失同样标「不适用」。
+        self.assertEqual(summary["fiveHoursAndMonth"]["labels"], ["5 小时", "周", "月"])
+        self.assertEqual(summary["fiveHoursAndMonth"]["absent"], ["周"])
+        # 完全没有额度窗口：只给一行说明，不渲染任何周期行。
+        self.assertTrue(summary["noWindows"]["note"])
+        self.assertEqual(summary["noWindows"]["labels"], [])
 
     def test_accounts_without_quota_windows_stay_visible(self) -> None:
         """额度窗口缺失的账号也保留卡片，计数包含全部账号。"""
