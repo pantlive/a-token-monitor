@@ -386,7 +386,7 @@ endpoints; click it for details about the failing components.
 | Codex | App Server `account/rateLimits/read` | Open session JSONL + App Server state | Incremental session JSONL index |
 | Grok | Quota endpoint (including plan name) | Open session files, falling back to working-directory matching | unified logs |
 | Kimi Code | `GET {base}/usages` (including booster-wallet reconciliation) | Open `state.json` / `wire.jsonl` | wire logs |
-| Antigravity | Local `agy usage` command (one window per model group) | Not detected yet | Not collected yet |
+| Antigravity | Local `agy usage` command (one window per model group) | Not detected yet | Not collected yet (Gemini model prices are built in, see below) |
 | DeepSeek Harness | No local quota window | Open `session.lock` | projcache |
 | Command Code | `/alpha/whoami`, `/alpha/billing/*`, `/alpha/usage/summary` | Open session JSONL, falling back to a working-directory lookup | Session JSONL |
 | Claude Code | OAuth usage endpoint (5-hour / week / Design windows) | Open session JSONL (only the file header is read) | `message.usage` in session JSONL |
@@ -420,6 +420,14 @@ GLM (the `glm-5.3` family) and StepFun (`step-5-preview`); aggregator prefixes, 
 case and official snapshot suffixes all resolve to the same price. Claude Code amounts are
 converted from Anthropic's public API prices, and cache writes are estimated at 1.25× the
 input price.
+
+Gemini models used by Gemini CLI and Antigravity (Gemini 4, 3.8 / 3.6 / 3 Flash, 3.1 Pro and
+the Flash-Lite models) are estimated from the paid Standard tier on
+[Google's official API pricing page](https://ai.google.dev/gemini-api/docs/pricing) (checked
+2026-12-10), not subscription charges. 3.1 Pro costs more above 200K prompt tokens, and 3.8 /
+3.6 Flash switch to the announced new price from 2027-01-01 (UTC). Audio input rates and cache
+storage fees are not counted, and models with no listed price (such as Gemini 2.5 Pro) stay
+unpriced. Antigravity session usage is still not collected.
 
 ## Deployment and background service
 
