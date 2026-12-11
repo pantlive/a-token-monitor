@@ -272,9 +272,9 @@ All of these work on both `daemon` and `service install`.
 
 ## Dashboard details
 
-- **Accounts & quotas**: one card per account, always showing the `week / month`
-  rows (a missing period is marked “N/A”); the `5 hours` row appears only when the
-  subscription has that quota window. The card title is the subscription type (`product · plan`) while the account
+- **Accounts & quotas**: one card per account, showing only the quota windows the
+  subscription actually provides (`5 hours` / `week` / `month`, etc.); a period the
+  subscription does not have is not shown. The card title is the subscription type (`product · plan`) while the account
   ID and profile move to a secondary line. Codex plan names are read from the
   `chatgpt_plan_type` claim of `id_token` in the local `auth.json` (the token content
   itself is not parsed); Grok and Command Code use the plan names returned by their own

@@ -257,7 +257,7 @@ QUOTA_PERIOD_LABELS = {
     "month": "月",
     "other": "其它",
 }
-# 面板展示周期的白名单与顺序：周 / 月固定显示（缺的周期显示「不适用」），5 小时只在订阅有该窗口时显示。
+# 主要周期的规范顺序（5 小时 → 周 → 月）。面板不再按它固定占位：只展示上游实际返回了窗口的周期。
 QUOTA_DISPLAY_PERIODS = ("five_hours", "week", "month")
 _QUOTA_PERIOD_BY_MINUTES = (
     (6 * 60.0, "five_hours"),

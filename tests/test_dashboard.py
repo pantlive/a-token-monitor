@@ -4123,11 +4123,12 @@ class FaviconTests(unittest.TestCase):
         self.assertEqual(windows[2]["projection_status"], "unknown")
         self.assertIsNone(windows[2]["projected_exhausted_at"])
 
-    def test_quota_rows_are_fixed_and_show_three_states(self) -> None:
-        """周 / 月两行每个订阅都渲染，缺的标「不适用」；5 小时只在有该窗口时才出现。"""
+    def test_quota_rows_only_show_present_periods(self) -> None:
+        """只渲染上游实际返回的周期：不再有固定占位，三种状态（正常 / 待采集 / 无数据）仍保留。"""
 
         page = _DASHBOARD_HTML
-        self.assertIn("const QUOTA_FIXED_PERIODS = ['week', 'month'];", page)
+        # 固定周期常量已删除，缺的周期不占位、不标「不适用」。
+        self.assertNotIn("QUOTA_FIXED_PERIODS", page)
         self.assertIn("const QUOTA_PERIOD_ORDER = ['five_hours', 'day', 'week', 'month', 'other'];", page)
         self.assertIn("const renderQuotaRows = (quotas) => {", page)
         self.assertIn("const quotaForecastText = (window) => {", page)
@@ -4141,8 +4142,8 @@ class FaviconTests(unittest.TestCase):
             self.assertNotIn(stale, page)
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证额度行渲染")
-    def test_quota_rows_hide_five_hours_when_subscription_has_no_such_window(self) -> None:
-        """没有 5 小时窗口的订阅不显示 5 小时行；周 / 月缺失仍标「不适用」，有 5 小时时排在周之前。"""
+    def test_quota_rows_render_only_periods_the_subscription_has(self) -> None:
+        """只渲染订阅实际有的周期：缺的周期不占位、不标「不适用」；5 小时排在周之前。"""
 
         # 中文注释：直接截取产品代码里的 QUOTA_PERIOD_LABELS 到 renderQuotaRows 结束的位置，
         # 避免另写一份渲染逻辑作为测试。
@@ -4165,16 +4166,15 @@ const makeWindow = (period) => ({
   period, limit_id: 'acc', name: period, used_percent: 10, resets_at: 1, duration_label: period,
 });
 const cases = {
-  weekAndMonthOnly: [{product: 'codex', windows: [makeWindow('week'), makeWindow('month')]}],
+  onlyFiveHours: [{product: 'codex', windows: [makeWindow('five_hours')]}],
+  onlyMonth: [{product: 'codex', windows: [makeWindow('month')]}],
   fiveHoursAndWeek: [{product: 'codex', windows: [makeWindow('week'), makeWindow('five_hours')]}],
-  fiveHoursAndMonth: [{product: 'codex', windows: [makeWindow('five_hours'), makeWindow('month')]}],
   noWindows: [{product: 'codex', windows: []}],
 };
 const summarize = (html) => ({
   labels: [...html.matchAll(/quota-row-label">([^<]+)</g)].map((match) => match[1]),
-  absent: [...html.matchAll(/class="quota-row absent">\s*<span class="quota-row-label">([^<]+)</g)]
-    .map((match) => match[1]),
-  has5h: html.includes('5 小时'),
+  absentRows: html.includes('quota-row absent'),
+  naText: html.includes('不适用'),
   note: html.includes('暂无额度窗口数据，这里只统计用量'),
 });
 console.log(JSON.stringify(Object.fromEntries(
@@ -4191,16 +4191,17 @@ console.log(JSON.stringify(Object.fromEntries(
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
 
-        # 没有 5 小时窗口：不出现 5 小时行（也不出现「该订阅没有 5 小时额度」），周 / 月照常显示。
-        self.assertEqual(summary["weekAndMonthOnly"]["labels"], ["周", "月"])
-        self.assertFalse(summary["weekAndMonthOnly"]["has5h"])
-        self.assertEqual(summary["weekAndMonthOnly"]["absent"], [])
-        # 有 5 小时窗口：5 小时排在周之前，缺的月标「不适用」。
-        self.assertEqual(summary["fiveHoursAndWeek"]["labels"], ["5 小时", "周", "月"])
-        self.assertEqual(summary["fiveHoursAndWeek"]["absent"], ["月"])
-        # 周缺失同样标「不适用」。
-        self.assertEqual(summary["fiveHoursAndMonth"]["labels"], ["5 小时", "周", "月"])
-        self.assertEqual(summary["fiveHoursAndMonth"]["absent"], ["周"])
+        # 只有 5 小时窗口：只出现一行，不出现「不适用」占位行。
+        self.assertEqual(summary["onlyFiveHours"]["labels"], ["5 小时"])
+        self.assertFalse(summary["onlyFiveHours"]["absentRows"])
+        self.assertFalse(summary["onlyFiveHours"]["naText"])
+        # 只有月窗口：只有一行「月」。
+        self.assertEqual(summary["onlyMonth"]["labels"], ["月"])
+        self.assertFalse(summary["onlyMonth"]["absentRows"])
+        # 有 5 小时和周、没有月：恰好两行，5 小时在前、周在后，不出现「不适用」。
+        self.assertEqual(summary["fiveHoursAndWeek"]["labels"], ["5 小时", "周"])
+        self.assertFalse(summary["fiveHoursAndWeek"]["absentRows"])
+        self.assertFalse(summary["fiveHoursAndWeek"]["naText"])
         # 完全没有额度窗口：只给一行说明，不渲染任何周期行。
         self.assertTrue(summary["noWindows"]["note"])
         self.assertEqual(summary["noWindows"]["labels"], [])
