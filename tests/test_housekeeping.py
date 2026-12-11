@@ -610,6 +610,87 @@ class ArchiveAndCleanTests(unittest.TestCase):
         self.assertEqual(len(restored_files), 2)
         self.assertEqual({item.name for item in restored_files}, {first.name, second.name})
 
+    def test_archive_reports_saved_disk_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            _old_session(
+                home,
+                "20260601",
+                "aaaa7777-7777-4777-8777-777777777777",
+                _MIB,
+                100,
+            )
+            monitor = _monitor(root, home)
+
+            result = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            archive_size = Path(result["archive"]).stat().st_size
+            listed = monitor.restores()[0]
+
+            # 旧 manifest 没有节省量字段，要能按原始大小推算。
+            manifest_path = Path(result["manifest"])
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for key in ("archive_bytes", "deleted_bytes", "saved_bytes"):
+                self.assertEqual(manifest.pop(key), result[key])
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            legacy = monitor.restores()[0]
+
+            manifest_path.unlink()
+            bare = monitor.restores()[0]
+
+        self.assertEqual(result["bytes"], _MIB)
+        self.assertEqual(result["deleted_bytes"], _MIB)
+        self.assertEqual(result["archive_bytes"], archive_size)
+        self.assertEqual(result["saved_bytes"], _MIB - archive_size)
+        self.assertGreater(result["saved_bytes"], 0)
+        for entry in (listed, legacy):
+            self.assertEqual(entry["original_bytes"], _MIB)
+            self.assertEqual(entry["saved_bytes"], _MIB - archive_size)
+        self.assertIsNone(bare["original_bytes"])
+        self.assertIsNone(bare["saved_bytes"])
+
+    def test_archive_saved_bytes_ignores_files_that_were_not_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            removed = _old_session(
+                home,
+                "20260601",
+                "aaaa6666-6666-4666-8666-666666666666",
+                _MIB,
+                100,
+            )
+            kept = _old_session(
+                home,
+                "20260602",
+                "bbbb6666-6666-4666-8666-666666666666",
+                2 * _MIB,
+                100,
+            )
+            monitor = _monitor(root, home)
+            real_unlink = Path.unlink
+
+            def unlink(path: Path, *args: object, **kwargs: object) -> None:
+                if path.name == kept.name:
+                    raise PermissionError("denied")
+                real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", unlink):
+                result = monitor.archive(
+                    CleanupCriteria(older_than_days=30),
+                    confirm=True,
+                )
+            still_there = (removed.exists(), kept.exists())
+
+        self.assertEqual(still_there, (False, True))
+        self.assertEqual(len(result["failed"]), 1)
+        self.assertEqual(result["bytes"], 3 * _MIB)
+        self.assertEqual(result["deleted_bytes"], _MIB)
+        self.assertEqual(result["saved_bytes"], _MIB - result["archive_bytes"])
+
     def test_archive_skips_active_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

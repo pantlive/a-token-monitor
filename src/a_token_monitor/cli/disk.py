@@ -195,8 +195,12 @@ def _session_housekeeping(args: argparse.Namespace) -> int:
     if result["action"] == "archive":
         sys.stdout.write(
             f"已归档并删除 {result['deleted']} 个会话文件，"
-            f"释放 {format_bytes(result['bytes'])}；归档 {result['archive']}，"
-            f"manifest {result['manifest']}。\n"
+            f"原始 {format_bytes(result['bytes'])}，"
+            f"归档 {format_bytes(result['archive_bytes'])}，"
+            f"减少磁盘占用 {format_bytes(result['saved_bytes'])}。\n"
+        )
+        sys.stdout.write(
+            f"归档文件 {result['archive']}，manifest {result['manifest']}。\n"
         )
         sys.stdout.write(
             f"恢复：a-token-monitor sessions --restore {result['archive']}\n"
