@@ -2625,6 +2625,8 @@
     document.getElementById('quota-source').textContent = names.length ? `${names.length} 个账号` : '暂无账号';
     const accountCount = document.getElementById('account-section-count');
     if (accountCount) accountCount.textContent = names.length ? `${names.length} 个账号` : '暂无账号';
+    // 中文注释：CSS 按卡片数限制瀑布流列数。
+    container.dataset.count = String(names.length);
     if (names.length === 0) {
       container.innerHTML = '<div class="empty-state"><span class="empty-title">暂无账号</span><span class="empty-hint">还没有配置任何 agent 数据目录，可在设置页添加扫描目录。</span></div>';
       return;

@@ -47,25 +47,23 @@
     .section-block.is-collapsed { padding-bottom: 18px; }
     .section-block.is-collapsed .section-body { display: none; }
     .section-body { margin-top: 2px; }
-    /* 中文注释：同一行的卡片等高（默认 stretch），否则高度不一，页脚和行位置都会错开。
-       总览主栏约 1420px 时 minmax(340px) 会排出 4 列，卡片被压到下限后标题、
-       速度徽章和额度文案会挤出卡片。用「至少三分之一宽」把列数封顶为 3；
-       1～2 张卡片时 auto-fit 仍会拉满。 */
-    .account-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(340px, calc((100% - 30px) / 3))), 1fr)); gap: 15px; }
-    .account-block { display: flex; flex-direction: column; min-width: 0; padding: 20px 21px 21px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-raised); }
-    /* 中文注释：紧跟在额度行之后的那段小标题（活动会话）吃掉剩余空间，
-       卡片等高时页脚自然贴底对齐；注意不能用 :nth-of-type，它按 div 序号算。 */
-    .account-block .quota-rows-block + .account-subtitle { margin-top: auto; }
-    /* 中文注释：表头锁最小高度，放下两行账号 meta、一行标题和三行侧栏，
-       有无速度徽章的卡片「额度窗口」小标题才能对齐。 */
-    .account-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; min-height: 102px; padding-bottom: 17px; border-bottom: 1px solid var(--line-soft); }
+    /* 中文注释：账号卡片按瀑布流排列，高度由各自内容决定。用 grid 时同一行会被
+       最高的卡片撑齐，短卡片下面留大片空白。浏览器还不支持 grid masonry，
+       这里用 CSS 多列，因此顺序是先排满一列再排下一列。
+       column-width 保证每列不低于 340px，column-count 把列数封顶为 3（列太多时
+       标题、速度徽章和额度文案会挤出卡片）；只有 1～2 张卡片时按张数限列、铺满宽度。 */
+    .account-list { display: block; column-width: 340px; column-count: 3; column-gap: 15px; }
+    .account-list[data-count="1"] { column-count: 1; }
+    .account-list[data-count="2"] { column-count: 2; }
+    .account-list > .empty-state { column-span: all; }
+    .account-block { display: flex; flex-direction: column; break-inside: avoid; min-width: 0; margin-bottom: 15px; padding: 20px 21px 21px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-raised); }
+    .account-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding-bottom: 17px; border-bottom: 1px solid var(--line-soft); }
     .account-identity { display: flex; align-items: center; gap: 12px; min-width: 0; }
     .account-avatar { display: grid; width: 38px; height: 38px; flex: 0 0 auto; place-items: center; border: 1px solid var(--violet-border); border-radius: 10px; color: var(--violet-text-accent); background: var(--violet-soft); font-size: calc(13px * var(--font-scale, 1)); font-weight: 750; }
     .account-label { color: var(--cyan); font-size: calc(10px * var(--font-scale, 1)); font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }
     .account-title { margin: 2px 0 3px; font-size: calc(17px * var(--font-scale, 1)); letter-spacing: -.02em; overflow-wrap: anywhere; }
-    /* 中文注释：账号 ID 长短会让 meta 折成 1 行或 2 行，这里固定成两行高度，
-       heading 高度才不会跟着变、三行额度窗口才能跨卡片对齐。 */
-    .account-meta { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 3.1em; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); line-height: 1.5; overflow-wrap: anywhere; }
+    /* 中文注释：账号 ID、Profile 和来源可能很长，meta 最多显示两行。 */
+    .account-meta { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); line-height: 1.5; overflow-wrap: anywhere; }
     .account-side { display: grid; flex: 0 0 auto; grid-template-rows: 25px 16px 16px; justify-items: end; gap: 7px; min-width: 0; max-width: 46%; text-align: right; white-space: nowrap; }
     .account-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; min-width: 0; height: 25px; justify-self: stretch; }
     .account-refresh { display: inline-grid; width: 25px; height: 25px; flex: 0 0 auto; padding: 0; place-items: center; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); background: var(--panel); cursor: pointer; transition: border-color .15s ease, color .15s ease, background .15s ease; }
@@ -79,7 +77,7 @@
     .account-activity { justify-self: stretch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: calc(11px * var(--font-scale, 1)); line-height: 16px; }
     .account-block .account-subtitle:first-of-type { margin-top: 17px; }
     /* 中文注释：额度行固定三列（周期 / 进度条 / 百分比）加三行（进度、重置、角标），
-       缺的周期也占位，所以不同订阅的卡片同构、同名行对齐。 */
+       缺的周期也占位，所以不同订阅的卡片内部结构一致。 */
     .quota-row {
       /* 三行布局：第一行周期 / 进度条 / 百分比，第二行重置时间与时长，
          第三行今日角标、另有 N 条和速度预测。长文案截断，避免把下面的行顶歪。 */
