@@ -228,7 +228,7 @@ console.log(JSON.stringify({
             + renderer
             + """
 const assert = require('node:assert/strict');
-const card = {innerHTML: '', querySelectorAll: () => []};
+const card = {innerHTML: '', dataset: {}, querySelectorAll: () => []};
 const document = {getElementById: (id) => id === 'account-list' ? card : {}};
 const accountProfileLabel = (value) => value;
 const accountProductLabel = () => 'Claude Code';
@@ -259,6 +259,11 @@ assert.equal(quotaStaleBadge([{observed_at: 1700, metadata: {stale: '1'}}], 1600
   .includes('0 分钟前'), true);
 renderAccounts({accounts: [{name: 'example'}], quotas: [{account: 'example', metadata: {}}]});
 assert.ok(!card.innerHTML.includes('分钟前'));
+assert.equal(card.dataset.count, '1');
+renderAccounts({accounts: [{name: 'a'}, {name: 'b'}], quotas: [{account: 'c', metadata: {}}]});
+assert.equal(card.dataset.count, '3');
+renderAccounts({accounts: [], quotas: []});
+assert.equal(card.dataset.count, '0');
 """
         )
         for language in ("zh", "en"):
@@ -3130,13 +3135,11 @@ class StylesheetIntegrityTests(unittest.TestCase):
                 self.assertIsNotNone(style)
                 self.assertIn(rule, style.group(1))
 
-    def test_account_cards_stay_aligned(self) -> None:
-        """跨卡片对齐的前提：卡片等高、表头等高、额度行固定列、宽屏最多 3 列。
+    def test_account_cards_use_masonry_columns(self) -> None:
+        """账号卡片按内容高度瀑布流排列；卡片内部结构保持固定。
 
-        实测过的坑：`.account-list` 用 align-items:start 时卡片按内容高度收缩
-        （533px vs 485px）；账号 ID 长短让 meta 折成 1/2 行、表头高度 102/83px；
-        百分比列用 auto 时进度条一行一个长度（259 / 274 / 294 / 314px）；
-        总览主栏约 1420px 时 minmax(340px) 会排出 4 列，标题和速度徽章被挤出卡片。
+        实测过的坑：百分比列用 auto 时进度条一行一个长度（259 / 274 / 294 / 314px）；
+        总览主栏约 1420px 时排出 4 列，标题和速度徽章被挤出卡片。
         """
 
         css = _BASE_CSS + _DASHBOARD_CSS
@@ -3144,20 +3147,33 @@ class StylesheetIntegrityTests(unittest.TestCase):
         def rules(selector: str) -> list[str]:
             return re.findall(rf"\n    {re.escape(selector)} \{{([^}}]*)\}}", css)
 
-        list_rules = rules(".account-list")
-        self.assertTrue(list_rules)
-        self.assertTrue(all("align-items: start" not in rule for rule in list_rules))
-        # 总览主栏约 1420px 宽；封顶 3 列，避免 auto-fit + 340px 排出 4 列把卡片压爆。
-        self.assertTrue(
-            any(
-                "minmax(min(100%, max(340px, calc((100% - 30px) / 3)))" in rule
-                for rule in list_rules
-            ),
-            list_rules,
-        )
-        self.assertTrue(
-            all("minmax(340px, 1fr)" not in rule for rule in list_rules),
-            list_rules,
+        # base.css 里还有同名规则，层叠后生效的是 dashboard.css 这一条。
+        list_rule = rules(".account-list")[-1]
+        for declaration in (
+            "display: block;",
+            "column-width: 340px;",
+            "column-count: 3;",
+            "column-gap: 15px;",
+        ):
+            self.assertIn(declaration, list_rule)
+        for count in (1, 2):
+            self.assertIn(
+                f'.account-list[data-count="{count}"] {{ column-count: {count}; }}',
+                css,
+            )
+        self.assertIn(".account-list > .empty-state { column-span: all; }", css)
+        block_rules = rules(".account-block")
+        for declaration in ("break-inside: avoid", "min-width: 0"):
+            self.assertTrue(
+                any(declaration in rule for rule in block_rules), block_rules
+            )
+        self.assertNotIn("margin-top: auto; }", "".join(
+            re.findall(r"\.account-block [^{}]*\{[^}]*\}", css)
+        ))
+        self.assertNotIn("min-height: 102px", css)
+        self.assertIn(
+            ".account-list, .account-list[data-count] { column-count: 1; }",
+            _RESPONSIVE_CSS,
         )
         row_rules = rules(".quota-row")
         self.assertTrue(row_rules)
@@ -3166,26 +3182,9 @@ class StylesheetIntegrityTests(unittest.TestCase):
             row_rules,
         )
         meta_rules = rules(".account-meta")
-        self.assertTrue(meta_rules)
         self.assertTrue(
-            any(
-                "min-height: 3.1em" in rule and "-webkit-line-clamp: 2" in rule
-                for rule in meta_rules
-            ),
+            any("-webkit-line-clamp: 2" in rule for rule in meta_rules),
             meta_rules,
-        )
-        self.assertIn(
-            ".account-block .quota-rows-block + .account-subtitle { margin-top: auto; }",
-            css,
-        )
-        block_rules = rules(".account-block")
-        self.assertTrue(
-            any("min-width: 0" in rule for rule in block_rules),
-            block_rules,
-        )
-        self.assertIn(
-            ".account-list { grid-template-columns: minmax(0, 1fr); }",
-            _RESPONSIVE_CSS,
         )
         side_rules = rules(".account-side")
         self.assertTrue(side_rules)
@@ -7853,7 +7852,7 @@ class BankedResetDashboardTests(unittest.TestCase):
             + card_renderer
             + """
 const assert = require('node:assert/strict');
-const card = {innerHTML: '', querySelectorAll: () => []};
+const card = {innerHTML: '', dataset: {}, querySelectorAll: () => []};
 const dialog = {dataset: {}};
 const dialogBody = {innerHTML: ''};
 const dialogTitle = {textContent: ''};
@@ -8010,7 +8009,7 @@ console.log('ok');
             + card_renderer
             + """
 const assert = require('node:assert/strict');
-const card = {innerHTML: '', querySelectorAll: () => []};
+const card = {innerHTML: '', dataset: {}, querySelectorAll: () => []};
 const document = {
   getElementById: (id) => ({
     'account-list': card,

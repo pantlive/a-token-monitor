@@ -41,7 +41,7 @@
       .kpi-value { font-size: calc(24px * var(--font-scale, 1)); }
       .section-block { padding: 16px; }
       .panel-heading { align-items: flex-start; flex-direction: column; gap: 9px; }
-      .account-list { grid-template-columns: minmax(0, 1fr); }
+      .account-list, .account-list[data-count] { column-count: 1; }
       .account-heading { flex-direction: column; }
       .account-side { justify-items: start; text-align: left; }
       .usage-summary,
