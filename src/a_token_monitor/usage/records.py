@@ -303,8 +303,13 @@ class SessionUsage:
     def reminder(
         self,
         thresholds: SessionSwitchThresholds,
+        *,
+        label: str | None = None,
     ) -> dict[str, Any] | None:
-        """轮数或上下文超过阈值时返回切换新会话的提醒。"""
+        """轮数或上下文超过阈值时返回切换新会话的提醒。
+
+        ``label`` 是给人看的会话名（项目或工作目录路径）；拿不到时退回会话 ID。
+        """
 
         reasons: list[str] = []
         if self.turns >= thresholds.turn_warn:
@@ -315,20 +320,21 @@ class SessionUsage:
             )
         if not reasons:
             return None
-        label = self.session_id
+        name = (label or "").strip() or self.session_id
         model = self.model or "未知模型"
         return {
             "level": "warn",
             "kind": "session",
-            "title": f"会话 {label} 建议切换新会话",
+            "title": f"会话 {name} 建议切换新会话",
             "detail": (
                 f"{model} · {'；'.join(reasons)}。超长会话每一轮都按全量上下文"
                 "重新计费；任务做到阶段收尾后让模型总结要点，再开新会话更省 token。"
             ),
             "message": (
-                f"会话 {label}（{model}）{'；'.join(reasons)}，建议收尾并开启新会话"
+                f"会话 {name}（{model}）{'；'.join(reasons)}，建议收尾并开启新会话"
             ),
-            "session_id": label,
+            "session_id": self.session_id,
+            "label": name,
             "path": self.path,
             "turns": self.turns,
             "context_tokens": self.context_tokens,
