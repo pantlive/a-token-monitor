@@ -2604,7 +2604,12 @@
       const accountSessions = sessions.filter((session) => (session.account || 'codex') === name);
       const accountCounts = account.counts || {};
       const profiles = (account.profiles || []).map(accountProfileLabel).filter((profile) => profile).join(' · ');
-      const accountId = account.account_id || name;
+      // 中文注释：展示值与额度对比页 _prepare_accounts 同序：展示名优先，原始 account_id 只放 title。
+      // 否则 Claude/Grok/Command Code 会在这里显示哈希，额度对比页却显示邮箱。
+      const accountDisplay = account.display_name || account.name || name || account.account_id || '';
+      const accountIdTitle = account.account_id && account.account_id !== accountDisplay
+        ? ` title="${escapeHtml(account.account_id)}"`
+        : '';
       const product = accountProductLabel(account);
       const plans = distinctSorted(accountQuotas.map((quota) => planLabel(quota.plan_type)).concat([planLabel(account.plan_type)]));
       const subscription = plans.length ? `${product} · ${plans.join(' / ')}` : product;
@@ -2660,7 +2665,7 @@
       const resetSection = `<div class="account-subtitle"><span>重置卡</span><span class="account-subtitle-actions"><span class="muted"${resetCountTitle ? ` title="${escapeHtml(resetCountTitle)}"` : ''}>${escapeHtml(resetCountLabel)}</span><button class="btn mini" type="button" data-banked-reset-open data-product="${escapeHtml(resetProduct)}" data-account-key="${escapeHtml(resetAccountKey)}"${resetsWritable ? '' : ' disabled'} title="${escapeHtml(resetManageTitle)}">管理重置卡</button></span></div>`;
       return `<article class="account-block">
         <div class="account-heading">
-          <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono">${escapeHtml(accountId)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}${bankedResetMeta}</div></div></div>
+          <div class="account-identity"><div class="account-avatar" aria-hidden="true" title="${escapeHtml(subscription)}">${escapeHtml(subscriptionInitials(subscription))}</div><div><div class="account-label">订阅</div><h3 class="account-title">${escapeHtml(subscription)}</h3><div class="account-meta">Account ID：<span class="mono"${accountIdTitle}>${escapeHtml(accountDisplay)}</span>${profiles ? ` · Profile：${escapeHtml(profiles)}` : ''}${accountSource ? ` · 来源：${escapeHtml(accountSource)}` : ''}${bankedResetMeta}</div></div></div>
           <div class="account-side">
             <div class="account-actions">${speedBadge(account.speed)}${accountRefreshButton()}</div>
             <span class="account-speed-note" title="${escapeHtml(speedNoteText)}">${escapeHtml(speedNoteText)}</span>

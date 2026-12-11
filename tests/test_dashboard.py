@@ -4279,7 +4279,8 @@ class FaviconTests(unittest.TestCase):
         page = _DASHBOARD_HTML
         self.assertIn('<div class="account-label">订阅</div>', page)
         self.assertIn('<h3 class="account-title">${escapeHtml(subscription)}</h3>', page)
-        self.assertIn('Account ID：<span class="mono">', page)
+        # 原始 ID 可能通过 title 属性挂在 span 上，这里只断言 span 的前缀。
+        self.assertIn('Account ID：<span class="mono"', page)
         self.assertNotIn('<div class="account-label">Account ID</div>', page)
         # 订阅类型来自额度快照或账号元数据，并做展示名归一化。
         self.assertIn("const PLAN_NAMES = {", page)
@@ -7807,6 +7808,94 @@ console.log('ok');
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), "ok")
+
+    def test_account_card_id_matches_quota_compare_display(self) -> None:
+        """总览账号卡片的 Account ID 行与额度对比页同序取值：展示名优先，原始 ID 只放 title。"""
+
+        page = _DASHBOARD_HTML
+        # 旧写法优先显示 provider 原始 ID（Claude/Grok/Command Code 会显示哈希）。
+        self.assertNotIn("account.account_id || name", page)
+        self.assertIn(
+            "const accountDisplay = account.display_name || account.name || name",
+            page,
+        )
+        self.assertIn(
+            'Account ID：<span class="mono"${accountIdTitle}>${escapeHtml(accountDisplay)}</span>',
+            page,
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证账号卡片的 Account ID 渲染")
+    def test_account_card_shows_display_name_and_keeps_raw_id_in_title(self) -> None:
+        """真正跑一遍渲染：Claude 显示邮箱、哈希只进 title；Codex 与无 name 账号保持原样。"""
+
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const escapeHtml =") : _DASHBOARD_HTML.index(
+                "  const formatRelativeTime ="
+            )
+        ]
+        card_renderer = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaStaleBadge =") : _DASHBOARD_HTML.index(
+                "  // 运行健康徽标"
+            )
+        ]
+        script = (
+            helpers
+            + card_renderer
+            + """
+const assert = require('node:assert/strict');
+const card = {innerHTML: '', querySelectorAll: () => []};
+const document = {
+  getElementById: (id) => ({
+    'account-list': card,
+    'quota-source': {textContent: ''},
+    'account-section-count': {textContent: ''}
+  })[id] || null
+};
+const accountProfileLabel = (value) => value;
+const accountProductLabel = () => 'Claude Code';
+const planLabel = (value) => value || '';
+const distinctSorted = (values) => [...new Set(values.filter(Boolean))].sort();
+const subscriptionInitials = () => 'CC';
+const speedBadge = () => '';
+const speedNote = () => '';
+const renderQuotaRows = () => '';
+const renderSessionTable = () => '';
+const state = {banked_resets_writable: true, quotas: [], sessions: [], accounts: []};
+
+// 1) Claude：卡片正文显示邮箱，原始哈希只出现在 title 里。
+state.accounts = [{
+  name: 'user@example.com', account_id: 'abc123hash', product: 'claude', profiles: [], counts: {}
+}];
+renderAccounts(state);
+assert.ok(
+  card.innerHTML.includes('Account ID：<span class="mono" title="abc123hash">user@example.com</span>'),
+  'Claude 账号应显示邮箱，哈希放进 title'
+);
+assert.equal(card.innerHTML.split('abc123hash').length - 1, 1, '哈希只能出现一次，即 title 里');
+
+// 2) Codex：name 就等于 account_id，显示不变，且不重复放 title。
+state.accounts = [{
+  name: 'codex-id-1', account_id: 'codex-id-1', product: 'codex', profiles: [], counts: {}
+}];
+renderAccounts(state);
+assert.ok(card.innerHTML.includes('Account ID：<span class="mono">codex-id-1</span>'), 'Codex 显示保持不变');
+assert.ok(!card.innerHTML.includes('title="codex-id-1"'), '展示值与 account_id 相同时不放 title');
+
+// 3) 只有 account_id、没有 name：回退显示 account_id。
+state.accounts = [{account_id: 'only-id-42', product: 'codex', profiles: [], counts: {}}];
+renderAccounts(state);
+assert.ok(card.innerHTML.includes('Account ID：<span class="mono">only-id-42</span>'), '无 name 时回退显示 account_id');
+console.log('ok');
+"""
+        )
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ok")
 
 
 class TimezoneDashboardTests(unittest.TestCase):
