@@ -1006,7 +1006,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _subscription_accounts(self) -> list[dict[str, object]]:
-        """从当前面板状态抽出三家订阅账号，供月费表单使用。"""
+        """从当前面板状态抽出支持额度对比的订阅账号，供月费表单使用。"""
 
         ctx = self.context
         try:
@@ -1125,7 +1125,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status=200, payload={"ok": True, **payload})
 
     def _reset_accounts(self) -> list[dict[str, object]]:
-        """从当前面板状态抽出全部账号，供重置卡表单使用（不限于三家订阅产品）。"""
+        """从当前面板状态抽出全部账号，供重置卡表单使用。"""
 
         ctx = self.context
         try:

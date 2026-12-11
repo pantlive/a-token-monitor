@@ -249,7 +249,7 @@ class MultiSessionMonitor:
         self._stop_event = threading.Event()
         self._started = False
         # 中文注释：单账号 run() 会打开采样；测试和多账号子监控默认关闭，
-        # 避免 start() 去打 Claude / Grok 的额度接口。
+        # 避免 start() 后台请求其他产品的额度接口。
         self.cycle_store = cycle_store
         self.usage_index_path = usage_index_path
         self.enable_quota_sampler = enable_quota_sampler
@@ -1192,7 +1192,7 @@ class MultiSessionMonitor:
         return resolve_provider_homes(None, auto_detect=True)
 
     def _start_quota_sampler(self) -> None:
-        """本进程负责 Claude / Grok 的后台采样时才启动线程。"""
+        """本进程负责其他产品的额度采样时才启动后台线程。"""
 
         if self._quota_sampler is not None and self._quota_sampler.is_running:
             return

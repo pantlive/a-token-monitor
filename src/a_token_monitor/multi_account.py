@@ -774,7 +774,7 @@ class MultiAccountMonitor:
         )
 
     def _ensure_quota_sampling(self) -> None:
-        """面板没打开时也要持续记下 Claude / Grok / Codex 的额度周期。"""
+        """面板关闭时也持续记录支持额度对比的产品周期。"""
 
         if self._quota_cycle_store is None:
             try:
