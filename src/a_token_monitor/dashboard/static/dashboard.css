@@ -228,6 +228,15 @@
     .trend-bar:hover { opacity: 1; }
     .trend-bar.today { background: var(--cyan); opacity: 1; }
     .trend-bar.empty { background: var(--line-soft); opacity: .6; }
+    /* 中文注释：柱状图横轴。与 .trend-chart 相同的 flex 布局和 2px 间距，
+       让刻度格与柱子一一对应；文字留在格子左边缘，末格（trend-axis-end）靠右。 */
+    .trend-axis { display: flex; gap: 2px; margin-top: 4px; color: var(--muted); font-size: calc(10px * var(--font-scale, 1)); line-height: 1; }
+    .trend-axis span { flex: 1 1 0; min-width: 0; white-space: nowrap; }
+    .trend-axis .trend-axis-end { text-align: right; }
+    /* 中文注释：活跃时段卡片在 insights-grid 里会被拉到与同行卡片等高，
+       纵向 flex 让图表撑满剩余高度，避免柱子下方留大片空白。 */
+    .usage-trend.hours-panel { display: flex; flex-direction: column; }
+    .usage-trend.hours-panel .trend-chart { flex: 1; min-height: 72px; }
     .budget-bar { margin: 8px 0 0; }
     .top-project { padding: 7px 0; border-top: 1px solid var(--line-soft); }
     .top-project:first-of-type { border-top: 0; }

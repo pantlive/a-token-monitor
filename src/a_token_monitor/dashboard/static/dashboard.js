@@ -888,6 +888,18 @@
       <div class="heatmap-legend" aria-hidden="true"><span>少</span>${legend}<span>多</span></div>
     </div>`;
   };
+  // 中文注释：柱状图本身没有刻度，这里生成与 .trend-chart 对齐的横轴
+  // （同样的 flex 布局和 2px 间距，每个刻度格与柱子一一对应），
+  // marks 指定在哪些格子显示文字；末尾标记（如「24」）靠右对齐。
+  const trendAxisHtml = (count, marks) => {
+    const cells = [];
+    for (let index = 0; index < count; index += 1) {
+      const mark = marks[index];
+      const classes = mark && mark.side === 'end' ? ' class="trend-axis-end"' : '';
+      cells.push(`<span${classes}>${mark ? escapeHtml(mark.text) : ''}</span>`);
+    }
+    return `<div class="trend-axis">${cells.join('')}</div>`;
+  };
   const renderTrend = (daily) => {
     if (!Array.isArray(daily) || !daily.length) return '';
     const costs = daily.map((day) => Number(day && day.estimated_cost_usd) || 0);
@@ -904,7 +916,15 @@
       const title = `${day.date} · ${formatUsdCompact(day.estimated_cost_usd)} · ${formatNumber(day.total_tokens)} tokens${unpriced}`;
       return `<div class="${classes.join(' ')}" style="height:${height}%" title="${escapeHtml(title)}"></div>`;
     }).join('');
-    return `<div class="usage-trend"><div class="usage-trend-head"><span>近 ${daily.length} 天 API 等价金额趋势</span><span class="muted">合计 ${escapeHtml(formatUsdCompact(total))}</span></div><div class="trend-chart">${bars}</div></div>`;
+    // 中文注释：日期轴只标首日、中间一日和末日，避免拥挤；date 是 YYYY-MM-DD。
+    const dayMarks = {};
+    const middleIndex = Math.floor((daily.length - 1) / 2);
+    [0, middleIndex, daily.length - 1].forEach((index) => {
+      dayMarks[index] = { text: String(daily[index].date || '').slice(5) };
+    });
+    dayMarks[daily.length - 1].side = 'end';
+    const dayAxis = trendAxisHtml(daily.length, dayMarks);
+    return `<div class="usage-trend"><div class="usage-trend-head"><span>近 ${daily.length} 天 API 等价金额趋势</span><span class="muted">合计 ${escapeHtml(formatUsdCompact(total))}</span></div><div class="trend-chart">${bars}</div>${dayAxis}</div>`;
   };
   // Kimi booster 钱包返回的是真实扣费（分），与本地按公开 API 价的估算并排展示。
   const renderKimiReconciliation = (periods) => {
@@ -1276,13 +1296,24 @@
       : '';
     const hours = Array.isArray(insights.hour_histogram) ? insights.hour_histogram : [];
     const maxHour = hours.reduce((max, item) => Math.max(max, Number(item.total_tokens || 0)), 0);
+    // 中文注释：小时刻度用两位数字（如 08:00–09:00），纯数字文案不需要进 i18n 目录。
+    const hourLabel = (hour) => `${String(hour).padStart(2, '0')}:00`;
     const hourBars = hours.map((item) => {
       const tokens = Number(item.total_tokens || 0);
       const height = maxHour > 0 ? Math.max(3, Math.round(tokens / maxHour * 100)) : 3;
       const classes = tokens > 0 ? 'trend-bar' : 'trend-bar empty';
-      return `<div class="${classes}" style="height:${height}%" title="${escapeHtml(`${item.hour}:00 · ${formatNumber(tokens)} tokens`)}"></div>`;
+      const hour = Number(item.hour || 0);
+      const title = `${hourLabel(hour)}–${hourLabel(hour + 1)} · ${formatNumber(tokens)} tokens`;
+      return `<div class="${classes}" style="height:${height}%" title="${escapeHtml(title)}"></div>`;
     }).join('');
-    const hoursPanel = `<div class="usage-trend"><div class="usage-trend-head"><span>活跃时段</span><span class="muted">按 token 加权 · 24 小时</span></div><div class="trend-chart">${hourBars}</div></div>`;
+    // 中文注释：横轴 24 格与柱子一一对应，只在 0/6/12/18 标数字，末格标 24。
+    const hourMarks = {};
+    [0, 6, 12, 18].forEach((hour) => {
+      hourMarks[hour] = { text: String(hour) };
+    });
+    hourMarks[23] = { text: '24', side: 'end' };
+    const hourAxis = hours.length ? trendAxisHtml(24, hourMarks) : '';
+    const hoursPanel = `<div class="usage-trend hours-panel"><div class="usage-trend-head"><span>活跃时段</span><span class="muted">按 token 加权 · 24 小时</span></div><div class="trend-chart">${hourBars}</div>${hourAxis}</div>`;
     const statRow = (label, valueText, width, hint, title) => `<div class="top-project"><div class="top-project-row"><span class="top-project-label"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(label)}${hint ? `<span class="muted"> · ${escapeHtml(hint)}</span>` : ''}</span><span class="top-project-value">${escapeHtml(valueText)}</span></div><div class="bar"><span style="width:${width}%"></span></div></div>`;
     const models = Array.isArray(insights.models) ? insights.models : [];
     const maxModelCost = models.reduce((max, item) => Math.max(max, Number(item.estimated_cost_usd || 0)), 0);
