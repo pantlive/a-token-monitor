@@ -508,6 +508,58 @@ class UsageAggregatorTests(unittest.TestCase):
         self.assertIsNotNone(_lookup_pricing("openai/gpt-6.2-sol"))
         self.assertIsNotNone(_lookup_pricing("GPT-6.2-SOL"))
 
+    def test_applies_gpt_6_3_api_pricing(self) -> None:
+        """GPT-6.3 Astra 要能算出 API 等价金额，并且不串到其他 GPT-6 型号的价格。"""
+
+        small = TokenUsage(
+            input_tokens=100_000,
+            cached_input_tokens=20_000,
+            output_tokens=5_000,
+            total_tokens=105_000,
+        )
+        # 官方单价（每百万 token）：$8 / $0.4 / $40，与 gpt-6.2-astra 同价。
+        # astra：uncached 80k×8 + cached 20k×0.4 + output 5k×40 = 0.64+0.008+0.2
+        self.assertAlmostEqual(
+            _estimate_usage(small, "gpt-6.3-astra")["estimated_cost_usd"],
+            0.848,
+        )
+        self.assertTrue(
+            _estimate_usage(small, "gpt-6.3-astra")["api_pricing_known"],
+        )
+        # 防串价：不能落到 gpt-6-astra（1.07）或 gpt-6.2-sol（0.212）的价格上。
+        self.assertNotAlmostEqual(
+            _estimate_usage(small, "gpt-6.3-astra")["estimated_cost_usd"],
+            1.07,
+        )
+        self.assertNotAlmostEqual(
+            _estimate_usage(small, "gpt-6.3-astra")["estimated_cost_usd"],
+            0.212,
+        )
+        # 长上下文规则沿用 GPT-6 系列（>272K），官方价格页未列出，未经确认。
+        long_usage = TokenUsage(
+            input_tokens=300_000,
+            cached_input_tokens=20_000,
+            output_tokens=5_000,
+            total_tokens=305_000,
+        )
+        # astra：280k×8×2 + 20k×0.4×2 + 5k×40×1.5 = 4.48+0.016+0.3
+        self.assertAlmostEqual(
+            _estimate_usage(long_usage, "gpt-6.3-astra")["estimated_cost_usd"],
+            4.796,
+        )
+        # 快照后缀、聚合商前缀、大小写与 healthcare 配置都要命中同一份价格。
+        astra = _lookup_pricing("gpt-6.3-astra")
+        self.assertIsNotNone(astra)
+        for variant in (
+            "gpt-6.3-astra-2026-12-01",
+            "openai/gpt-6.3-astra",
+            "GPT-6.3-ASTRA",
+            "gpt-6.3-astra-healthcare",
+        ):
+            self.assertEqual(_lookup_pricing(variant), astra, variant)
+        # 裸 ID 不做映射，防止以后误加。
+        self.assertIsNone(_lookup_pricing("gpt-6.3"))
+
     def test_applies_glm_and_step_api_pricing(self) -> None:
         """GLM-5.3 系列与阶跃 Step-5-Preview 也要能算出 API 等价金额。"""
 

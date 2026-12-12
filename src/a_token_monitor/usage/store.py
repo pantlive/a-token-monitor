@@ -85,7 +85,8 @@ def _sql_price_period(model: object, timestamp: object) -> int:
 # 2：Claude 改按官方规则（4.6+ 不分档、Haiku 5.5 超过 100K ×5、Sonnet 4/4.5 超过 200K）。
 # 3：新增 gpt-5.3-codex / codex-auto-review 单价，并按用量发生时间取价。
 # 4：新增 Gemini 单价（3.1 Pro 超过 200K 加价）。
-_LONG_CONTEXT_RULES_VERSION = 4
+# 5：新增 GPT-6.3 Astra 单价（>272K 加价）。
+_LONG_CONTEXT_RULES_VERSION = 5
 
 class _UsageIndexStore:
     """把已解析的偏移和 token 增量保存到轻量 SQLite 索引。"""

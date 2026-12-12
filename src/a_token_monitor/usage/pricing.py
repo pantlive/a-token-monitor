@@ -154,6 +154,16 @@ _MODEL_PRICING: dict[str, ModelPricing] = {
         output_usd=40,
         long_context_threshold=272_000,
     ),
+    # 官方单价：$8 / $0.4 / $40（2026-12-11 查阅官方价格页），与 gpt-6.2-astra 同价；
+    # gpt-6.3-astra-healthcare 同价，靠 _pricing_key 的前缀匹配命中本条。
+    # 长上下文规则沿用 GPT-6 系列（>272K），官方价格页未列出，未经确认。
+    # Fast（2x）、Batch、background 折扣和区域/FedRAMP 加价均未计入。
+    "gpt-6.3-astra": ModelPricing(
+        input_usd=8,
+        cached_input_usd=0.4,
+        output_usd=40,
+        long_context_threshold=272_000,
+    ),
     # 官方文档：$0.1 / $0.01 / $0.5，长上下文加价规则同上。
     "gpt-6-luna": ModelPricing(
         input_usd=0.1,
