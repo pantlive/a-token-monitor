@@ -1887,6 +1887,56 @@ class ClaudeQuotaTest(unittest.TestCase):
             str(int(nearest) if nearest == int(nearest) else nearest),
         )
 
+    def test_parse_claude_reset_credits_writes_active_batches(self) -> None:
+        """只写生效中且剩余张数大于 0 的批次；空 starts_at 记成 null。"""
+
+        now = datetime(2026, 6, 15, tzinfo=timezone.utc).timestamp()
+        metadata = claude_module._parse_claude_reset_credits(
+            {
+                "cedar_ember": {
+                    "grants": [
+                        {
+                            "resets_left": 3,
+                            "starts_at": "",
+                            "ends_at": "2026-12-20T00:00:00Z",
+                        },
+                        {
+                            "resets_left": 2,
+                            "starts_at": "2026-01-01T00:00:00Z",
+                            "ends_at": "2026-12-01T00:00:00Z",
+                        },
+                        {
+                            "resets_left": 0,
+                            "starts_at": "2026-01-01T00:00:00Z",
+                            "ends_at": "2026-11-01T00:00:00Z",
+                        },
+                        {
+                            "resets_left": 9,
+                            "starts_at": "2026-01-01T00:00:00Z",
+                            "ends_at": "2026-06-01T00:00:00Z",
+                        },
+                    ]
+                }
+            },
+            now,
+        )
+        batches = json.loads(metadata["reset_credits_batches"])
+        self.assertEqual(
+            batches,
+            [
+                {
+                    "count": 2,
+                    "starts_at": int(claude_module._timestamp("2026-01-01T00:00:00Z")),
+                    "ends_at": int(claude_module._timestamp("2026-12-01T00:00:00Z")),
+                },
+                {
+                    "count": 3,
+                    "starts_at": None,
+                    "ends_at": int(claude_module._timestamp("2026-12-20T00:00:00Z")),
+                },
+            ],
+        )
+
     def test_parse_claude_reset_credits_skips_expired_and_future_grants(self) -> None:
         """已过期和还没开始的批次不计入张数。"""
 

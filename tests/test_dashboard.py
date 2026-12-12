@@ -8047,6 +8047,48 @@ class BankedResetDashboardTests(unittest.TestCase):
                 finally:
                     server.close()
 
+    def test_auto_banked_resets_batches_format_and_invalid_json(self) -> None:
+        """batches 按当前时区格式化到分钟；非法 JSON 或格式不对时为空列表。"""
+
+        def build(raw: str | None) -> dict[str, object]:
+            metadata = {"reset_credits_available": "2"}
+            if raw is not None:
+                metadata["reset_credits_batches"] = raw
+            result = _auto_banked_resets({"quota": {"metadata": metadata}}, "codex")
+            assert result is not None
+            return result
+
+        good = build(
+            json.dumps(
+                [
+                    {"count": 2, "starts_at": 1765296000, "ends_at": 1765382400},
+                    {"count": 1, "starts_at": None, "ends_at": 1765296060},
+                ]
+            )
+        )
+        self.assertEqual(
+            good["batches"],
+            [
+                {
+                    "count": 2,
+                    "starts_at": "2025-12-10 00:00",
+                    "ends_at": "2025-12-11 00:00",
+                    "starts_ts": 1765296000.0,
+                    "ends_ts": 1765382400.0,
+                },
+                {
+                    "count": 1,
+                    "starts_at": None,
+                    "ends_at": "2025-12-10 00:01",
+                    "starts_ts": None,
+                    "ends_ts": 1765296060.0,
+                },
+            ],
+        )
+        for raw in (None, "not json", "{}", '["x", 1]'):
+            with self.subTest(raw=raw):
+                self.assertEqual(build(raw)["batches"], [])
+
     def test_auto_banked_resets_unavailable_reason(self) -> None:
         """没有张数、但有不可用原因时 count 为 None，并带上 reason 与 source。"""
 
@@ -8187,6 +8229,8 @@ class BankedResetDashboardTests(unittest.TestCase):
         self.assertIn("CLI 已提供", page)
         self.assertIn("自动：接口不提供", page)
         self.assertIn("autoUnavailable", page)
+        self.assertIn("formatResetPeriod", page)
+        self.assertIn("有效期（时间段）", page)
         settings_page = _SETTINGS_HTML
         self.assertNotIn("banked-reset-content", settings_page)
         self.assertNotIn('id="banked-resets"', settings_page)
@@ -8309,6 +8353,29 @@ renderBankedResetDialog({
   items: [], writable: true, autoReset: state.accounts[0].banked_resets_auto
 });
 assert.ok(dialogBody.innerHTML.includes('2026-12-25 08:30'), '弹窗提示语应出现精确到分钟的过期时间');
+
+// 6) 带时间段：弹窗表格显示"开始 ~ 结束"；缺开始只显示"至 结束"；老数据没有 batches 时不出现表格。
+state.accounts[0].banked_resets_auto = {
+  count: 3, nearest_expires_at: '2026-12-25 08:30', source: 'Codex CLI',
+  batches: [
+    {count: 2, starts_at: '2026-12-01 09:05', ends_at: '2026-12-25 08:30'},
+    {count: 1, starts_at: null, ends_at: '2026-12-31 23:59'}
+  ]
+};
+renderAccounts(state);
+assert.ok(card.innerHTML.includes('2026-12-01 09:05 ~ 2026-12-25 08:30'), '卡片悬停提示应带时间段');
+renderBankedResetDialog({
+  product: 'codex', accountKey: 'codex-main', displayName: 'codex-main',
+  items: [], writable: true, autoReset: state.accounts[0].banked_resets_auto
+});
+assert.ok(dialogBody.innerHTML.includes('2026-12-01 09:05 ~ 2026-12-25 08:30'), '弹窗应显示开始~结束');
+assert.ok(dialogBody.innerHTML.includes('至 2026-12-31 23:59'), '缺开始时只显示"至 结束"');
+state.accounts[0].banked_resets_auto = {count: 1, nearest_expires_at: '2026-12-25 08:30', source: 'Codex CLI'};
+renderBankedResetDialog({
+  product: 'codex', accountKey: 'codex-main', displayName: 'codex-main',
+  items: [], writable: true, autoReset: state.accounts[0].banked_resets_auto
+});
+assert.ok(!dialogBody.innerHTML.includes('~'), '没有 batches 时不应出现时间段表格');
 console.log('ok');
 """
         )

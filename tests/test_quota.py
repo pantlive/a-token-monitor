@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from a_token_monitor.local_time import local_day_key, local_day_start
@@ -249,6 +250,72 @@ class QuotaParserTests(unittest.TestCase):
         )
         self.assertEqual(replaced.metadata["reset_credits_available"], "1")
         self.assertEqual(replaced.metadata["reset_credits_nearest_expires_at"], "9000")
+
+    def test_reset_credit_batches_have_period_sorted_by_expiry(self) -> None:
+        snapshot = parse_rate_limits_result(
+            {
+                "rateLimitResetCredits": {
+                    "availableCount": 3,
+                    "details": [
+                        {"expiresAt": 5_000, "startsAt": 1_000, "count": 2},
+                        {"expires_at": 2_000, "granted_at": 500},
+                        {"startsAt": 700},
+                        {"expiresAt": 3_000},
+                        {"expiresAt": "bad", "startsAt": "bad"},
+                        "oops",
+                    ],
+                }
+            },
+            observed_at=100,
+        )
+        batches = json.loads(snapshot.metadata["reset_credits_batches"])
+        self.assertEqual(
+            batches,
+            [
+                {"count": 1, "ends_at": 2000, "starts_at": 500},
+                {"count": 1, "ends_at": 3000, "starts_at": None},
+                {"count": 2, "ends_at": 5000, "starts_at": 1000},
+                {"count": 1, "ends_at": None, "starts_at": 700},
+            ],
+        )
+        self.assertEqual(snapshot.metadata["reset_credits_nearest_expires_at"], "2000")
+
+    def test_reset_credit_batches_absent_without_usable_details(self) -> None:
+        snapshot = parse_rate_limits_result(
+            {"rateLimitResetCredits": {"availableCount": 1, "details": [{"x": 1}]}},
+            observed_at=100,
+        )
+        self.assertNotIn("reset_credits_batches", snapshot.metadata)
+
+    def test_merge_sparse_update_keeps_and_replaces_reset_batches(self) -> None:
+        previous = parse_rate_limits_result(
+            {
+                "rateLimitResetCredits": {
+                    "availableCount": 1,
+                    "details": [{"startsAt": 100, "expiresAt": 9_000}],
+                },
+            },
+            observed_at=100,
+        )
+        kept = merge_sparse_update(previous, {}, observed_at=120)
+        self.assertEqual(
+            json.loads(kept.metadata["reset_credits_batches"]),
+            [{"count": 1, "ends_at": 9000, "starts_at": 100}],
+        )
+        replaced = merge_sparse_update(
+            kept,
+            {
+                "rateLimitResetCredits": {
+                    "availableCount": 1,
+                    "details": [{"startsAt": 200, "expiresAt": 8_000}],
+                },
+            },
+            observed_at=140,
+        )
+        self.assertEqual(
+            json.loads(replaced.metadata["reset_credits_batches"]),
+            [{"count": 1, "ends_at": 8000, "starts_at": 200}],
+        )
 
 
 if __name__ == "__main__":

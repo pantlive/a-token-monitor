@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -486,9 +487,13 @@ def _parse_limit_bucket(limit_id: str, value: Any) -> list[QuotaWindow]:
 _RESET_CREDITS_AVAILABLE = "reset_credits_available"
 _RESET_CREDITS_EXPIRES_AT = "reset_credits_nearest_expires_at"
 _RESET_CREDITS_UNAVAILABLE_REASON = "reset_credits_unavailable_reason"
+# 中文注释：每批重置卡的生效时间段，值是 JSON 数组字符串（metadata 只能存 str→str）：
+# [{"count": 张数, "starts_at": 秒级时间戳或 null, "ends_at": 秒级时间戳或 null}]。
+_RESET_CREDITS_BATCHES = "reset_credits_batches"
 _RESET_CREDIT_METADATA_KEYS = (
     _RESET_CREDITS_AVAILABLE,
     _RESET_CREDITS_EXPIRES_AT,
+    _RESET_CREDITS_BATCHES,
     _RESET_CREDITS_UNAVAILABLE_REASON,
 )
 
@@ -542,6 +547,70 @@ def _earliest_reset_credit_expiry(items: list[Any]) -> float | None:
     return earliest
 
 
+def _clean_stamp(value: float | None) -> int | float | None:
+    """整秒时间戳转成 int，方便 JSON 里显示。"""
+
+    if value is None:
+        return None
+    return int(value) if value == int(value) else value
+
+
+def serialize_reset_batches(batches: list[dict[str, Any]]) -> str:
+    """把重置卡批次序列化成 metadata 字符串：按结束时间升序，没有结束时间的排最后。"""
+
+    ordered = sorted(
+        batches,
+        key=lambda batch: (
+            batch.get("ends_at") is None,
+            batch.get("ends_at") if batch.get("ends_at") is not None else 0,
+            batch.get("starts_at") if batch.get("starts_at") is not None else 0,
+        ),
+    )
+    return json.dumps(ordered, ensure_ascii=False, sort_keys=True)
+
+
+def _reset_credit_batches(items: list[Any]) -> list[dict[str, Any]]:
+    """从明细提取每批重置卡的生效时间段；坏数据直接跳过。"""
+
+    batches: list[dict[str, Any]] = []
+    for item in items:
+        try:
+            data = _mapping(item)
+            if not data:
+                continue
+            ends_at: float | None = None
+            for key in ("expiresAt", "expires_at", "expiry", "expiresAtMs"):
+                ends_at = _timestamp(data.get(key))
+                if ends_at is not None:
+                    break
+            starts_at: float | None = None
+            for key in (
+                "startsAt",
+                "starts_at",
+                "grantedAt",
+                "granted_at",
+                "createdAt",
+                "created_at",
+                "issuedAt",
+            ):
+                starts_at = _timestamp(data.get(key))
+                if starts_at is not None:
+                    break
+            if starts_at is None and ends_at is None:
+                continue
+            count = _non_negative_int(data.get("count", data.get("availableCount")))
+            batches.append(
+                {
+                    "count": 1 if count is None else count,
+                    "starts_at": _clean_stamp(starts_at),
+                    "ends_at": _clean_stamp(ends_at),
+                }
+            )
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return batches
+
+
 def _parse_reset_credits(result: Mapping[str, Any]) -> dict[str, str]:
     """解析 ``rateLimitResetCredits``；字段缺失或格式不对时返回空字典。"""
 
@@ -558,10 +627,14 @@ def _parse_reset_credits(result: Mapping[str, Any]) -> dict[str, str]:
         )
         if count is not None:
             metadata[_RESET_CREDITS_AVAILABLE] = str(count)
-        earliest = _earliest_reset_credit_expiry(_reset_credit_details(data))
+        details = _reset_credit_details(data)
+        earliest = _earliest_reset_credit_expiry(details)
         if earliest is not None:
             stamp = int(earliest) if earliest == int(earliest) else earliest
             metadata[_RESET_CREDITS_EXPIRES_AT] = str(stamp)
+        batches = _reset_credit_batches(details)
+        if batches:
+            metadata[_RESET_CREDITS_BATCHES] = serialize_reset_batches(batches)
         return metadata
     except (TypeError, ValueError, OverflowError):
         return {}
