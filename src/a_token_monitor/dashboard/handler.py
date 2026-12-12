@@ -320,6 +320,51 @@ class _DashboardContext:
                 account["banked_resets_auto"] = auto
 
 
+def _auto_reset_batches(raw: object) -> list[dict[str, object]]:
+    """解析 ``reset_credits_batches``；格式不对时当作空列表。"""
+
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(loaded, list):
+        return []
+
+    def local_text(value: object) -> tuple[str | None, float | None]:
+        if value is None or isinstance(value, bool):
+            return None, None
+        try:
+            stamp = float(value)  # type: ignore[arg-type]
+            return to_local(stamp).strftime("%Y-%m-%d %H:%M"), stamp
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None, None
+
+    batches: list[dict[str, object]] = []
+    for item in loaded:
+        if not isinstance(item, Mapping):
+            continue
+        starts_at, starts_ts = local_text(item.get("starts_at"))
+        ends_at, ends_ts = local_text(item.get("ends_at"))
+        if starts_ts is None and ends_ts is None:
+            continue
+        try:
+            count = int(item.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        batches.append(
+            {
+                "count": count,
+                "starts_at": starts_at,
+                "ends_at": ends_at,
+                "starts_ts": starts_ts,
+                "ends_ts": ends_ts,
+            }
+        )
+    return batches
+
+
 def _auto_banked_resets(
     account: Mapping[str, Any],
     product: str,
@@ -365,6 +410,7 @@ def _auto_banked_resets(
         "count": count,
         "nearest_expires_at": nearest,
         "nearest_expires_ts": nearest_ts,
+        "batches": _auto_reset_batches(metadata.get("reset_credits_batches")),
         "source": product_label(product),
         "observed_at": quota.get("observed_at"),
     }

@@ -1401,6 +1401,12 @@ EN.update({
     "Claude Code 的 OAuth 接口不返回重置卡（服务端标记不可读取），请在管理重置卡里手动录入": "The Claude Code OAuth API does not return banked reset cards (the server marked this client ineligible). Record them manually in Manage banked reset cards.",
     "CLI 已提供 ${autoReset.count} 张${autoExpiryDate ? `，最近一张 ${autoExpiryDate} 过期` : ''}，手动记录只用于到期提醒": "CLI reported ${autoReset.count} cards${autoExpiryDate ? `, the latest one expires on ${autoExpiryDate}` : ''}; manual records are only for expiry reminders",
     "该 CLI 不提供重置卡数据，只能手动录入": "This CLI does not provide banked reset data; you can only record them manually.",
+    # 中文注释：自动读取的重置卡按批次显示生效时间段（开始 ~ 结束，精确到分钟）。
+    "${start} 起": "From ${start}",
+    "自动读取的有效期：\\n${autoPeriodTitle}": "Auto-read validity periods:\\n${autoPeriodTitle}",
+    "自动读取的重置卡": "Auto-read banked reset cards",
+    "有效期（时间段）": "Validity period",
+    "张数": "Cards",
 })
 
 EN.update({

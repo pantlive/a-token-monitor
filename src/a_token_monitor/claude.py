@@ -36,7 +36,13 @@ from typing import Any, Mapping, Sequence
 from .agents import scan_running_agents
 from .health import sanitize_error
 from .multi_models import DetectionConfidence, SessionStatus, TrackedSession
-from .quota import QuotaSnapshot, QuotaWindow, _non_negative_int
+from .quota import (
+    _RESET_CREDITS_BATCHES,
+    QuotaSnapshot,
+    QuotaWindow,
+    _non_negative_int,
+    serialize_reset_batches,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1381,6 +1387,12 @@ def _grant_is_active(item: Mapping[str, Any], now: float) -> bool:
     return True
 
 
+def _whole_stamp(value: float | None) -> int | float | None:
+    if value is None:
+        return None
+    return int(value) if value == int(value) else value
+
+
 def _parse_claude_reset_credits(payload: Any, now: float) -> dict[str, str]:
     """把 ``cedar_ember`` 写成重置卡 metadata；字段不对时返回空字典。
 
@@ -1410,6 +1422,7 @@ def _parse_claude_reset_credits(payload: Any, now: float) -> dict[str, str]:
             return {"reset_credits_available": "0"}
         total = 0
         earliest: float | None = None
+        batches: list[dict[str, Any]] = []
         for raw in grants:
             if not isinstance(raw, Mapping):
                 continue
@@ -1424,6 +1437,18 @@ def _parse_claude_reset_credits(payload: Any, now: float) -> dict[str, str]:
                 if _empty_grant_time(raw.get("ends_at"))
                 else _timestamp(raw.get("ends_at"))
             )
+            starts_at = (
+                None
+                if _empty_grant_time(raw.get("starts_at"))
+                else _timestamp(raw.get("starts_at"))
+            )
+            batches.append(
+                {
+                    "count": left,
+                    "starts_at": _whole_stamp(starts_at),
+                    "ends_at": _whole_stamp(ends_at),
+                }
+            )
             if ends_at is None:
                 continue
             if earliest is None or ends_at < earliest:
@@ -1432,6 +1457,8 @@ def _parse_claude_reset_credits(payload: Any, now: float) -> dict[str, str]:
         if earliest is not None:
             stamp = int(earliest) if earliest == int(earliest) else earliest
             metadata["reset_credits_nearest_expires_at"] = str(stamp)
+        if batches:
+            metadata[_RESET_CREDITS_BATCHES] = serialize_reset_batches(batches)
         return metadata
     except (TypeError, ValueError, OverflowError):
         return {}

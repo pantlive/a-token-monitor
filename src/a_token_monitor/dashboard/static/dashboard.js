@@ -25,6 +25,16 @@
       ? `${month}-${day} ${hour}:${minute}`
       : `${year}-${match[2]}-${match[3]} ${hour}:${minute}`;
   };
+  // 中文注释：一批重置卡的生效时间段；缺开始只显示"至 结束"，缺结束只显示"开始 起"。
+  const formatResetPeriod = (batch, short = false) => {
+    if (!batch) return '';
+    const start = formatResetExpiry(batch.starts_at, short);
+    const end = formatResetExpiry(batch.ends_at, short);
+    if (start && end) return `${start} ~ ${end}`;
+    if (end) return `至 ${end}`;
+    if (start) return `${start} 起`;
+    return '';
+  };
   // 中文注释：时间显示跟服务端生效的时区一致（出差时可手动指定）；
   // 读不到时区时退回浏览器时区，行为与之前一致。
   let activeTimeZone = null;
@@ -2949,6 +2959,7 @@
         ? formatResetExpiry(autoReset.nearest_expires_at, true)
         : '';
       const autoSource = product;
+      const autoBatches = hasAutoReset && Array.isArray(autoReset.batches) ? autoReset.batches : [];
       const bankedReset = account.banked_resets;
       const bankedResetExpiry = bankedReset && bankedReset.nearest_expires_at
         ? formatResetExpiry(bankedReset.nearest_expires_at, true)
@@ -2978,9 +2989,13 @@
         : (autoUnavailable
           ? `自动：接口不提供 · 手动 ${resetCount} 张`
           : `${resetCount} 张`);
+      const autoPeriodTitle = autoBatches
+        .filter((batch) => formatResetPeriod(batch))
+        .map((batch) => `${formatResetPeriod(batch)} · ${batch.count} 张`)
+        .join('\n');
       const resetCountTitle = autoUnavailable
         ? 'Claude Code 的 OAuth 接口不返回重置卡（服务端标记不可读取），请在管理重置卡里手动录入'
-        : '';
+        : (autoPeriodTitle ? `自动读取的有效期：\n${autoPeriodTitle}` : '');
       const resetsWritable = state.banked_resets_writable !== false && Boolean(resetProduct && resetAccountKey);
       const resetManageTitle = resetsWritable
         ? '管理重置卡'
@@ -3098,6 +3113,12 @@
       : (autoReset && autoReset.count == null
         ? 'Claude Code 的 OAuth 接口不返回重置卡（服务端标记不可读取），请在管理重置卡里手动录入'
         : '该 CLI 不提供重置卡数据，只能手动录入');
+    const autoBatchRows = (autoReset && Array.isArray(autoReset.batches) ? autoReset.batches : [])
+      .map((batch) => `<tr><td>${escapeHtml(formatResetPeriod(batch))}</td><td>${escapeHtml(batch.count)}</td></tr>`)
+      .join('');
+    const autoTable = autoBatchRows
+      ? `<p class="quota-note">自动读取的重置卡</p><div class="table-wrap"><table class="tight"><thead><tr><th>有效期（时间段）</th><th>张数</th></tr></thead><tbody>${autoBatchRows}</tbody></table></div>`
+      : '';
     const locked = writable ? '' : '<p class="quota-note">Dashboard 开放到了非本机地址，重置卡只读；请在本机修改。</p>';
     const form = writable
       ? `<div class="banked-reset-form">
@@ -3106,7 +3127,7 @@
           <button class="btn mini primary banked-reset-add" type="button">新增重置卡</button>
         </div>`
       : '';
-    body.innerHTML = `<p class="quota-note">${escapeHtml(autoHint)}</p>${locked}${table}${form}<div id="banked-reset-result"></div>`;
+    body.innerHTML = `<p class="quota-note">${escapeHtml(autoHint)}</p>${autoTable}${locked}${table}${form}<div id="banked-reset-result"></div>`;
   };
   const openBankedResetDialog = (button) => {
     const dialog = bankedResetDialog();
