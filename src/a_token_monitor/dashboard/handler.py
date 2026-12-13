@@ -105,6 +105,10 @@ from .state import (
 # 超过硬上限的部分不再读取，避免异常的超大 body 把内存或线程占满。
 _BODY_DRAIN_LIMIT = 8 * 1024 * 1024
 
+# 中文注释：/api/state 的状态缓存秒数。必须略大于 dashboard.js 里 5 秒的轮询间隔，
+# 否则只开一个页面时缓存永远命中不了；写接口和 ``fresh=1`` 会绕过它。
+_STATE_CACHE_TTL_SECONDS = 6
+
 # 中文注释：Dashboard 功能页共用同一份 HTML，由前端按路径只显示对应区块。
 # 带别名的路径兼容旧书签（#alert-history、/accounts）和截图脚本用过的名字。
 # /accounts 仍 200，前端把它当成总览（账号卡片挂在 KPI 下方）。
@@ -220,8 +224,20 @@ class _DashboardContext:
                 "last_alert_at": None,
             }
 
-    def state_payload(self, *, force: bool = False) -> dict[str, Any]:
-        """合并并发刷新，只构建一次状态；``force`` 跳过缓存并清额度缓存。
+    def invalidate_state_cache(self) -> None:
+        """让下一次 ``state_payload`` 重新构建；不清额度网络缓存。"""
+
+        with self.state_cache_lock:
+            self.state_cache["expires"] = 0
+
+    def state_payload(
+        self, *, force: bool = False, bypass_cache: bool = False
+    ) -> dict[str, Any]:
+        """返回状态快照；``force`` 跳过缓存并清额度缓存。
+
+        缓存有两个用途：合并并发请求（只构建一次），以及减轻单页轮询负担
+        （TTL 略大于轮询间隔，约一半轮询直接命中）。``bypass_cache`` 只跳过
+        缓存、不清额度缓存，构建结果照常写回。
 
         目录热更新立即使缓存失效；用户手动刷新时还要清掉各 provider 的额度
         网络缓存，否则会继续返回旧额度。清理和重建都在同一把锁内完成，避免
@@ -233,6 +249,7 @@ class _DashboardContext:
             moment = time.monotonic()
             if (
                 not force
+                and not bypass_cache
                 and self.state_cache.get("revision") == revision
                 and moment < self.state_cache.get("expires", 0)
             ):
@@ -267,7 +284,9 @@ class _DashboardContext:
             # 中文注释：TTL 从构建完成后计算，慢查询也不会使排队请求重复扫描。
             # payload 与请求无关（含 banked_resets_writable），各语言在发送时再本地化。
             self.state_cache.update(
-                revision=revision, expires=time.monotonic() + 2, payload=state
+                revision=revision,
+                expires=time.monotonic() + _STATE_CACHE_TTL_SECONDS,
+                payload=state,
             )
             return state
 
@@ -516,7 +535,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if route is None:
             self._send_json(status=405, payload={"error": "read_only"})
             return
-        getattr(self, route)()
+        try:
+            getattr(self, route)()
+        finally:
+            # 中文注释：兜底失效。各写接口要在发响应前自己清缓存（否则前端收到
+            # 响应后立刻请求会读到旧数据）；这里覆盖异常路径和以后新增的接口。
+            self.context.invalidate_state_cache()
 
     def _take_request_body(self) -> bytes:
         """按 Content-Length 读完请求体；只保留正文上限以内的字节。
@@ -610,11 +634,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def _head_readyz(self) -> None:
         self._send_probe(_readyz_payload, include_body=False)
 
-    def _send_state(self, include_body: bool, *, force: bool = False) -> None:
+    def _send_state(
+        self,
+        include_body: bool,
+        *,
+        force: bool = False,
+        bypass_cache: bool = False,
+    ) -> None:
         """GET / HEAD /api/state：合并后的监控状态快照。"""
 
         try:
-            state = self.context.state_payload(force=force)
+            state = self.context.state_payload(
+                force=force, bypass_cache=bypass_cache
+            )
         except RegistryError:
             self.context.logger.exception("Dashboard 读取状态失败")
             self._send_json(
@@ -626,14 +658,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status=200, payload=state, include_body=include_body)
 
     def _get_state(self) -> None:
-        """GET /api/state；``refresh=1`` / ``refresh=true`` 强制刷新额度。"""
+        """GET /api/state。
 
-        values = parse_qs(self._query).get("refresh", [""])
-        force = values[0].strip().lower() in {"1", "true"}
-        self._send_state(include_body=True, force=force)
+        ``refresh=1`` / ``refresh=true`` 强制刷新额度；``fresh=1`` /
+        ``fresh=true`` 只跳过状态缓存重新构建，不清额度网络缓存。
+        """
+
+        query = parse_qs(self._query)
+        force, fresh = (
+            query.get(name, [""])[0].strip().lower() in {"1", "true"}
+            for name in ("refresh", "fresh")
+        )
+        self._send_state(include_body=True, force=force, bypass_cache=fresh)
 
     def _head_state(self) -> None:
-        """HEAD /api/state：只返回响应头，不因 refresh 参数触发网络请求。"""
+        """HEAD /api/state：只返回响应头，忽略 refresh / fresh 参数。"""
 
         self._send_state(include_body=False)
 
@@ -1168,6 +1207,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        ctx.invalidate_state_cache()
         self._send_json(status=200, payload={"ok": True, **payload})
 
     def _reset_accounts(self) -> list[dict[str, object]]:
@@ -1280,8 +1320,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             else:
                 raise BankedResetError(f"不支持的操作: {action}")
             # 中文注释：只让状态缓存过期，不清额度网络缓存；随后 /api/state 能读到新摘要。
-            with ctx.state_cache_lock:
-                ctx.state_cache["expires"] = 0
+            ctx.invalidate_state_cache()
             payload = banked_resets_snapshot(
                 ctx.state_dir,
                 self._reset_accounts(),
@@ -1387,10 +1426,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         # 中文注释：时区变了，「今天」和按天汇总都要重算；状态缓存立即过期，
         # 用量聚合器的展示缓存也要清掉，否则页面还会显示旧日界线的统计。
-        with ctx.state_cache_lock:
-            ctx.state_cache["expires"] = 0
         if ctx.usage_aggregator is not None:
             ctx.usage_aggregator.invalidate_day_caches()
+        ctx.invalidate_state_cache()
         self._send_json(
             status=200,
             payload={"ok": True, **self._timezone_payload(writable=True)},
@@ -1463,6 +1501,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 payload={"error": "redact_write_failed", "message": sanitize_error(error)},
             )
             return
+        self.context.invalidate_state_cache()
         self._send_json(status=200, payload={"updated_at": time.time(), **payload})
 
     def _head_scan_dirs(self) -> None:
@@ -1630,6 +1669,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status=400, payload={"error": "invalid_update_action"})
             return
         started = checker.refresh_async(force=True)
+        self.context.invalidate_state_cache()
         self._send_json(
             status=200,
             payload={
@@ -1706,6 +1746,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         result = clean_release_entries(items, ctx.housekeeping.targets)
         with ctx.packages_lock:
             ctx.packages_cache.clear()
+        ctx.invalidate_state_cache()
         self._send_json(
             status=200,
             payload={
@@ -1752,6 +1793,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 payload={"error": "invalid_alert_action", "message": str(error)},
             )
             return
+        ctx.invalidate_state_cache()
         self._send_json(
             status=200,
             payload={
@@ -1822,6 +1864,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if body.get("confirm") is not True:
                     raise HousekeepingError("归档需要确认")
                 task = monitor.start_task("archive", criteria)
+                self.context.invalidate_state_cache()
                 self._send_json(
                     status=200,
                     payload={
@@ -1838,6 +1881,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if body.get("confirm") is not True:
                     raise HousekeepingError("清理需要确认")
                 task = monitor.start_task("clean", criteria)
+                self.context.invalidate_state_cache()
                 self._send_json(
                     status=200,
                     payload={
@@ -1873,6 +1917,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
         report = monitor.refresh(force=True)
+        self.context.invalidate_state_cache()
         self._send_json(
             status=200,
             payload={
@@ -1959,6 +2004,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 payload={"error": "invalid_scan_dir", "message": str(error)},
             )
             return
+        self.context.invalidate_state_cache()
         self._send_json(
             status=200,
             payload={"ok": True, "action": action, **snapshot},
@@ -2003,6 +2049,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 result = manager.cleanup()
             except RetentionError as error:
                 # 中文注释：部分库清理失败时仍回传已完成的部分结果。
+                self.context.invalidate_state_cache()
                 self._send_json(
                     status=500,
                     payload={
@@ -2012,6 +2059,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            self.context.invalidate_state_cache()
             self._send_json(
                 status=200,
                 payload={"ok": True, "action": action, "result": result},
@@ -2045,6 +2093,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                self.context.invalidate_state_cache()
                 self._send_json(
                     status=200,
                     payload={"ok": True, "action": action, **snapshot},
@@ -2098,6 +2147,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     payload={"error": "invalid_retention", "message": str(error)},
                 )
                 return
+            self.context.invalidate_state_cache()
             self._send_json(
                 status=200,
                 payload={"ok": True, "action": action, **snapshot},
