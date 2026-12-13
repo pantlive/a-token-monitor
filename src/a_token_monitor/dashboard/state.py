@@ -277,8 +277,10 @@ def build_dashboard_state(
         if quota is not None
         else {}
     )
-    all_sessions = registry.list_sessions(active_only=False)
-    sessions = _visible_sessions(all_sessions)
+    # 中文注释：SQL 先滤掉过期的历史行；_visible_sessions 幂等，保留作兜底。
+    sessions = _visible_sessions(
+        registry.list_visible_sessions(now - _RECENT_FINISHED_SECONDS)
+    )
     status_counts: dict[str, int] = {}
     for session in sessions:
         status_counts[session.status.value] = (

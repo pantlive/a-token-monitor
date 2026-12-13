@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -31,6 +33,22 @@ class _AccountFilterUnset:
 
 
 _ACCOUNT_FILTER_UNSET = _AccountFilterUnset()
+
+# 中文注释:数据库文件权限的复查间隔（秒），避免每个连接都 stat/chmod。
+_PROTECT_INTERVAL_SECONDS = 60.0
+
+# 中文注释:活动会话状态,与 TrackedSession.is_active 的集合一致。
+_ACTIVE_STATUS_VALUES = tuple(
+    status.value
+    for status in SessionStatus
+    if status
+    not in {
+        SessionStatus.COMPLETED,
+        SessionStatus.FAILED,
+        SessionStatus.ORPHANED,
+        SessionStatus.UNKNOWN,
+    }
+)
 
 # 中文注释:已结束的会话状态,历史清理只允许删除这些状态的行。
 _FINISHED_STATUS_VALUES = (
@@ -56,6 +74,8 @@ class MultiSessionRegistry:
     def __init__(self, state_dir: Path) -> None:
         self.state_dir = state_dir.expanduser()
         self.database_file = self.state_dir / "monitor.sqlite3"
+        self._protect_lock = threading.Lock()
+        self._protected_at: float | None = None
         self._ensure_database()
 
     def _ensure_database(self) -> None:
@@ -104,6 +124,8 @@ class MultiSessionRegistry:
                     );
                     CREATE INDEX IF NOT EXISTS idx_sessions_status_attempt
                         ON sessions(status, next_attempt_at);
+                    CREATE INDEX IF NOT EXISTS idx_sessions_last_seen
+                        ON sessions(last_seen_at);
                     CREATE TABLE IF NOT EXISTS quota_snapshot (
                         snapshot_id INTEGER PRIMARY KEY CHECK (snapshot_id = 1),
                         observed_at REAL NOT NULL,
@@ -149,7 +171,6 @@ class MultiSessionRegistry:
                 self._ensure_session_columns(connection)
                 self._backfill_recovery_fields(connection)
                 self._ensure_quota_day_baseline_columns(connection)
-            self._protect_database_files()
         except (OSError, sqlite3.Error) as error:
             raise RegistryError(f"无法初始化多会话状态库: {error}") from error
 
@@ -270,6 +291,23 @@ class MultiSessionRegistry:
             except OSError:
                 continue
 
+    def _protect_database_files_if_due(self) -> None:
+        """首次调用或距上次检查超过间隔时才复查数据库文件权限。
+
+        中文注释：SQLite 新建 WAL/shm 文件时沿用主库文件的权限位，状态目录
+        本身也是 0o700，因此不必每个连接都复查，节流不会降低安全性。
+        """
+
+        with self._protect_lock:
+            now = time.monotonic()
+            if (
+                self._protected_at is not None
+                and now - self._protected_at < _PROTECT_INTERVAL_SECONDS
+            ):
+                return
+            self._protect_database_files()
+            self._protected_at = now
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         """创建一个启用行对象和外键约束的 SQLite 连接。"""
@@ -285,7 +323,7 @@ class MultiSessionRegistry:
             raise
         finally:
             connection.close()
-            self._protect_database_files()
+            self._protect_database_files_if_due()
 
     def upsert_session(self, session: TrackedSession) -> None:
         """插入或完整更新一个会话记录。"""
@@ -397,30 +435,44 @@ class MultiSessionRegistry:
     ) -> list[TrackedSession]:
         """按最近观察时间倒序返回会话。"""
 
-        active_values = tuple(
-            status.value
-            for status in SessionStatus
-            if status
-            not in {
-                SessionStatus.COMPLETED,
-                SessionStatus.FAILED,
-                SessionStatus.ORPHANED,
-                SessionStatus.UNKNOWN,
-            }
-        )
         try:
             with self._connection() as connection:
                 if active_only:
-                    placeholders = ",".join("?" for _ in active_values)
+                    placeholders = ",".join("?" for _ in _ACTIVE_STATUS_VALUES)
                     rows = connection.execute(
                         f"SELECT * FROM sessions WHERE status IN ({placeholders}) "
                         "ORDER BY last_seen_at DESC",
-                        active_values,
+                        _ACTIVE_STATUS_VALUES,
                     ).fetchall()
                 else:
                     rows = connection.execute(
-                        "SELECT * FROM sessions ORDER BY last_seen_at DESC"
+                        # 中文注释：不走 last_seen_at 索引，否则同一时刻的
+                        # 会话会倒序返回。
+                        "SELECT * FROM sessions "
+                        "ORDER BY +last_seen_at DESC, +rowid"
                     ).fetchall()
+        except sqlite3.Error as error:
+            raise RegistryError(f"无法列出会话: {error}") from error
+        return [self._row_to_session(row) for row in rows]
+
+    def list_visible_sessions(self, finished_since: float) -> list[TrackedSession]:
+        """返回活动会话，以及 ``finished_since`` 之后结束且有日志文件的会话。
+
+        中文注释：条件直接比较 NOT NULL 的 last_seen_at，排序列写成
+        ``+last_seen_at``，SQLite 才会用两个索引分别查找；否则会为了排序
+        扫描整张表。``+rowid`` 让同一时刻观察到的会话保持写入顺序。
+        """
+
+        placeholders = ",".join("?" for _ in _ACTIVE_STATUS_VALUES)
+        try:
+            with self._connection() as connection:
+                rows = connection.execute(
+                    f"SELECT * FROM sessions WHERE status IN ({placeholders}) "
+                    "OR (last_seen_at >= ? AND jsonl_path IS NOT NULL "
+                    "AND jsonl_path <> '') "
+                    "ORDER BY +last_seen_at DESC, +rowid",
+                    (*_ACTIVE_STATUS_VALUES, float(finished_since)),
+                ).fetchall()
         except sqlite3.Error as error:
             raise RegistryError(f"无法列出会话: {error}") from error
         return [self._row_to_session(row) for row in rows]
