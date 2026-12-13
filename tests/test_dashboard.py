@@ -48,7 +48,11 @@ from a_token_monitor.dashboard import (
     build_multi_dashboard_state,
     favicon_response,
 )
-from a_token_monitor.dashboard.handler import _auto_banked_resets
+from a_token_monitor.dashboard.handler import (
+    DashboardRequestHandler,
+    _auto_banked_resets,
+    _DashboardContext,
+)
 from a_token_monitor.dashboard import state as dashboard_state
 from a_token_monitor.dashboard.state import _RecentFileCache
 from a_token_monitor.health import HealthTracker
@@ -1930,6 +1934,38 @@ class AlertHistoryDashboardTests(unittest.TestCase):
         self.assertEqual(len(first_page["alerts"]), 1)
         self.assertTrue(first_page["has_more"])
         self.assertEqual(state["alert_history"]["unread"], 2)
+
+    def test_post_invalidates_state_cache_before_responding(self) -> None:
+        """写接口发响应之前状态缓存已过期，紧接着的 GET 能读到新数据。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            server = self._server(root, self._store(root))
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            expires_at_send: list[float] = []
+            send_json = DashboardRequestHandler._send_json
+
+            def record(handler, *args, **kwargs):
+                if handler.command == "POST":
+                    expires_at_send.append(handler.context.state_cache["expires"])
+                return send_json(handler, *args, **kwargs)
+
+            try:
+                with mock.patch.object(DashboardRequestHandler, "_send_json", record):
+                    with urlopen(f"{base_url}/api/state", timeout=2) as response:
+                        before = json.load(response)
+                    with self._post(
+                        f"{base_url}/api/alerts", {"action": "ack", "all": True}
+                    ) as response:
+                        response.read()
+                    with urlopen(f"{base_url}/api/state", timeout=2) as response:
+                        after = json.load(response)
+            finally:
+                server.close()
+
+        self.assertEqual(before["alert_history"]["unread"], 2)
+        self.assertEqual(after["alert_history"]["unread"], 0)
+        self.assertEqual(expires_at_send, [0])
 
     def test_alert_context_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -6456,6 +6492,85 @@ class HealthEndpointTests(unittest.TestCase):
         )
         self.assertEqual(head_body, b"")
         self.assertEqual(after_head_body, b"")
+
+    def test_state_cache_outlives_poll_interval(self) -> None:
+        """TTL 略大于 5 秒轮询间隔：间隔内命中缓存，超过 6 秒后重新构建。"""
+
+        server = self._server()
+        base_url = f"http://{server.address[0]}:{server.address[1]}"
+        now = [1000.0]
+        try:
+            with (
+                # 中文注释：只替换 handler 模块里的 time，不影响服务线程的计时。
+                mock.patch(
+                    "a_token_monitor.dashboard.handler.time", wraps=time
+                ) as clock,
+                mock.patch(
+                    "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                    wraps=build_multi_dashboard_state,
+                ) as build,
+            ):
+                clock.monotonic.side_effect = lambda: now[0]
+                self._get(base_url, "/api/state")
+                now[0] += 5
+                self._get(base_url, "/api/state")
+                self.assertEqual(build.call_count, 1)
+                now[0] += 1.1
+                status, _ = self._get(base_url, "/api/state")
+                self.assertEqual(build.call_count, 2)
+        finally:
+            server.close()
+
+        self.assertEqual(status, 200)
+
+    def test_state_fresh_rebuilds_without_clearing_quota_caches(self) -> None:
+        """GET 的 fresh=1/true 跳过状态缓存但不清额度缓存；HEAD 忽略该参数。"""
+
+        server = self._server()
+        base_url = f"http://{server.address[0]}:{server.address[1]}"
+        try:
+            with (
+                mock.patch(
+                    "a_token_monitor.dashboard.handler.clear_quota_caches"
+                ) as clear,
+                mock.patch(
+                    "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                    wraps=build_multi_dashboard_state,
+                ) as build,
+            ):
+                self._get(base_url, "/api/state")
+                self._head(base_url, "/api/state?fresh=1")
+                self.assertEqual(build.call_count, 1)
+                self._get(base_url, "/api/state?fresh=1")
+                self._get(base_url, "/api/state?fresh=true")
+                self.assertEqual(build.call_count, 3)
+                status, _ = self._get(base_url, "/api/state")
+                self.assertEqual(build.call_count, 3)
+                self.assertEqual(clear.call_count, 0)
+        finally:
+            server.close()
+
+        self.assertEqual(status, 200)
+
+    def test_invalidate_state_cache_rebuilds_next_call(self) -> None:
+        accounts = mock.Mock()
+        accounts.configuration.return_value = ({}, {}, {}, 0)
+        context = _DashboardContext(accounts=accounts, logger=mock.Mock())
+        with mock.patch(
+            "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+            side_effect=lambda *args, **kwargs: {},
+        ) as build:
+            first = context.state_payload()
+            self.assertIs(context.state_payload(), first)
+            context.invalidate_state_cache()
+            self.assertIsNot(context.state_payload(), first)
+
+        self.assertEqual(build.call_count, 2)
+
+    def test_dashboard_refresh_button_skips_state_cache(self) -> None:
+        self.assertIn("loadState('/api/state?fresh=1'", _DASHBOARD_HTML)
+        self.assertIn("addEventListener('click', refreshFresh)", _DASHBOARD_HTML)
+        self.assertIn("window.setInterval(refresh, 5000)", _DASHBOARD_HTML)
 
     def test_provider_failure_recorded_and_state_still_200(self) -> None:
         """provider 读取抛错时记为 failed，且 /api/state 本身仍返回 200。"""

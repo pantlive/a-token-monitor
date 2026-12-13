@@ -2586,7 +2586,7 @@
       if (latestState) renderHousekeeping(latestState);
       renderHousekeepingActions();
       refreshPackages(true);
-      refresh();
+      refreshFresh();
     } catch (error) {
       const container = document.getElementById('housekeeping-content');
       if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">磁盘扫描失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
@@ -2764,7 +2764,7 @@
       if (payload.task) {
         await pollHousekeepingTask(payload.task.id, 'archive', archiveNotice);
       }
-      refresh();
+      refreshFresh();
     } catch (error) {
       archiveNotice(`归档该会话失败：${error.message}`, 'danger');
     }
@@ -3426,7 +3426,7 @@
         button.disabled = false;
         button.textContent = '立即检查';
       }
-      refresh();
+      refreshFresh();
     }, 1500);
   };
   const dismissUpdate = () => {
@@ -3535,7 +3535,10 @@
     }
   };
   const refresh = () => loadState('/api/state', document.getElementById('refresh-button'));
-  document.getElementById('refresh-button')?.addEventListener('click', refresh);
+  // 中文注释：手动刷新，以及等异步任务结束后的刷新，要跳过服务端状态缓存：
+  // 任务进行中的轮询可能刚缓存了旧状态。fresh=1 不清额度网络缓存。
+  const refreshFresh = () => loadState('/api/state?fresh=1', document.getElementById('refresh-button'));
+  document.getElementById('refresh-button')?.addEventListener('click', refreshFresh);
   updateElement('update-indicator')?.addEventListener('click', toggleUpdatePanel);
   updateElement('update-copy')?.addEventListener('click', copyUpdateCommand);
   updateElement('update-check')?.addEventListener('click', checkForUpdate);
