@@ -7227,6 +7227,41 @@ class QuotaTodaySegmentTests(unittest.TestCase):
         self.assertEqual(window["day_start_used_percent"], 10.0)
         self.assertEqual(window["today_used_percent"], 12.0)
 
+    def test_build_dashboard_state_omits_expired_finished_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            registry = MultiSessionRegistry(Path(temporary_directory) / "state")
+            now = time.time()
+            for thread_id, status, age in (
+                ("running", SessionStatus.RUNNING, 0.0),
+                ("expired", SessionStatus.COMPLETED, 2 * 24 * 3600.0),
+            ):
+                registry.upsert_session(
+                    TrackedSession(
+                        thread_id=thread_id,
+                        session_id=thread_id,
+                        jsonl_path="/tmp/session.jsonl",
+                        cwd="/tmp",
+                        source="cli",
+                        status=status,
+                        confidence=DetectionConfidence.PERSISTED,
+                        first_seen_at=now - age,
+                        last_seen_at=now - age,
+                    )
+                )
+
+            with mock.patch.object(
+                registry, "list_sessions", side_effect=AssertionError("full read")
+            ):
+                state = dashboard_state.build_dashboard_state(registry)
+
+        self.assertEqual(
+            [item["thread_id"] for item in state["sessions"]], ["running"]
+        )
+        self.assertEqual(state["counts"]["running"], 1)
+        self.assertEqual(state["counts"]["active"], 1)
+        self.assertEqual(state["counts"]["recent"], 0)
+        self.assertNotIn("completed", state["counts"])
+
     def test_today_segment_survives_rebuild_and_stale_lower_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             registry = MultiSessionRegistry(Path(temporary_directory) / "state")

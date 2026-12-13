@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import sqlite3
+import stat
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
+from a_token_monitor import registry as registry_module
+from a_token_monitor.dashboard.state import _visible_sessions
 from a_token_monitor.local_time import local_day_key, local_day_start
 from a_token_monitor.multi_models import (
     DetectionConfidence,
@@ -20,6 +25,8 @@ from a_token_monitor.quota import (
     quota_day_today_percent,
 )
 from a_token_monitor.registry import MultiSessionRegistry
+
+from _platform_support import requires_chmod
 
 
 class RegistryTests(unittest.TestCase):
@@ -619,6 +626,130 @@ class QuotaDayBaselineRegistryTests(unittest.TestCase):
 
         self.assertGreater(today, 0.0)
         self.assertEqual(again, today)
+
+
+class VisibleSessionsTests(unittest.TestCase):
+    """验证 Dashboard 可见会话在 SQL 层过滤。"""
+
+    def setUp(self) -> None:
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.registry = MultiSessionRegistry(
+            Path(temporary_directory.name) / "state"
+        )
+        self.now = time.time()
+        self.since = self.now - 24 * 3600.0
+
+    def add(
+        self,
+        thread_id: str,
+        status: SessionStatus,
+        age_hours: float,
+        jsonl_path: str | None = "/tmp/session.jsonl",
+    ) -> None:
+        last_seen_at = self.now - age_hours * 3600.0
+        self.registry.upsert_session(
+            TrackedSession(
+                thread_id=thread_id,
+                session_id=thread_id,
+                jsonl_path=jsonl_path,
+                cwd="/tmp",
+                source="cli",
+                status=status,
+                confidence=DetectionConfidence.PERSISTED,
+                first_seen_at=last_seen_at,
+                last_seen_at=last_seen_at,
+            )
+        )
+
+    def visible_ids(self) -> list[str]:
+        return [
+            item.thread_id
+            for item in self.registry.list_visible_sessions(self.since)
+        ]
+
+    def test_returns_active_sessions_however_old(self) -> None:
+        active = [status for status in SessionStatus if _is_active(status)]
+        for status in active:
+            self.add(status.value, status, age_hours=24 * 30, jsonl_path=None)
+
+        self.assertCountEqual(
+            self.visible_ids(), [status.value for status in active]
+        )
+
+    def test_filters_finished_sessions_by_age_and_log_file(self) -> None:
+        self.add("recent", SessionStatus.COMPLETED, age_hours=1)
+        self.add("expired", SessionStatus.COMPLETED, age_hours=25)
+        self.add("no-path", SessionStatus.FAILED, age_hours=1, jsonl_path=None)
+        self.add("empty-path", SessionStatus.FAILED, age_hours=1, jsonl_path="")
+
+        self.assertEqual(self.visible_ids(), ["recent"])
+
+    def test_orders_by_last_seen_and_matches_python_filter(self) -> None:
+        self.add("old-active", SessionStatus.RUNNING, age_hours=48)
+        self.add("tie-b", SessionStatus.COMPLETED, age_hours=2)
+        self.add("tie-a", SessionStatus.RUNNING, age_hours=2)
+        self.add("newest", SessionStatus.ORPHANED, age_hours=1)
+        self.add("expired", SessionStatus.UNKNOWN, age_hours=30)
+
+        expected = [
+            item.thread_id
+            for item in _visible_sessions(self.registry.list_sessions())
+        ]
+
+        visible = self.visible_ids()
+        self.assertEqual(visible, expected)
+        self.assertEqual(visible, ["newest", "tie-b", "tie-a", "old-active"])
+
+
+class ProtectDatabaseFilesTests(unittest.TestCase):
+    """验证数据库文件权限检查的节流。"""
+
+    def setUp(self) -> None:
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.state_dir = Path(temporary_directory.name) / "state"
+
+    def test_checks_at_most_once_per_interval(self) -> None:
+        with (
+            mock.patch.object(
+                registry_module.time, "monotonic", return_value=1000.0
+            ) as monotonic,
+            mock.patch.object(
+                MultiSessionRegistry, "_protect_database_files"
+            ) as protect,
+        ):
+            registry = MultiSessionRegistry(self.state_dir)
+            for _ in range(5):
+                registry.get_session("missing")
+            self.assertEqual(protect.call_count, 1)
+
+            monotonic.return_value = 1061.0
+            registry.get_session("missing")
+            registry.get_session("missing")
+            self.assertEqual(protect.call_count, 2)
+
+    @requires_chmod
+    def test_new_database_is_private(self) -> None:
+        registry = MultiSessionRegistry(self.state_dir)
+
+        self.assertEqual(
+            stat.S_IMODE(registry.database_file.stat().st_mode), 0o600
+        )
+
+
+def _is_active(status: SessionStatus) -> bool:
+    return TrackedSession(
+        thread_id="probe",
+        session_id="probe",
+        jsonl_path=None,
+        cwd=None,
+        source="cli",
+        status=status,
+        confidence=DetectionConfidence.PERSISTED,
+        first_seen_at=0,
+        last_seen_at=0,
+    ).is_active
 
 
 if __name__ == "__main__":
