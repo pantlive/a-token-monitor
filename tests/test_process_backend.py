@@ -324,5 +324,92 @@ class ProcBackendTests(unittest.TestCase):
         self.assertEqual(process_backend.scan_agents(missing), ())
 
 
+class ProcAgentCacheTests(unittest.TestCase):
+    """真实 /proc 的 agent 扫描结果在 TTL 内复用。"""
+
+    def setUp(self) -> None:
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.proc_root = Path(temporary_directory.name) / "proc"
+        self.proc_root.mkdir()
+        self._write_agent(101, "claude")
+        self._write_agent(202, "kimi")
+        process_backend.reset_cache()
+        self.addCleanup(process_backend.reset_cache)
+
+    def _write_agent(self, pid: int, name: str) -> None:
+        # 中文注释：这里只关心进程识别，不建 cwd / fd 链接，没有符号链接权限也能跑。
+        directory = self.proc_root / str(pid)
+        directory.mkdir()
+        (directory / "cmdline").write_bytes(name.encode() + b"\0")
+        (directory / "comm").write_text(f"{name}\n", encoding="utf-8")
+
+    def _default_root(self):
+        """把假目录当成默认的 /proc。"""
+
+        return mock.patch.object(process_backend, "PROC_ROOT", self.proc_root)
+
+    def _count_reads(self):
+        return mock.patch.object(
+            process_backend, "_read_command", wraps=process_backend._read_command
+        )
+
+    @staticmethod
+    def _pids(**kwargs) -> list[int]:
+        return sorted(agent.pid for agent in process_backend.scan_agents(**kwargs))
+
+    def test_products_share_one_proc_walk(self) -> None:
+        original = Path.iterdir
+        walks: list[Path] = []
+
+        def counting_iterdir(path: Path):
+            if path == self.proc_root:
+                walks.append(path)
+            return original(path)
+
+        with (
+            self._default_root(),
+            self._count_reads() as reads,
+            mock.patch.object(Path, "iterdir", counting_iterdir),
+        ):
+            claude = self._pids(products=("claude",))
+            kimi = self._pids(products=("kimi",))
+            # 显式传入默认根目录与不传等价
+            every = self._pids(proc_root=self.proc_root)
+
+        self.assertEqual(claude, [101])
+        self.assertEqual(kimi, [202])
+        self.assertEqual(every, [101, 202])
+        self.assertEqual(len(walks), 1)
+        self.assertEqual(reads.call_count, 2)  # 两个进程各读一次
+
+    def test_ignore_pids_applies_to_cached_result(self) -> None:
+        with self._default_root(), self._count_reads() as reads:
+            self.assertEqual(self._pids(), [101, 202])
+            self.assertEqual(self._pids(ignore_pids=(101,)), [202])
+            # 过滤不能污染缓存
+            self.assertEqual(self._pids(), [101, 202])
+
+        self.assertEqual(reads.call_count, 2)
+
+    def test_rescans_after_ttl_and_reset(self) -> None:
+        clock = mock.patch.object(process_backend.time, "monotonic", return_value=100.0)
+        with self._default_root(), clock as monotonic:
+            self.assertEqual(self._pids(), [101, 202])
+            self._write_agent(303, "claude")
+            monotonic.return_value = 101.9
+            self.assertEqual(self._pids(), [101, 202])
+            monotonic.return_value = 102.0
+            self.assertEqual(self._pids(), [101, 202, 303])
+            self._write_agent(404, "kimi")
+            process_backend.reset_cache()
+            self.assertEqual(self._pids(), [101, 202, 303, 404])
+
+    def test_other_proc_roots_are_not_cached(self) -> None:
+        self.assertEqual(self._pids(proc_root=self.proc_root), [101, 202])
+        self._write_agent(303, "claude")
+        self.assertEqual(self._pids(proc_root=self.proc_root), [101, 202, 303])
+
+
 if __name__ == "__main__":
     unittest.main()

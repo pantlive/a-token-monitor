@@ -7,8 +7,9 @@
   macOS ``lsof``）；
 * :func:`netlink_available` —— 字节级 TCP 统计是否可用（``INET_DIAG`` 只有 Linux 提供）。
 
-macOS 的 ``ps`` / ``lsof`` 结果带秒级 TTL 缓存：一次 Dashboard 刷新里多个 provider
-适配器会重复请求同样的进程信息，缓存可以避免反复 fork 子进程。
+进程查询结果带秒级 TTL 缓存：一次 Dashboard 刷新里多个 provider 适配器会重复请求
+同样的进程信息，缓存可以避免反复 fork 子进程（macOS / Windows）或反复遍历
+``/proc``（Linux 的 :func:`scan_agents`）。
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -38,6 +40,7 @@ _LSOF_TIMEOUT_SECONDS = 15.0
 _MAX_QUERY_PIDS = 256
 
 _CACHE: dict[str, tuple[float, object]] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -149,7 +152,8 @@ def netlink_reason() -> str | None:
 def reset_cache() -> None:
     """清空进程查询缓存（测试用）。"""
 
-    _CACHE.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _cached(
@@ -158,11 +162,14 @@ def _cached(
     now: float | None = None,
 ) -> object:
     moment = time.monotonic() if now is None else now
-    found = _CACHE.get(key)
+    with _CACHE_LOCK:
+        found = _CACHE.get(key)
     if found is not None and moment - found[0] < _CACHE_TTL_SECONDS:
         return found[1]
+    # 中文注释：factory 不放进锁内，慢扫描不能卡住其它线程；并发未命中时各查一次即可。
     value = factory()
-    _CACHE[key] = (moment, value)
+    with _CACHE_LOCK:
+        _CACHE[key] = (moment, value)
     return value
 
 
@@ -306,12 +313,31 @@ def _scan_proc_agents(
     products: Sequence[str] | None,
     ignore_pids: Sequence[int] | None,
 ) -> tuple[RunningAgent, ...]:
-    """Linux：从 ``/proc`` 目录、命令行和 fd 符号链接识别 agent 进程。"""
+    """Linux：按产品和忽略名单过滤 ``/proc`` 里的 agent 进程。
+
+    真实 ``/proc`` 的全量结果走 TTL 缓存，一轮刷新里各 provider 共用一次遍历；
+    其它目录（测试、容器）每次直接读取，改动立即可见。
+    """
+
+    if proc_root == PROC_ROOT:
+        agents = _cached("linux:agents", lambda: _collect_proc_agents(proc_root))
+        assert isinstance(agents, tuple)
+    else:
+        agents = _collect_proc_agents(proc_root)
+    wanted = set(products) if products is not None else None
+    ignored = set(ignore_pids or ())
+    return tuple(
+        agent
+        for agent in agents
+        if agent.pid not in ignored and (wanted is None or agent.product in wanted)
+    )
+
+
+def _collect_proc_agents(proc_root: Path) -> tuple[RunningAgent, ...]:
+    """遍历一次 ``/proc``，从命令行和 fd 符号链接识别全部 agent 进程。"""
 
     from .agents import RunningAgent, identify_agent
 
-    wanted = set(products) if products is not None else None
-    ignored = set(ignore_pids or ())
     found: list[RunningAgent] = []
     try:
         entries = tuple(proc_root.iterdir())
@@ -324,14 +350,10 @@ def _scan_proc_agents(
             pid = int(directory.name)
         except ValueError:
             continue
-        if pid in ignored:
-            continue
         command = _read_command(directory / "cmdline")
         comm = _read_text(directory / "comm")
         product = identify_agent(command, comm)
         if product is None:
-            continue
-        if wanted is not None and product not in wanted:
             continue
         found.append(
             RunningAgent(
