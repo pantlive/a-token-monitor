@@ -54,7 +54,7 @@ from a_token_monitor.dashboard.handler import (
     _DashboardContext,
 )
 from a_token_monitor.dashboard import state as dashboard_state
-from a_token_monitor.dashboard.state import _RecentFileCache
+from a_token_monitor.dashboard.state import SPEED_KEYS_FIELD, _RecentFileCache
 from a_token_monitor.health import HealthTracker
 from a_token_monitor.i18n import substitute
 from a_token_monitor.retention import RetentionController, RetentionError
@@ -2753,7 +2753,9 @@ class ClaudeSessionDashboardTests(unittest.TestCase):
 class SpeedAccountKeyTests(unittest.TestCase):
     """同一份日志不能以两个账号键各采一次，否则概览合计会重复。"""
 
-    def _claude_state(self, root: Path, registry: MultiSessionRegistry) -> dict:
+    def _claude_state(
+        self, root: Path, registry: MultiSessionRegistry, *, split: bool = False
+    ) -> dict:
         claude_home = root / ".claude"
         claude_home.mkdir(parents=True)
         projects = claude_home / "projects" / "-home-dev-proj"
@@ -2805,7 +2807,19 @@ class SpeedAccountKeyTests(unittest.TestCase):
                     "claude": (claude_home,),
                 },
                 speed=speed,
+                sample_speed=not split,
             )
+            if split:
+                # 中文注释：模拟 Dashboard 的拆分缓存：构建时不采样，之后单独采样。
+                self.assertEqual(state["speed"]["accounts"], {})
+                self.assertNotIn("speed", state["accounts"][0])
+                keys = state.pop(SPEED_KEYS_FIELD)
+                dashboard_state.apply_live_speed(
+                    state,
+                    speed=speed,
+                    homes={"claude": (claude_home,)},
+                    accounts_by_home=keys,
+                )
         self.assertLess(abs(transcript.stat().st_mtime - now), 600)
         return state
 
@@ -2817,6 +2831,19 @@ class SpeedAccountKeyTests(unittest.TestCase):
         self.assertEqual(list(state["speed"]["accounts"]), ["claude-account-id"])
         claude_account = next(
             account for account in state["accounts"] if account.get("product") == "claude"
+        )
+        self.assertIsNotNone(claude_account["speed"])
+
+    def test_split_speed_sampling_matches_inline_sampling(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "state")
+            inline = self._claude_state(root / "inline", registry)
+            split = self._claude_state(root / "split", registry, split=True)
+        self.assertNotIn(SPEED_KEYS_FIELD, inline)
+        self.assertEqual(list(split["speed"]["accounts"]), ["claude-account-id"])
+        claude_account = next(
+            account for account in split["accounts"] if account.get("product") == "claude"
         )
         self.assertIsNotNone(claude_account["speed"])
 
@@ -6494,7 +6521,7 @@ class HealthEndpointTests(unittest.TestCase):
         self.assertEqual(after_head_body, b"")
 
     def test_state_cache_outlives_poll_interval(self) -> None:
-        """TTL 略大于 5 秒轮询间隔：间隔内命中缓存，超过 6 秒后重新构建。"""
+        """单页每 5 秒轮询：12 秒内只构建一次，超过 12 秒后重新构建。"""
 
         server = self._server()
         base_url = f"http://{server.address[0]}:{server.address[1]}"
@@ -6514,8 +6541,10 @@ class HealthEndpointTests(unittest.TestCase):
                 self._get(base_url, "/api/state")
                 now[0] += 5
                 self._get(base_url, "/api/state")
+                now[0] += 5
+                self._get(base_url, "/api/state")
                 self.assertEqual(build.call_count, 1)
-                now[0] += 1.1
+                now[0] += 2.1
                 status, _ = self._get(base_url, "/api/state")
                 self.assertEqual(build.call_count, 2)
         finally:
@@ -6560,12 +6589,201 @@ class HealthEndpointTests(unittest.TestCase):
             "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
             side_effect=lambda *args, **kwargs: {},
         ) as build:
-            first = context.state_payload()
-            self.assertIs(context.state_payload(), first)
+            context.state_payload()
+            context.state_payload()
+            self.assertEqual(build.call_count, 1)
             context.invalidate_state_cache()
-            self.assertIsNot(context.state_payload(), first)
+            context.state_payload()
 
         self.assertEqual(build.call_count, 2)
+
+    @staticmethod
+    def _split_cache_context(**kwargs) -> _DashboardContext:
+        """给拆分缓存测试用的最小上下文：没有注册表，构建函数另行 mock。"""
+
+        accounts = mock.Mock()
+        accounts.configuration.return_value = ({}, {}, {}, 0)
+        return _DashboardContext(accounts=accounts, logger=mock.Mock(), **kwargs)
+
+    @staticmethod
+    def _built_state(*args, **kwargs) -> dict:
+        """模拟 ``sample_speed=False`` 的构建结果（含内部归组键字段）。"""
+
+        return {
+            "accounts": [
+                {"name": "acct-a", "account_id": "acct-a", "product": "codex"}
+            ],
+            "sessions": [],
+            "quotas": [],
+            SPEED_KEYS_FIELD: {"/tmp/example-home": {"account_id": "acct-a"}},
+        }
+
+    def test_state_live_fields_refresh_on_cache_hit(self) -> None:
+        """缓存命中时速度、流量、告警数、健康、时区仍每次重新生成。"""
+
+        traffic_monitor = mock.Mock()
+        traffic_monitor.latest.side_effect = [
+            mock.Mock(**{"to_dict.return_value": {"marker": "traffic-1"}}),
+            mock.Mock(**{"to_dict.return_value": {"marker": "traffic-2"}}),
+        ]
+        alert_store = mock.Mock()
+        alert_store.stats.side_effect = [{"unread": 1}, {"unread": 2}]
+        health = mock.Mock()
+        health.snapshot.side_effect = [{"marker": "health-1"}, {"marker": "health-2"}]
+        speed = mock.Mock()
+        speed.snapshot.side_effect = [
+            {"accounts": {"acct-a": {"tps": 1.0}}, "totals": {"tps": 1.0}},
+            {"accounts": {"acct-a": {"tps": 2.0}}, "totals": {"tps": 2.0}},
+        ]
+        context = self._split_cache_context(
+            traffic_monitor=traffic_monitor,
+            alert_store=alert_store,
+            health=health,
+            speed=speed,
+        )
+        now = [1000.0]
+        with (
+            mock.patch("a_token_monitor.dashboard.handler.time", wraps=time) as clock,
+            mock.patch(
+                "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                side_effect=self._built_state,
+            ) as build,
+            mock.patch(
+                "a_token_monitor.dashboard.handler.current_timezone_info",
+                side_effect=[{"name": "UTC"}, {"name": "UTC+8"}],
+            ),
+            mock.patch(
+                "a_token_monitor.dashboard.state._recent_provider_files",
+                return_value=[],
+            ) as recent,
+        ):
+            clock.monotonic.side_effect = lambda: now[0]
+            first = context.state_payload()
+            now[0] += 5
+            second = context.state_payload()
+
+        self.assertEqual(build.call_count, 1)
+        self.assertIs(build.call_args.kwargs["sample_speed"], False)
+        self.assertEqual(first["traffic"], {"marker": "traffic-1"})
+        self.assertEqual(second["traffic"], {"marker": "traffic-2"})
+        self.assertEqual(first["alert_history"]["unread"], 1)
+        self.assertEqual(second["alert_history"]["unread"], 2)
+        self.assertEqual(second["health"], {"marker": "health-2"})
+        self.assertEqual(second["timezone"], {"name": "UTC+8"})
+        self.assertEqual(first["accounts"][0]["speed"], {"tps": 1.0})
+        self.assertEqual(second["accounts"][0]["speed"], {"tps": 2.0})
+        self.assertEqual(second["speed"]["totals"], {"tps": 2.0})
+        # 中文注释：每次请求采样两次（会话表 + provider 目录补采），共两次请求。
+        self.assertEqual(speed.sample_sessions.call_count, 4)
+        self.assertEqual(speed.snapshot.call_count, 2)
+        self.assertEqual(
+            recent.call_args.kwargs["accounts_by_home"],
+            {"/tmp/example-home": {"account_id": "acct-a"}},
+        )
+        # 中文注释：内部归组键字段不能出现在 API 输出里。
+        self.assertNotIn(SPEED_KEYS_FIELD, first)
+        self.assertNotIn(SPEED_KEYS_FIELD, second)
+        self.assertNotIn(SPEED_KEYS_FIELD, context.state_cache["payload"])
+
+    def test_state_payload_mutation_does_not_leak_into_cache(self) -> None:
+        speed = mock.Mock()
+        speed.snapshot.return_value = {
+            "accounts": {"acct-a": {"tps": 3.0}},
+            "totals": {"tps": 3.0},
+        }
+        context = self._split_cache_context(speed=speed)
+        with (
+            mock.patch(
+                "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                side_effect=self._built_state,
+            ) as build,
+            mock.patch(
+                "a_token_monitor.dashboard.state._recent_provider_files",
+                return_value=[],
+            ),
+        ):
+            first = context.state_payload()
+            first["accounts"][0]["speed"] = "tampered"
+            first["accounts"][0]["name"] = "tampered"
+            first["accounts"].append({"name": "extra"})
+            first["traffic"] = None
+            second = context.state_payload()
+
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(len(second["accounts"]), 1)
+        self.assertEqual(second["accounts"][0]["name"], "acct-a")
+        self.assertEqual(second["accounts"][0]["speed"], {"tps": 3.0})
+        self.assertIsInstance(second["traffic"], dict)
+        self.assertNotIn("speed", context.state_cache["payload"]["accounts"][0])
+
+    def test_state_payload_force_and_ttl_rebuild(self) -> None:
+        """超过 TTL 重新构建；force 绕过缓存并清额度网络缓存。"""
+
+        context = self._split_cache_context(speed=None)
+        now = [1000.0]
+        with (
+            mock.patch("a_token_monitor.dashboard.handler.time", wraps=time) as clock,
+            mock.patch(
+                "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                side_effect=lambda *args, **kwargs: {"sessions": []},
+            ) as build,
+            mock.patch(
+                "a_token_monitor.dashboard.handler.clear_quota_caches"
+            ) as clear,
+        ):
+            clock.monotonic.side_effect = lambda: now[0]
+            context.state_payload()
+            now[0] += 11.9
+            payload = context.state_payload()
+            self.assertEqual(build.call_count, 1)
+            now[0] += 0.2
+            context.state_payload()
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(clear.call_count, 0)
+            context.state_payload(force=True)
+            self.assertEqual(build.call_count, 3)
+            self.assertEqual(clear.call_count, 1)
+
+        # 中文注释：mock 返回的最小 dict 也能补齐实时字段；没有速度跟踪器时是空结构。
+        self.assertEqual(payload["speed"]["accounts"], {})
+        self.assertIn("traffic", payload)
+        self.assertIn("timezone", payload)
+
+    def test_every_post_route_invalidates_state_cache(self) -> None:
+        """任意写接口完成后，下一次 /api/state 都会重新构建。"""
+
+        server = self._server()
+        base_url = f"http://{server.address[0]}:{server.address[1]}"
+
+        def fake_write(handler) -> None:
+            handler._send_json(status=200, payload={"ok": True})
+
+        try:
+            with mock.patch(
+                "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                wraps=build_multi_dashboard_state,
+            ) as build:
+                for path, route in DashboardRequestHandler._POST_ROUTES.items():
+                    with self.subTest(path=path):
+                        self._get(base_url, "/api/state")
+                        before = build.call_count
+                        self._get(base_url, "/api/state")
+                        self.assertEqual(build.call_count, before)
+                        with mock.patch.object(
+                            DashboardRequestHandler, route, fake_write
+                        ):
+                            request = Request(
+                                f"{base_url}{path}",
+                                data=b"{}",
+                                method="POST",
+                                headers={"Content-Type": "application/json"},
+                            )
+                            with urlopen(request, timeout=5) as response:
+                                self.assertEqual(response.status, 200)
+                        self._get(base_url, "/api/state")
+                        self.assertEqual(build.call_count, before + 1)
+        finally:
+            server.close()
 
     def test_dashboard_refresh_button_skips_state_cache(self) -> None:
         self.assertIn("loadState('/api/state?fresh=1'", _DASHBOARD_HTML)
