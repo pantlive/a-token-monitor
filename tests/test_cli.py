@@ -21,9 +21,15 @@ from a_token_monitor.accounts import build_account_specs
 from a_token_monitor.alerts import TrafficAlertStore
 from a_token_monitor.cli import build_parser, main
 from a_token_monitor.cli.daemon import _monitor
+from a_token_monitor.cli.disk import _resolve_session_paths
 from a_token_monitor.cli.parser import default_state_dir
 from a_token_monitor.cli.service import _service_config
 from a_token_monitor.cli.sessions import _session_usage_note
+from a_token_monitor.housekeeping import (
+    DEFAULT_TOTAL_WARN_GIB,
+    HousekeepingError,
+    HousekeepingMonitor,
+)
 from a_token_monitor.local_time import to_local
 from a_token_monitor.retention import (
     DEFAULT_SESSION_RETENTION_DAYS,
@@ -31,7 +37,6 @@ from a_token_monitor.retention import (
 )
 from a_token_monitor.scan_dirs import ScanDirsConfig, ScanDirsController
 from a_token_monitor.service import ServiceConfig
-from a_token_monitor.housekeeping import DEFAULT_TOTAL_WARN_GIB
 from a_token_monitor.usage import (
     DEFAULT_SESSION_TURN_WARN,
 )
@@ -1406,6 +1411,215 @@ class CliTests(unittest.TestCase):
                 )
 
         self.assertEqual(code, 2)
+
+    def test_resolve_session_paths_none_allows_age_filter(self) -> None:
+        """没传 --session 时返回空元组，后续才能按天数批量选取。"""
+
+        monitor = mock.Mock()
+        self.assertEqual(_resolve_session_paths(monitor, None), ())
+        monitor.sessions.assert_not_called()
+
+    def test_resolve_session_paths_empty_list_is_rejected(self) -> None:
+        """显式空列表不能当成没传 --session。"""
+
+        monitor = mock.Mock()
+        with self.assertRaises(HousekeepingError) as raised:
+            _resolve_session_paths(monitor, [])
+        self.assertIn("--session 不能为空", str(raised.exception))
+        monitor.sessions.assert_not_called()
+
+    def test_sessions_blank_session_key_is_rejected(self) -> None:
+        """空串或纯空格 --session 不能退化为按天数批量清理。"""
+
+        for blank in ("", "   "):
+            with tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                home = root / ".codex"
+                first = _write_stale_session(home, 90)
+                second = _write_stale_session(
+                    home,
+                    90,
+                    session_id="88888888-8888-4888-8888-888888888888",
+                    day="02",
+                )
+                self._assert_session_cleanup_rejected(
+                    root,
+                    (home,),
+                    session_values=(blank,),
+                    message_parts=(
+                        "第 1 个 --session 是空值",
+                        "扩大清理范围",
+                    ),
+                    remaining=(first, second),
+                )
+
+    def test_sessions_mixed_blank_session_key_is_rejected(self) -> None:
+        """有效 ID 和空串混用时整体拒绝，不能跳过空值后继续。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            first = _write_stale_session(home, 90)
+            second = _write_stale_session(
+                home,
+                90,
+                session_id="88888888-8888-4888-8888-888888888888",
+                day="02",
+            )
+            self._assert_session_cleanup_rejected(
+                root,
+                (home,),
+                session_values=(
+                    "99999999-9999-4999-8999-999999999999",
+                    "",
+                ),
+                message_parts=(
+                    "第 2 个 --session 是空值",
+                    "扩大清理范围",
+                ),
+                remaining=(first, second),
+            )
+
+    def test_sessions_unknown_session_does_not_delete(self) -> None:
+        """找不到匹配会话时拒绝操作，且不调用预览、归档或删除。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            first = _write_stale_session(home, 90)
+            second = _write_stale_session(
+                home,
+                90,
+                session_id="88888888-8888-4888-8888-888888888888",
+                day="02",
+            )
+            self._assert_session_cleanup_rejected(
+                root,
+                (home,),
+                session_values=("not-a-real-session",),
+                message_parts=("找不到会话 not-a-real-session",),
+                remaining=(first, second),
+            )
+
+    def test_sessions_duplicate_id_across_homes_is_rejected(self) -> None:
+        """跨账号同一会话 ID 必须改用完整路径，不能静默选中其中一个。"""
+
+        session_id = "77777777-7777-4777-8777-777777777777"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home_a = root / "home_a"
+            home_b = root / "home_b"
+            first = _write_stale_session(home_a, 90, session_id=session_id)
+            second = _write_stale_session(home_b, 90, session_id=session_id)
+            self._assert_session_cleanup_rejected(
+                root,
+                (home_a, home_b),
+                session_values=(session_id,),
+                message_parts=(
+                    f"会话 ID {session_id} 匹配到 2 个会话文件",
+                    str(first),
+                    str(second),
+                    "请改用完整 JSONL 路径",
+                ),
+                remaining=(first, second),
+            )
+
+            with mock.patch.dict(os.environ, _missing_provider_env(root)):
+                code = main(
+                    [
+                        "--state-dir",
+                        str(root / "state"),
+                        "--codex-home",
+                        str(home_a),
+                        "--codex-home",
+                        str(home_b),
+                        "sessions",
+                        "--clean",
+                        "--session",
+                        str(first),
+                        "--yes",
+                    ]
+                )
+
+            self.assertEqual(code, 0)
+            self.assertFalse(first.exists())
+            self.assertTrue(second.exists())
+
+    def test_sessions_preview_without_session_still_selects_by_age(self) -> None:
+        """不传 --session 时预览仍按天数选中过期会话。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            first = _write_stale_session(home, 90)
+            second = _write_stale_session(
+                home,
+                90,
+                session_id="88888888-8888-4888-8888-888888888888",
+                day="02",
+            )
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                code = main(
+                    [
+                        "--state-dir",
+                        str(root / "state"),
+                        "--codex-home",
+                        str(home),
+                        "sessions",
+                        "--clean",
+                        "--json",
+                    ]
+                )
+            first_exists = first.exists()
+            second_exists = second.exists()
+
+        preview = json.loads(buffer.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(preview["count"], 2)
+        self.assertTrue(first_exists)
+        self.assertTrue(second_exists)
+
+    def _assert_session_cleanup_rejected(
+        self,
+        root: Path,
+        homes: tuple[Path, ...],
+        session_values: tuple[str, ...],
+        message_parts: tuple[str, ...],
+        remaining: tuple[Path, ...],
+    ) -> None:
+        """确认 --clean/--archive --yes 在非法 --session 下都不执行。"""
+
+        for action in ("--clean", "--archive"):
+            argv = ["--state-dir", str(root / "state")]
+            for home in homes:
+                argv.extend(["--codex-home", str(home)])
+            argv.extend(["sessions", action, "--yes"])
+            for value in session_values:
+                argv.extend(["--session", value])
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                mock.patch.object(HousekeepingMonitor, "clean") as clean,
+                mock.patch.object(HousekeepingMonitor, "archive") as archive,
+                mock.patch.object(HousekeepingMonitor, "preview") as preview,
+                self.assertLogs(
+                    "a_token_monitor.cli.main",
+                    level="ERROR",
+                ) as captured,
+            ):
+                code = main(argv)
+            self.assertEqual(code, 2)
+            clean.assert_not_called()
+            archive.assert_not_called()
+            preview.assert_not_called()
+            log_text = "\n".join(captured.output)
+            for part in message_parts:
+                self.assertIn(part, log_text)
+            for path in remaining:
+                self.assertTrue(path.exists())
 
 
     def test_service_plist_prints_systemd_unit(self) -> None:

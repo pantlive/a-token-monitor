@@ -219,27 +219,53 @@ def _resolve_session_paths(
     monitor: HousekeepingMonitor,
     keys: Sequence[str] | None,
 ) -> tuple[str, ...]:
-    """把 --session 的会话 ID 或路径解析成可归档的 JSONL 路径。"""
+    """把 --session 的会话 ID 或路径解析成可归档的 JSONL 路径。
 
-    if not keys:
+    只有完全没传 ``--session``（``keys is None``）时才返回空元组，后续才能
+    按天数批量选取。显式空值、找不到或同一 ID 对应多个目录都会拒绝，避免
+    误把范围扩大成全部过期会话。
+    """
+
+    if keys is None:
         return ()
-    available = {item.session_id: str(item.path) for item in monitor.sessions()}
-    by_path = {str(item.path) for item in monitor.sessions()}
+    if not keys:
+        raise HousekeepingError("--session 不能为空")
+    sessions = monitor.sessions()
+    by_path = {str(item.path) for item in sessions}
+    by_id: dict[str, list[str]] = {}
+    for item in sessions:
+        by_id.setdefault(item.session_id, []).append(str(item.path))
     resolved: list[str] = []
-    for key in keys:
+    seen: set[str] = set()
+    for index, key in enumerate(keys, start=1):
         text = str(key).strip()
         if not text:
-            continue
+            raise HousekeepingError(
+                f"第 {index} 个 --session 是空值；这样会扩大清理范围，已拒绝"
+            )
         candidate = str(Path(text).expanduser())
+        matches: tuple[str, ...]
         if candidate in by_path:
-            resolved.append(candidate)
-            continue
-        match = available.get(text) or available.get(Path(text).stem)
-        if match is None:
+            matches = (candidate,)
+        else:
+            matches = tuple(
+                by_id.get(text) or by_id.get(Path(text).stem) or ()
+            )
+        if not matches:
             raise HousekeepingError(
                 f"找不到会话 {text}；可用 a-token-monitor sessions --all 查看会话 ID"
             )
-        resolved.append(match)
+        if len(matches) > 1:
+            listed = "、".join(matches)
+            raise HousekeepingError(
+                f"会话 ID {text} 匹配到 {len(matches)} 个会话文件：{listed}。"
+                "请改用完整 JSONL 路径。"
+            )
+        path = matches[0]
+        if path in seen:
+            continue
+        seen.add(path)
+        resolved.append(path)
     return tuple(resolved)
 
 

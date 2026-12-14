@@ -811,6 +811,7 @@ def _add_session_cleanup_options(parser: argparse.ArgumentParser) -> None:
         metavar="ID|PATH",
         help=(
             "只处理指定会话（session ID 或 JSONL 路径），可重复传入；"
+            "不能传空值；同一 ID 匹配多个会话时需改用路径；"
             "与 --archive/--clean 一起使用时忽略 --older-than"
         ),
     )
