@@ -7,7 +7,7 @@ import math
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, BinaryIO, Mapping, Sequence
 
 from ..local_agents import (
     CountedUsage,
@@ -38,6 +38,12 @@ _MODEL_LINE_HINTS = (
 
 
 _MAX_MODEL_LINE_BYTES = 64 * 1024
+
+
+# 中文注释：单行长度上限与单轮读取预算是两回事。预算不够读完一行时继续读完这一行，
+# 只有超过这个固定上限的行才分段跳过；取值与聚合器的单文件预算一致。
+_MAX_USAGE_LINE_BYTES = 4 * 1024 * 1024
+_USAGE_LINE_READ_CHUNK_BYTES = 64 * 1024
 
 
 def _token_usage_delta(
@@ -163,15 +169,26 @@ def _parse_usage_chunk(
             remaining = content[content_offset:]
             last_newline = remaining.rfind(b"\n")
             if last_newline < 0:
-                if reached_physical_eof:
-                    # 中文注释：EOF 半行不计入偏移，文件追加完成后会重新读取。
-                    next_offset = offset + content_offset
-                    reached_eof = True
-                else:
-                    # 中文注释：单行超过预算时分段跳过，防止一次读入超大工具输出。
-                    next_offset = offset + bytes_read
-                    discarding_oversized_line = True
                 complete_content = b""
+                # 中文注释：EOF 半行不计入偏移，文件追加完成后会重新读取。
+                next_offset = offset + content_offset
+                reached_eof = reached_physical_eof
+                # 中文注释：remaining 为空表示预算恰好停在行尾，没有半行需要续读。
+                if remaining and not reached_physical_eof:
+                    # 中文注释：本轮预算没读到一整行时续读这一行，保证偏移能前进。
+                    line, extra_bytes = _read_rest_of_line(handle, remaining)
+                    bytes_read += extra_bytes
+                    complete = line.endswith(b"\n")
+                    if len(line) > _MAX_USAGE_LINE_BYTES:
+                        # 中文注释：超长行分段跳过，防止一次读入超大工具输出；
+                        # 已经读到换行时整行丢弃完毕，不能再让下一行被跳过。
+                        next_offset += len(line)
+                        discarding_oversized_line = not complete
+                    elif complete:
+                        complete_content = line
+                        next_offset += len(line)
+                    else:
+                        reached_eof = True
             else:
                 complete_content = remaining[: last_newline + 1]
                 next_offset = offset + content_offset + len(complete_content)
@@ -310,6 +327,28 @@ def _parse_usage_chunk(
         bytes_read=bytes_read,
         reached_eof=reached_eof,
     )
+
+
+def _read_rest_of_line(handle: BinaryIO, head: bytes) -> tuple[bytes, int]:
+    """从当前位置续读 ``head`` 所在的行，返回该行和额外读取的字节数。
+
+    读到换行、文件末尾或长度超过 ``_MAX_USAGE_LINE_BYTES`` 时停止；返回的行
+    只有读到换行时才以换行结尾，换行之后多读的字节只计入读取量。
+    """
+
+    line = bytearray(head)
+    extra_bytes = 0
+    while len(line) <= _MAX_USAGE_LINE_BYTES:
+        chunk = handle.read(_USAGE_LINE_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        extra_bytes += len(chunk)
+        newline = chunk.find(b"\n")
+        if newline >= 0:
+            line += chunk[: newline + 1]
+            break
+        line += chunk
+    return bytes(line), extra_bytes
 
 
 def _next_delta(
