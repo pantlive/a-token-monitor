@@ -53,8 +53,7 @@ def _show_sessions(args: argparse.Namespace) -> int:
         homes=effective_dirs.provider_homes(("grok", "kimi", "dsh", "commandcode", "claude")),
     )
     try:
-        monitor.start()
-        monitor.run_once()
+        monitor.discover_once()
     finally:
         monitor.close()
 

@@ -412,10 +412,15 @@ class MultiAccountMonitor:
             if not self._should_log_advice(key, now):
                 continue
             self.logger.warning("长会话提醒：%s", reminder.get("message"))
+
+    def _run_maintenance(self, now: float) -> None:
+        """执行 daemon 生命周期专用的定期巡检与历史清理。"""
+
+        self._check_advice(now)
         self._maybe_cleanup_history(now)
 
     def _maybe_cleanup_history(self, now: float) -> None:
-        """按天执行一次历史数据清理;daemon 启动后首次巡检即执行一轮。
+        """按天执行一次历史数据清理；仅由 ``_run_maintenance`` 在 daemon 生命周期调用。
 
         中文注释:cleanup 内部已逐库容错,抛出异常表示至少一个库删除失败,
         此时 last_cleanup 仍保留部分结果,健康组件记为 failed。
@@ -547,43 +552,73 @@ class MultiAccountMonitor:
                     self.dashboard_account_metadata,
                 )
 
-    def start(self) -> None:
-        """启动所有账号；单个账号 App Server 失败不阻断其他账号。"""
+    def _start_accounts(self, *, attach_cycle_store: bool) -> None:
+        """启动全部账号监控器，按需绑定额度周期库。"""
 
-        if self._started:
-            return
-        self._ensure_quota_sampling()
         for item in self.account_monitors:
-            self._attach_cycle_store(item.monitor)
+            if attach_cycle_store:
+                self._attach_cycle_store(item.monitor)
             item.monitor.start(allow_app_server_failure=True)
             self.logger.info(
                 "账号 %s 已加入监控: CODEX_HOME=%s",
                 item.account.name,
                 item.account.home,
             )
+
+    def start(self) -> None:
+        """启动所有账号；单个账号 App Server 失败不阻断其他账号。"""
+
+        if self._started:
+            return
+        self._ensure_quota_sampling()
+        self._start_accounts(attach_cycle_store=True)
         if self._quota_sampler is not None and not self._quota_sampler.is_running:
             self._quota_sampler.start()
         self._started = True
 
+    def _run_round(
+        self,
+        now: float | None,
+        *,
+        with_sampling: bool,
+        poll_traffic: bool,
+    ) -> None:
+        """执行一轮账号发现与同步，按需开启后台采样与流量轮询。"""
+
+        try:
+            if not self._started:
+                if with_sampling:
+                    self.start()
+                else:
+                    self._start_accounts(attach_cycle_store=False)
+                    self._started = True
+            for item in self.account_monitors:
+                self._run_account_once(item, now=now)
+            if poll_traffic:
+                self._poll_traffic(now=now)
+        except Exception as error:
+            self.health.record_failure("main-loop", error)
+            raise
+        self.health.record_success("main-loop")
+
+    def discover_once(self, now: float | None = None) -> None:
+        """只执行一轮账号发现与同步，不启动后台采样、巡检或历史清理。
+
+        供 ``sessions`` 等一次性查询使用：不初始化 ``QuotaSampler``、
+        不轮询流量、不触发磁盘与长会话巡检、历史清理或后台索引线程。
+        """
+
+        self._run_round(now, with_sampling=False, poll_traffic=False)
+
     def run_once(self, now: float | None = None) -> None:
-        """对所有账号各执行一轮发现、额度刷新和用量索引。
+        """对所有账号各执行一轮发现、额度刷新和流量采集。
 
         中文注释：单个账号的异常只记入该账号的健康组件并继续其他账号，
         不再中断整轮（行为变更：原来是直接传播）；整轮级别的异常记入
         ``main-loop`` 组件后重抛。
         """
 
-        try:
-            if not self._started:
-                self.start()
-            for item in self.account_monitors:
-                self._run_account_once(item, now=now)
-            self._poll_traffic(now=now)
-            self._check_advice(time.time() if now is None else float(now))
-        except Exception as error:
-            self.health.record_failure("main-loop", error)
-            raise
-        self.health.record_success("main-loop")
+        self._run_round(now, with_sampling=True, poll_traffic=True)
 
     def _run_account_once(
         self,
@@ -743,6 +778,7 @@ class MultiAccountMonitor:
                 self.start()
                 while not self._stop_event.is_set():
                     self.run_once()
+                    self._run_maintenance(time.time())
                     self._stop_event.wait(self.config.scan_interval)
         except KeyboardInterrupt:
             self.logger.info("收到中断，保留所有账号状态并停止监控")
