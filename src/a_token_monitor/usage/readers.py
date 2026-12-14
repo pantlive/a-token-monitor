@@ -54,6 +54,7 @@ from .records import (
     _UsageParseState,
 )
 from .state import _AggregatorState
+from .store import SAVE_CONFLICT, SAVE_SAVED
 
 
 # 中文注释：同一签名下 OpenCode 库连续读取失败的次数上限，超过后接受旧结果。
@@ -98,10 +99,92 @@ class _FileReaderMixin(_AggregatorState):
         path: Path,
         maximum_bytes: int,
     ) -> _CachedFile | None:
-        """按偏移量读取追加内容；只有替换或截断时才重新解析。"""
+        """按偏移量读取追加内容；只有替换或截断时才重新解析。
+
+        追加所依据的检查点被别的实例推进时（见 ``_persist_file``），丢掉内存
+        缓存、按数据库里的最新检查点重新计算一次；仍然冲突就留到下一轮重试。
+        """
 
         if maximum_bytes <= 0:
             raise ValueError("maximum_bytes 必须大于 0")
+        self._persist_conflicts.discard(path)
+        result = self._read_file_once(path, maximum_bytes)
+        if path not in self._persist_conflicts:
+            return result
+        self._persist_conflicts.discard(path)
+        result = self._read_file_once(path, maximum_bytes)
+        if path not in self._persist_conflicts:
+            return result
+        self._persist_conflicts.discard(path)
+        self._retry_paths[path] = "用量索引检查点连续冲突，等待下一轮重试"
+        self._round_failures.add(path)
+        return None
+
+    def _persist_file(
+        self,
+        path: Path,
+        base: _CachedFile | None,
+        cached_file: _CachedFile,
+        total_deltas: tuple[UsageDelta, ...],
+        fallback_deltas: tuple[UsageDelta, ...],
+        replace: bool,
+    ) -> _CachedFile | None:
+        """先写持久索引，写入成功后才把新结果放进内存缓存。
+
+        ``base`` 是本次追加所依据的旧检查点；整份替换时不需要。
+        - 写入成功：发布到 ``_cache``，并记进本轮暂存集合，外层事务提交失败时
+          由聚合器统一作废；
+        - 检查点冲突：别的实例已经推进或删除了检查点，丢掉这个文件的内存
+          状态，由 ``_read_file`` 按数据库重新计算；
+        - 写入失败：丢掉内存状态并标记待重试，下一轮从数据库检查点继续。
+        后两种情况返回 None，本轮不计入这个文件。
+        """
+
+        if self._persistent is None:
+            self._cache[path] = cached_file
+            if replace:
+                self._rollups.pop(path, None)
+            return cached_file
+        expected = (
+            None
+            if replace or base is None
+            else (base.signature, base.next_offset)
+        )
+        outcome = self._persistent.save(
+            path,
+            cached_file,
+            total_deltas,
+            fallback_deltas,
+            replace_deltas=replace or base is None,
+            expected=expected,
+        )
+        if outcome == SAVE_SAVED:
+            self._cache[path] = cached_file
+            if replace:
+                self._rollups.pop(path, None)
+            self._staged_paths.add(path)
+            return cached_file
+        self._discard_cached(path)
+        if outcome == SAVE_CONFLICT:
+            self._persist_conflicts.add(path)
+        else:
+            self._retry_paths[path] = "写入用量索引失败，等待下一轮重试"
+            self._round_failures.add(path)
+        return None
+
+    def _discard_cached(self, path: Path) -> None:
+        """丢掉一个文件的全部内存解析状态，下次从数据库检查点重新加载。"""
+
+        self._cache.pop(path, None)
+        self._rollups.pop(path, None)
+        self._chat_partial.pop(path, None)
+
+    def _read_file_once(
+        self,
+        path: Path,
+        maximum_bytes: int,
+    ) -> _CachedFile | None:
+        """按文件类型分派到具体读取器。"""
 
         grok_home = self._grok_home_for_log(path)
         if grok_home is not None:
@@ -193,16 +276,14 @@ class _FileReaderMixin(_AggregatorState):
                 complete=parsed.reached_eof,
             )
             replace_deltas = True
-        self._cache[path] = cached_file
-        if self._persistent is not None:
-            self._persistent.save(
-                path,
-                cached_file,
-                parsed.total_deltas,
-                parsed.fallback_deltas,
-                replace_deltas=replace_deltas,
-            )
-        return cached_file
+        return self._persist_file(
+            path,
+            cached,
+            cached_file,
+            parsed.total_deltas,
+            parsed.fallback_deltas,
+            replace=replace_deltas,
+        )
 
     def _cached_paths(
         self,
@@ -306,8 +387,7 @@ class _FileReaderMixin(_AggregatorState):
             last_read_bytes=parsed.bytes_read,
             complete=parsed.reached_eof,
         )
-        self._store_replaced(path, cached_file, deltas)
-        return cached_file
+        return self._store_replaced(path, cached_file, deltas)
 
     def _opencode_home_for(self, path: Path) -> Path | None:
         for home in self._homes["opencode"]:
@@ -382,8 +462,7 @@ class _FileReaderMixin(_AggregatorState):
                 last_read_bytes=0,
                 complete=True,
             )
-            self._store_replaced(path, fallback, previous)
-            return fallback
+            return self._store_replaced(path, fallback, previous)
         self._opencode_failures.pop((path, signature), None)
         deltas = tuple(_delta_from_counted(event) for event in events)
         cached_file = _CachedFile(
@@ -399,8 +478,7 @@ class _FileReaderMixin(_AggregatorState):
             last_read_bytes=signature[2],
             complete=True,
         )
-        self._store_replaced(path, cached_file, deltas)
-        return cached_file
+        return self._store_replaced(path, cached_file, deltas)
 
     def _current_signature(self, path: Path) -> tuple[int, int, int] | None:
         """返回与 ``_read_file`` 一致的文件签名；OpenCode 库要带上 WAL。"""
@@ -494,8 +572,7 @@ class _FileReaderMixin(_AggregatorState):
             last_read_bytes=parsed.bytes_read,
             complete=parsed.reached_eof,
         )
-        self._store_replaced(path, cached_file, deltas)
-        return cached_file
+        return self._store_replaced(path, cached_file, deltas)
 
     def _read_chat_blob(
         self,
@@ -505,7 +582,7 @@ class _FileReaderMixin(_AggregatorState):
         modified_at: float,
         product: str,
         project: str | None,
-    ) -> _CachedFile:
+    ) -> _CachedFile | None:
         if size > 32 * 1024 * 1024:
             cached_file = _CachedFile(
                 signature=signature,
@@ -516,8 +593,7 @@ class _FileReaderMixin(_AggregatorState):
                 last_read_bytes=0,
                 complete=True,
             )
-            self._store_replaced(path, cached_file, ())
-            return cached_file
+            return self._store_replaced(path, cached_file, ())
         events = parse_chat_blob(
             path,
             product="cursor" if product == "cursor" else "gemini",
@@ -546,8 +622,7 @@ class _FileReaderMixin(_AggregatorState):
             last_read_bytes=size,
             complete=True,
         )
-        self._store_replaced(path, cached_file, deltas)
-        return cached_file
+        return self._store_replaced(path, cached_file, deltas)
 
     def _load_cached(self, path: Path) -> _CachedFile | None:
         cached = self._cache.get(path)
@@ -562,19 +637,17 @@ class _FileReaderMixin(_AggregatorState):
         path: Path,
         cached_file: _CachedFile,
         deltas: tuple[UsageDelta, ...],
-    ) -> None:
+    ) -> _CachedFile | None:
         """整表替换这一文件的增量。同 ID 覆盖后不能再按尾部追加。"""
 
-        self._cache[path] = cached_file
-        self._rollups.pop(path, None)
-        if self._persistent is not None:
-            self._persistent.save(
-                path,
-                cached_file,
-                deltas,
-                (),
-                replace_deltas=True,
-            )
+        return self._persist_file(
+            path,
+            None,
+            cached_file,
+            deltas,
+            (),
+            replace=True,
+        )
 
     def _grok_home_for_log(self, path: Path) -> Path | None:
         """判断路径是否为某个 GROK_HOME 的统一用量日志。"""
@@ -700,16 +773,14 @@ class _FileReaderMixin(_AggregatorState):
             )
             replace_deltas = True
             persist_deltas = new_deltas
-        self._cache[path] = cached_file
-        if self._persistent is not None:
-            self._persistent.save(
-                path,
-                cached_file,
-                persist_deltas,
-                (),
-                replace_deltas=replace_deltas,
-            )
-        return cached_file
+        return self._persist_file(
+            path,
+            cached,
+            cached_file,
+            persist_deltas,
+            (),
+            replace=replace_deltas,
+        )
 
     def _kimi_home_for_wire(self, path: Path) -> Path | None:
         """判断路径是否为某个 KIMI_CODE_HOME 的会话 wire 日志。"""
@@ -840,16 +911,14 @@ class _FileReaderMixin(_AggregatorState):
             )
             replace_deltas = True
             persist_deltas = new_deltas
-        self._cache[path] = cached_file
-        if self._persistent is not None:
-            self._persistent.save(
-                path,
-                cached_file,
-                persist_deltas,
-                (),
-                replace_deltas=replace_deltas,
-            )
-        return cached_file
+        return self._persist_file(
+            path,
+            cached,
+            cached_file,
+            persist_deltas,
+            (),
+            replace=replace_deltas,
+        )
 
     def _read_claude_transcript(
         self,
@@ -953,16 +1022,14 @@ class _FileReaderMixin(_AggregatorState):
             )
             replace_deltas = True
             persist_deltas = new_deltas
-        self._cache[path] = cached_file
-        if self._persistent is not None:
-            self._persistent.save(
-                path,
-                cached_file,
-                persist_deltas,
-                (),
-                replace_deltas=replace_deltas,
-            )
-        return cached_file
+        return self._persist_file(
+            path,
+            cached,
+            cached_file,
+            persist_deltas,
+            (),
+            replace=replace_deltas,
+        )
 
     def _read_dsh_projcache(
         self,
@@ -1060,13 +1127,11 @@ class _FileReaderMixin(_AggregatorState):
             )
             replace_deltas = True
             persist_deltas = new_deltas
-        self._cache[path] = cached_file
-        if self._persistent is not None:
-            self._persistent.save(
-                path,
-                cached_file,
-                persist_deltas,
-                (),
-                replace_deltas=replace_deltas,
-            )
-        return cached_file
+        return self._persist_file(
+            path,
+            cached,
+            cached_file,
+            persist_deltas,
+            (),
+            replace=replace_deltas,
+        )

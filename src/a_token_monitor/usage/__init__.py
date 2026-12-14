@@ -32,6 +32,7 @@ from .aggregates import (
 )
 from .aggregator import (
     UsageAggregator,
+    UsageIndexCommitError,
 )
 from .periods import (
     calendar_day_start,
@@ -69,6 +70,7 @@ __all__ = [
     "TokenUsage",
     "UsageAggregator",
     "UsageDelta",
+    "UsageIndexCommitError",
     "_UsageAggregate",
     "_UsageIndexStore",
     "_UsageSource",

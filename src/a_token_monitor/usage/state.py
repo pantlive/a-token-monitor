@@ -32,6 +32,14 @@ class _AggregatorState:
     _rollups: dict[Path, _FileRollup]
     _chat_partial: dict[Path, tuple[Any, ...]]
     _opencode_failures: dict[tuple[Path, tuple[int, int, int]], int]
+    # 中文注释：本轮已写进索引事务、等待提交的文件；提交失败时据此作废内存缓存。
+    _staged_paths: set[Path]
+    # 中文注释：写索引失败或检查点连续冲突、等待下一轮重试的文件及原因。
+    _retry_paths: dict[Path, str]
+    # 中文注释：本轮新出现的写入失败，非空时本轮不发布快照。
+    _round_failures: set[Path]
+    # 中文注释：本次读取中遇到检查点冲突的文件，由 _read_file 决定是否重算。
+    _persist_conflicts: set[Path]
     _search_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]]
     _discovered: TimedCache[Path, tuple[Path, ...]]
     _grok_sessions: TimedCache[Path, dict[str, GrokSessionInfo]]

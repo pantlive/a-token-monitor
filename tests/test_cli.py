@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import argparse
 import json
 import os
 import socket
@@ -21,7 +22,7 @@ from a_token_monitor.accounts import build_account_specs
 from a_token_monitor.alerts import TrafficAlertStore
 from a_token_monitor.cli import build_parser, main
 from a_token_monitor.cli.daemon import _monitor
-from a_token_monitor.cli.disk import _resolve_session_paths
+from a_token_monitor.cli.disk import _active_session_paths, _resolve_session_paths
 from a_token_monitor.cli.parser import default_state_dir
 from a_token_monitor.cli.service import _service_config
 from a_token_monitor.cli.sessions import _session_usage_note
@@ -1442,6 +1443,51 @@ class CliTests(unittest.TestCase):
                 )
 
         self.assertEqual(code, 2)
+
+    def test_active_session_paths_reuses_monitor_but_requeries(self) -> None:
+        """回调只构造一次监控器，每次调用仍重新查询注册表和外部进程。"""
+
+        registry = mock.Mock()
+        registry.list_sessions.side_effect = [
+            [mock.Mock(pids=(1,), jsonl_path="/sessions/a.jsonl")],
+            [
+                mock.Mock(pids=(1,), jsonl_path="/sessions/a.jsonl"),
+                mock.Mock(pids=(2,), jsonl_path="/sessions/b.jsonl"),
+                mock.Mock(pids=(), jsonl_path="/sessions/c.jsonl"),
+            ],
+        ]
+        monitor = mock.Mock(account_monitors=[mock.Mock(registry=registry)])
+        dirs = mock.Mock()
+        dirs.provider_homes.return_value = {}
+        args = argparse.Namespace(state_dir=Path("/state"))
+        with mock.patch(
+            "a_token_monitor.cli.disk.MultiAccountMonitor", return_value=monitor
+        ) as factory, mock.patch(
+            "a_token_monitor.cli.disk._effective_scan_dirs", return_value=dirs
+        ) as effective, mock.patch(
+            "a_token_monitor.cli.disk._accounts", return_value=()
+        ), mock.patch(
+            "a_token_monitor.cli.disk.external_active_session_paths",
+            side_effect=[set(), {"/sessions/x.jsonl"}],
+        ) as external:
+            collect = _active_session_paths(args)
+            first = collect()
+            second = collect()
+
+        self.assertEqual(factory.call_count, 1)
+        self.assertEqual(effective.call_count, 1)
+        self.assertEqual(registry.list_sessions.call_count, 2)
+        registry.list_sessions.assert_called_with(active_only=True)
+        self.assertEqual(external.call_count, 2)
+        self.assertEqual(first, {str(Path("/sessions/a.jsonl"))})
+        self.assertEqual(
+            second,
+            {
+                str(Path("/sessions/a.jsonl")),
+                str(Path("/sessions/b.jsonl")),
+                "/sessions/x.jsonl",
+            },
+        )
 
     def test_resolve_session_paths_none_allows_age_filter(self) -> None:
         """没传 --session 时返回空元组，后续才能按天数批量选取。"""

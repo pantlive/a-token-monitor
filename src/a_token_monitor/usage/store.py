@@ -40,7 +40,34 @@ from .search import (
 
 
 # 中文注释：解析规则变化时必须升版本，避免沿用错误的历史增量。
-_USAGE_INDEX_VERSION = 6
+# 7：多个实例共用索引时，旧版本按各自内存里的过期偏移重复追加增量，同一段 JSONL
+#    可能被记了两次。重复行无法可靠识别（相同 token 数的请求本身就可能重复出现），
+#    所以不按 token 值去重，而是清空后按原始文件重建。
+_USAGE_INDEX_VERSION = 7
+
+# 中文注释：save() 的结果。saved 表示已写入（事务内还要等外层提交）；conflict 表示
+# 追加所依据的检查点已被别的实例推进或删除，本次什么都没写；failed 表示写入出错。
+SAVE_SAVED = "saved"
+SAVE_CONFLICT = "conflict"
+SAVE_FAILED = "failed"
+
+
+class _TransactionResult:
+    """``_UsageIndexStore.transaction()`` 的结果，上下文退出后才最终确定。
+
+    - ``shared``：True 表示上下文内的写入共用一个连接、最后统一提交；False 表示
+      打不开共享连接，退回逐次短连接（每次 ``save`` 自己提交，结果以返回值为准）。
+    - ``ok``：共享连接的提交是否成功；退回短连接时恒为 True。
+    - ``error``：提交失败或退回短连接的原因，没有时为 None。
+    """
+
+    __slots__ = ("shared", "ok", "error")
+
+    def __init__(self, shared: bool, error: str | None = None) -> None:
+        self.shared = shared
+        self.ok = True
+        self.error = error
+
 
 
 
@@ -404,40 +431,49 @@ class _UsageIndexStore:
         return result
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> Iterator[_TransactionResult]:
         """让本线程在上下文内共用一个连接，结束时统一提交一次。
 
         中文注释：DELETE 日志模式下每次提交都要 fsync，逐文件短连接提交会把
         一轮几十个文件的写入放大成几十次刷盘。上下文内 ``save``/``load`` 复用
         同一连接，每个文件的写入放在独立 SAVEPOINT 里，单个文件失败只回滚
         它自己；上下文外仍是原来的短连接行为。打不开连接时退回短连接。
+
+        产出 ``_TransactionResult``，退出上下文后看 ``ok`` 判断提交是否成功：
+        提交失败时整轮写入都已回滚，调用方必须作废据此推进的内存缓存。
         """
 
-        if getattr(self._local, "connection", None) is not None:
-            # 中文注释：嵌套调用直接复用外层事务，由外层负责提交。
-            yield
+        outer = getattr(self._local, "result", None)
+        if getattr(self._local, "connection", None) is not None and outer is not None:
+            # 中文注释：嵌套调用直接复用外层事务，由外层负责提交并填写结果。
+            yield outer
             return
         try:
             connection = self._connect()
-        except (OSError, sqlite3.DatabaseError):
-            yield
+        except (OSError, sqlite3.DatabaseError) as error:
+            yield _TransactionResult(shared=False, error=_error_text(error))
             return
         try:
             connection.execute("BEGIN")
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as error:
             connection.close()
-            yield
+            yield _TransactionResult(shared=False, error=_error_text(error))
             return
+        result = _TransactionResult(shared=True)
         self._local.connection = connection
+        self._local.result = result
         try:
-            yield
+            yield result
         finally:
             self._local.connection = None
+            self._local.result = None
             try:
                 # 中文注释：上下文里抛出异常时也提交已经写好的文件，保持和
                 # 内存缓存一致；之前的逐文件提交语义也是做完一个算一个。
                 connection.commit()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as error:
+                result.ok = False
+                result.error = _error_text(error)
                 try:
                     connection.rollback()
                 except sqlite3.DatabaseError:
@@ -457,12 +493,20 @@ class _UsageIndexStore:
             yield connection
 
     @contextmanager
-    def _write_connection(self) -> Iterator[sqlite3.Connection]:
-        """事务内用 SAVEPOINT 包住一次写入，否则用短连接独立提交。"""
+    def _write_connection(
+        self, immediate: bool = False
+    ) -> Iterator[sqlite3.Connection]:
+        """事务内用 SAVEPOINT 包住一次写入，否则用短连接独立提交。
+
+        ``immediate`` 让短连接一开始就拿写锁，先读后写的检查（例如核对检查点）
+        与随后的写入之间不会被别的实例插队。
+        """
 
         shared = getattr(self._local, "connection", None)
         if shared is None:
             with closing(self._connect()) as connection, connection:
+                if immediate:
+                    connection.execute("BEGIN IMMEDIATE")
                 yield connection
             return
         shared.execute("SAVEPOINT usage_write")
@@ -836,11 +880,46 @@ class _UsageIndexStore:
         total_deltas: tuple[UsageDelta, ...],
         fallback_deltas: tuple[UsageDelta, ...],
         replace_deltas: bool,
-    ) -> None:
-        """保存文件检查点，只追加本轮新产生的增量。"""
+        expected: tuple[tuple[int, int, int], int] | None = None,
+    ) -> str:
+        """保存文件检查点，只追加本轮新产生的增量。
+
+        ``expected`` 是这次追加所依据的检查点：``(签名, next_offset)``。追加
+        （``replace_deltas=False``）时在同一个写事务里先核对数据库里的当前
+        检查点，不存在或不一致说明别的实例已经推进或删除了它，返回
+        ``SAVE_CONFLICT`` 且不写任何东西，避免同一段 JSONL 被追加两次。
+        整份替换不依赖旧检查点，传 None 即可。
+
+        返回 ``SAVE_SAVED`` / ``SAVE_CONFLICT`` / ``SAVE_FAILED``。处在
+        ``transaction()`` 里时 ``SAVE_SAVED`` 还要等外层提交成功才算落盘。
+        """
 
         try:
-            with self._write_connection() as connection:
+            with self._write_connection(immediate=True) as connection:
+                if not replace_deltas and expected is not None:
+                    row = connection.execute(
+                        """
+                        SELECT inode, mtime_ns, file_size, next_offset
+                        FROM usage_file_state
+                        WHERE path = ?
+                        """,
+                        (str(path),),
+                    ).fetchone()
+                    current = (
+                        None
+                        if row is None
+                        else ((int(row[0]), int(row[1]), int(row[2])), int(row[3]))
+                    )
+                    expected_key = (
+                        (
+                            int(expected[0][0]),
+                            int(expected[0][1]),
+                            int(expected[0][2]),
+                        ),
+                        int(expected[1]),
+                    )
+                    if current != expected_key:
+                        raise _CheckpointConflict()
                 if replace_deltas:
                     connection.execute(
                         "DELETE FROM usage_delta WHERE path = ?",
@@ -888,9 +967,12 @@ class _UsageIndexStore:
                         _state_to_json(cached_file.state),
                     ),
                 )
+        except _CheckpointConflict:
+            return SAVE_CONFLICT
         except (OSError, OverflowError, TypeError, ValueError, sqlite3.DatabaseError):
-            # 中文注释：持久化失败只损失下次启动的缓存，不中断额度监控。
-            return
+            # 中文注释：持久化失败不中断额度监控，由调用方作废内存缓存并重试。
+            return SAVE_FAILED
+        return SAVE_SAVED
 
     def prune(self, paths: Mapping[Path, Any]) -> bool:
         """删除已经不在当前扫描范围的文件索引；写入失败时返回 False。"""
@@ -975,6 +1057,17 @@ class _UsageIndexStore:
             # 中文注释：账号表写入失败只影响分组展示，不影响 token 索引。
             return False
         return True
+
+
+class _CheckpointConflict(Exception):
+    """追加所依据的检查点与数据库不一致，用于回滚当前 SAVEPOINT。"""
+
+
+def _error_text(error: BaseException) -> str:
+    """把数据库异常转成简短文字，供健康摘要显示。"""
+
+    text = str(error).strip()
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
 def _cached_file_from_rows(

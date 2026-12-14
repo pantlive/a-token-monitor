@@ -55,6 +55,8 @@ _MAX_TASKS = 10
 # 中文注释：会话清单带 10 秒缓存，避免网页每 5 秒轮询都重新扫描目录。
 _SESSIONS_CACHE_SECONDS = 10.0
 _MANIFEST_SUFFIX = ".manifest.json"
+# 中文注释：批量删除时活动会话名单的快照有效期；超时才重新读取。
+_ACTIVE_SNAPSHOT_TTL_SECONDS = 1.0
 _UNKNOWN_PROJECT = "未知项目"
 # 中文注释：项目归属只读文件头部一小段，避免为大会话文件付出整文件 IO。
 _HEAD_READ_BYTES = 64 * 1024
@@ -711,6 +713,8 @@ class HousekeepingMonitor:
             raise HousekeepingError("没有配置归档目录")
         observed_at = time.time() if now is None else float(now)
         plan = self.plan(criteria, now=observed_at)
+        # 中文注释：plan.total_bytes 每次访问都会重新求和，这里只算一次并复用。
+        plan_bytes = plan.total_bytes
         if plan.count == 0:
             return {
                 "action": "archive",
@@ -752,15 +756,15 @@ class HousekeepingMonitor:
                         done=index,
                         total=plan.count,
                         bytes_done=bytes_done,
-                        total_bytes=plan.total_bytes,
+                        total_bytes=plan_bytes,
                     )
             _report_progress(
                 progress,
                 phase="verify",
                 done=plan.count,
                 total=plan.count,
-                bytes_done=plan.total_bytes,
-                total_bytes=plan.total_bytes,
+                bytes_done=plan_bytes,
+                total_bytes=plan_bytes,
             )
             missing = _missing_members(temporary, plan.files)
             if missing:
@@ -791,6 +795,7 @@ class HousekeepingMonitor:
             total=plan.count,
             active_paths=self.active_paths,
             signatures=signatures,
+            total_bytes=plan_bytes,
         )
         self._invalidate_sessions()
         # 中文注释：实际减少的占用 = 已删掉的原文件 - 新生成的归档；删除失败的仍占磁盘。
@@ -805,7 +810,7 @@ class HousekeepingMonitor:
             "archive": str(archive_path),
             "archive_sha256": archive_digest,
             "count": plan.count,
-            "bytes": plan.total_bytes,
+            "bytes": plan_bytes,
             "archive_bytes": archive_bytes,
             "deleted_bytes": deleted_bytes,
             "saved_bytes": saved_bytes,
@@ -823,7 +828,7 @@ class HousekeepingMonitor:
         self.logger.info(
             "已归档 %d 个会话文件（%s）到 %s，归档大小 %s，减少磁盘占用 %s",
             plan.count,
-            format_bytes(plan.total_bytes),
+            format_bytes(plan_bytes),
             archive_path,
             format_bytes(archive_bytes),
             format_bytes(saved_bytes),
@@ -831,7 +836,7 @@ class HousekeepingMonitor:
         return {
             "action": "archive",
             "count": plan.count,
-            "bytes": plan.total_bytes,
+            "bytes": plan_bytes,
             "archive_bytes": archive_bytes,
             "deleted_bytes": deleted_bytes,
             "saved_bytes": saved_bytes,
@@ -868,11 +873,13 @@ class HousekeepingMonitor:
             raise HousekeepingError("清理会删除会话文件，需要显式确认")
         observed_at = time.time() if now is None else float(now)
         plan = self.plan(criteria, now=observed_at)
+        plan_bytes = plan.total_bytes
         deleted, failed = _delete_files(
             plan.files,
             progress=progress,
             total=plan.count,
             active_paths=self.active_paths,
+            total_bytes=plan_bytes,
         )
         self._invalidate_sessions()
         deleted_bytes = _deleted_bytes(plan.files, deleted)
@@ -880,12 +887,12 @@ class HousekeepingMonitor:
             self.logger.info(
                 "已清理 %d 个会话文件（%s）",
                 len(deleted),
-                format_bytes(plan.total_bytes),
+                format_bytes(plan_bytes),
             )
         return {
             "action": "clean",
             "count": plan.count,
-            "bytes": plan.total_bytes,
+            "bytes": plan_bytes,
             "archive_bytes": 0,
             "deleted_bytes": deleted_bytes,
             "saved_bytes": deleted_bytes,
@@ -1603,21 +1610,35 @@ def _delete_files(
     *,
     active_paths: Callable[[], set[str]] | None = None,
     signatures: Mapping[Path, tuple[int, ...]] | None = None,
+    total_bytes: int | None = None,
+    active_ttl: float = _ACTIVE_SNAPSHOT_TTL_SECONDS,
 ) -> tuple[list[str], list[dict[str, str]]]:
-    """删除文件，返回成功路径和失败原因。"""
+    """删除文件，返回成功路径和失败原因。
+
+    中文注释：活动路径按带时效的快照读取，超过 ``active_ttl`` 秒才重新取，
+    避免每个文件都扫一遍注册表和进程；逐文件的签名、大小、mtime 核对不变。
+    """
 
     deleted: list[str] = []
     failed: list[dict[str, str]] = []
     total_count = total if total is not None else len(files)
-    total_bytes = sum(item.size for item in files)
+    if total_bytes is None:
+        total_bytes = sum(item.size for item in files)
     bytes_done = 0
+    snapshot: set[str] | None = None
+    snapshot_at = 0.0
     for index, item in enumerate(files, start=1):
         try:
-            # 中文注释：名单读取失败时直接跳过删除，不能把失败当成没有活动会话。
-            if active_paths is not None and _path_is_protected(
-                item.path, active_paths()
-            ):
-                raise HousekeepingError("会话重新开始运行，已保留原文件")
+            # 中文注释：名单读取失败时直接跳过删除，不能把失败当成没有活动会话；
+            # 失败后不缓存，下一个文件会重新读取。
+            if active_paths is not None:
+                now_mono = time.monotonic()
+                if snapshot is None or now_mono - snapshot_at >= active_ttl:
+                    snapshot = None
+                    snapshot = active_paths()
+                    snapshot_at = time.monotonic()
+                if _path_is_protected(item.path, snapshot):
+                    raise HousekeepingError("会话重新开始运行，已保留原文件")
             signature = _session_file_signature(item.path)
             expected = signatures.get(item.path) if signatures is not None else None
             if (

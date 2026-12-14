@@ -21,7 +21,9 @@ from a_token_monitor.housekeeping import (
     DiskThresholds,
     HousekeepingError,
     HousekeepingMonitor,
+    CleanupPlan,
     _archive_member_name,
+    _delete_files,
     _member_anchors,
     default_sessions_root,
     empty_housekeeping_report,
@@ -1861,6 +1863,170 @@ class ProjectCriteriaFilterTests(unittest.TestCase):
         beta = with_criteria["/home/user/proj-b"]
         self.assertEqual(beta["files"], 1)
         self.assertEqual(beta["selected_files"], 1)
+
+
+class BatchArchiveEfficiencyTests(unittest.TestCase):
+    """批量归档复用计划总大小和活动名单快照，删除前仍逐个核对。"""
+
+    def _sessions(self, home: Path, count: int) -> list[Path]:
+        return [
+            _old_session(
+                home,
+                "20260601",
+                f"{index:08x}-1234-4234-8234-123456789abc",
+                256,
+                100,
+            )
+            for index in range(count)
+        ]
+
+    def test_archive_100_files_reuses_total_and_active_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            sessions = self._sessions(home, 100)
+            calls = {"active": 0, "total": 0}
+
+            def active() -> set[str]:
+                calls["active"] += 1
+                return set()
+
+            monitor = _monitor(root, home)
+            monitor.active_paths = active
+            original_total = CleanupPlan.total_bytes.fget
+            assert original_total is not None
+
+            def counted_total(plan: CleanupPlan) -> int:
+                calls["total"] += 1
+                return original_total(plan)
+
+            with mock.patch.object(
+                CleanupPlan, "total_bytes", property(counted_total)
+            ):
+                result = monitor.archive(
+                    CleanupCriteria(older_than_days=30),
+                    confirm=True,
+                )
+            remaining = [path for path in sessions if path.exists()]
+
+        self.assertEqual(result["count"], 100)
+        self.assertEqual(result["deleted"], 100)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(result["bytes"], 100 * 256)
+        self.assertEqual(remaining, [])
+        self.assertEqual(calls["total"], 1)
+        # 计划阶段 1 次 + 删除阶段的快照，远少于逐文件的 101 次。
+        self.assertLessEqual(calls["active"], 10)
+
+    def test_clean_sums_total_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            self._sessions(home, 20)
+            monitor = _monitor(root, home)
+            original_total = CleanupPlan.total_bytes.fget
+            assert original_total is not None
+            calls = {"total": 0}
+
+            def counted_total(plan: CleanupPlan) -> int:
+                calls["total"] += 1
+                return original_total(plan)
+
+            with mock.patch.object(
+                CleanupPlan, "total_bytes", property(counted_total)
+            ):
+                result = monitor.clean(
+                    CleanupCriteria(older_than_days=30),
+                    confirm=True,
+                )
+
+        self.assertEqual(result["deleted"], 20)
+        self.assertEqual(result["bytes"], 20 * 256)
+        self.assertEqual(calls["total"], 1)
+
+    def test_file_turning_active_or_changing_before_delete_is_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            sessions = self._sessions(home, 5)
+            active: set[str] = set()
+            monitor = _monitor(root, home)
+            monitor.active_paths = lambda: set(active)
+            became_active = sessions[1]
+            rewritten = sessions[3]
+
+            def progress(event: dict) -> None:
+                # 压缩和校验完成后、删除开始前：一个会话恢复运行，另一个被同尺寸改写。
+                if event["phase"] != "verify":
+                    return
+                active.add(str(became_active))
+                stamp = rewritten.stat().st_mtime
+                rewritten.write_bytes(b"y" * 256)
+                os.utime(rewritten, (stamp, stamp))
+
+            result = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+                progress=progress,
+            )
+            kept = {path for path in sessions if path.exists()}
+
+        self.assertEqual(result["deleted"], 3)
+        self.assertEqual(kept, {became_active, rewritten})
+        failed = {item["path"]: item["error"] for item in result["failed"]}
+        self.assertEqual(set(failed), {str(became_active), str(rewritten)})
+        self.assertIn("重新开始运行", failed[str(became_active)])
+        self.assertIn("发生变化", failed[str(rewritten)])
+
+    def test_active_snapshot_refreshes_after_ttl_and_failure_is_not_cached(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            self._sessions(home, 3)
+            monitor = _monitor(root, home)
+            plan = monitor.plan(CleanupCriteria(older_than_days=30))
+            calls = {"count": 0}
+
+            def flaky() -> set[str]:
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise HousekeepingError("无法读取活动会话")
+                return set()
+
+            deleted, failed = _delete_files(
+                plan.files,
+                active_paths=flaky,
+                total_bytes=plan.total_bytes,
+            )
+
+        # 读取名单失败的那个文件保留并计入失败，下一个文件重新读取名单。
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["path"], str(plan.files[0].path))
+        self.assertEqual(len(deleted), 2)
+        self.assertEqual(calls["count"], 2)
+
+    def test_active_snapshot_ttl_zero_rereads_every_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            self._sessions(home, 4)
+            monitor = _monitor(root, home)
+            plan = monitor.plan(CleanupCriteria(older_than_days=30))
+            calls = {"count": 0}
+
+            def active() -> set[str]:
+                calls["count"] += 1
+                return set()
+
+            deleted, failed = _delete_files(
+                plan.files, active_paths=active, active_ttl=0.0
+            )
+
+        self.assertEqual(len(deleted), 4)
+        self.assertEqual(failed, [])
+        self.assertEqual(calls["count"], 4)
 
 
 class ActiveDirectoryProtectionTests(unittest.TestCase):

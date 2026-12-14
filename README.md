@@ -639,11 +639,25 @@ Uninstalling the service never deletes monitoring data. Files in the state direc
 | `scan-dirs.json` | Web scan-directory overrides saved from the settings page |
 | `settings.json` | Web retention overrides and the time zone setting saved from the settings page |
 | `archives/` | Session archives: `sessions-*.tar.gz` (legacy `codex-sessions-*` archives still restore) plus `.manifest.json` |
+| `prompts.sqlite3` | Prompt index: past prompts, redacted and truncated to 4 KiB, plus per-session file signatures (created only when content excerpts are enabled; see below) |
 | `redact/` | Redaction: `config.json` rules, `web.json` proxy settings from the settings page, `key` placeholder key, `vault.json` placeholder table, `events.jsonl` / `stats.json` interception log and totals, `backups/` agent config backups |
 
-Besides pages and read-only endpoints, the Dashboard accepts only a few write endpoints
-(`POST /api/alerts`, `POST /api/housekeeping`, and the settings page's scan-directory,
-history and time-zone endpoints). All of them require `Content-Type: application/json` and enforce a
+The prompt index `prompts.sqlite3` is built only when content excerpts are enabled: a
+`daemon` / Dashboard started with `--alert-context-content` and a state directory scans
+session logs incrementally in the background, and `prompts search --alert-context-content`
+also brings the same file up to date before querying. Only user prompts are stored; common
+tokens, passwords and API keys are redacted first, then the text is truncated to 4 KiB of
+UTF-8. Unchanged session files are compared by signature and not re-read. The file is created
+with mode 0600. To get rid of it, drop `--alert-context-content` (reinstall the service if you
+used `service install`), stop the daemon and delete `prompts.sqlite3`; it will not be recreated.
+
+Besides pages and read-only endpoints, the Dashboard accepts only these write endpoints:
+`POST /api/alerts` (mark alerts read, clear history), `/api/housekeeping` (archive, clean,
+restore), `/api/scan-dirs`, `/api/history`, `/api/timezone` (settings page scan directories,
+history data and time zone), `/api/update` (check for updates now), `/api/packages` (old-version leftover
+cleanup, off by default), `/api/redact` (redaction switches and rules), `/api/subscription-prices`
+(plans and monthly fees) and `/api/banked-resets` (banked reset cards).
+All of them require `Content-Type: application/json` and enforce a
 request-body size limit; POST to any other path returns 405. The page has no
 authentication by default, so when you expose it to the local network with
 `--dashboard-host 0.0.0.0`, make sure the other devices on that network are trusted.
