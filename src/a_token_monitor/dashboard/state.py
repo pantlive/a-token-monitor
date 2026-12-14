@@ -374,8 +374,14 @@ def build_multi_dashboard_state(
     recent_files: _RecentFileCache | None = None,
     *,
     quota_baselines: ProviderQuotaBaselineStore | None = None,
+    sample_speed: bool = True,
 ) -> dict[str, Any]:
-    """合并多个账号状态，同时保留每个账号独立的额度快照。"""
+    """合并多个账号状态，同时保留每个账号独立的额度快照。
+
+    ``sample_speed=False`` 时不采样速度（``speed`` 字段是空结构），而是把补采
+    需要的「目录 → 账号归组键」放在内部字段 ``SPEED_KEYS_FIELD`` 里，由调用方
+    取出后每次请求自己调 :func:`apply_live_speed`。这个内部字段不能发给前端。
+    """
 
     metadata_by_profile = account_metadata or {}
     account_states: list[dict[str, Any]] = []
@@ -531,41 +537,10 @@ def build_multi_dashboard_state(
         if usage_aggregator is not None
         else UsageAggregator.empty_snapshot()
     )
-    # 中文注释：实时速度只从本地会话日志采样（每次状态刷新一次），不读提示词。
-    if speed is not None:
-        speed.sample_sessions(sessions)
-        # 中文注释：Claude / Grok / Kimi / DSH / Command Code 的会话不一定在
-        # ``sessions`` 里（没有活动进程就不入表），按 provider 目录直接找最近
-        # 改动的会话文件补采，否则这些账号永远没有速度。补采必须沿用账号卡片
-        # 的归组键，不然同一份日志会被当成两个账号重复计入概览合计。
-        speed.sample_sessions(
-            _recent_provider_files(
-                homes,
-                accounts_by_home=account_keys_by_home,
-                cache=recent_files,
-            )
-        )
-        speed_state = speed.snapshot()
-        product_counts: dict[str, int] = {}
-        for account in accounts:
-            product = str(account.get("product") or "")
-            if product:
-                product_counts[product] = product_counts.get(product, 0) + 1
-        for account in accounts:
-            account["speed"] = _account_speed(
-                speed_state["accounts"], account, product_counts
-            )
-    else:
-        speed_state = {
-            "sampled_at": time.time(),
-            "window_seconds": 0,
-            "accounts": {},
-            "totals": {"tps": 0.0, "accounts": 0, "live_accounts": 0, "ttft_ms": None},
-        }
-    return {
+    state: dict[str, Any] = {
         "updated_at": time.time(),
         "accounts": accounts,
-        "speed": speed_state,
+        "speed": _empty_speed_state(),
         # 保留单账号旧字段，新的页面使用 quotas 以免混淆不同账号。
         "quota": (quotas[0] if len(registries) == 1 and len(quotas) == 1 else None),
         "quotas": quotas,
@@ -579,6 +554,83 @@ def build_multi_dashboard_state(
             else empty_traffic_snapshot().to_dict()
         ),
     }
+    if sample_speed:
+        apply_live_speed(
+            state,
+            speed=speed,
+            homes=homes,
+            recent_files=recent_files,
+            accounts_by_home=account_keys_by_home,
+        )
+    else:
+        state[SPEED_KEYS_FIELD] = account_keys_by_home
+    return state
+
+
+# 中文注释：``sample_speed=False`` 时补采速度要用的归组键放在这个内部字段里。
+SPEED_KEYS_FIELD = "_speed_keys_by_home"
+
+
+def _empty_speed_state() -> dict[str, Any]:
+    """没有速度跟踪器时的空速度结构。"""
+
+    return {
+        "sampled_at": time.time(),
+        "window_seconds": 0,
+        "accounts": {},
+        "totals": {"tps": 0.0, "accounts": 0, "live_accounts": 0, "ttft_ms": None},
+    }
+
+
+def apply_live_speed(
+    state: dict[str, Any],
+    *,
+    speed: SpeedTracker | None,
+    homes: Mapping[str, Sequence[Path]] | None = None,
+    recent_files: _RecentFileCache | None = None,
+    accounts_by_home: Mapping[str, Mapping[str, str]] | None = None,
+) -> None:
+    """采样实时速度，写入 ``state["speed"]`` 和每个账号的 ``speed``。
+
+    会原地修改 ``state["accounts"]`` 里的账号 dict；调用方若缓存了状态，要先
+    浅拷贝账号再调用。``state`` 可以是缺字段的最小 dict（测试里的 mock）。
+    """
+
+    if speed is None:
+        state["speed"] = _empty_speed_state()
+        return
+    sessions = state.get("sessions")
+    accounts = state.get("accounts")
+    # 中文注释：实时速度只从本地会话日志采样（每次状态请求一次），不读提示词。
+    if isinstance(sessions, list):
+        speed.sample_sessions(sessions)
+    # 中文注释：Claude / Grok / Kimi / DSH / Command Code 的会话不一定在
+    # ``sessions`` 里（没有活动进程就不入表），按 provider 目录直接找最近
+    # 改动的会话文件补采，否则这些账号永远没有速度。补采必须沿用账号卡片
+    # 的归组键，不然同一份日志会被当成两个账号重复计入概览合计。
+    speed.sample_sessions(
+        _recent_provider_files(
+            homes,
+            accounts_by_home=accounts_by_home or {},
+            cache=recent_files,
+        )
+    )
+    speed_state = speed.snapshot()
+    state["speed"] = speed_state
+    if not isinstance(accounts, list):
+        return
+    product_counts: dict[str, int] = {}
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        product = str(account.get("product") or "")
+        if product:
+            product_counts[product] = product_counts.get(product, 0) + 1
+    for account in accounts:
+        if isinstance(account, dict):
+            account["speed"] = _account_speed(
+                speed_state["accounts"], account, product_counts
+            )
 
 
 def _account_speed(
