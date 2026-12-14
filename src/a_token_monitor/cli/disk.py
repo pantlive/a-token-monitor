@@ -152,7 +152,28 @@ def _session_housekeeping(args: argparse.Namespace) -> int:
                 f"已从 {result['archive']} 恢复 {result['restored']} 个会话文件到 "
                 f"{result['destination']}。\n"
             )
-        return 0
+            skipped = result["skipped"]
+            if skipped:
+                existing = sum(
+                    1 for item in skipped if item["reason"] == "exists"
+                )
+                active = sum(
+                    1 for item in skipped if item["reason"] == "active"
+                )
+                sys.stdout.write(
+                    f"跳过 {len(skipped)} 个（已存在 {existing} / 活动 {active}）。\n"
+                )
+                for item in skipped:
+                    reason = "活动" if item["reason"] == "active" else "已存在"
+                    sys.stdout.write(f"  - {item['path']}（{reason}）\n")
+            failed = result["failed"]
+            if failed:
+                sys.stdout.write(f"失败 {len(failed)} 个。\n")
+                for item in failed:
+                    sys.stdout.write(
+                        f"  - {item['path']}：{item['error']}\n"
+                    )
+        return 1 if result["failed"] else 0
     criteria = CleanupCriteria(
         older_than_days=args.older_than,
         min_bytes=int(args.min_size_mb * 1024 * 1024),

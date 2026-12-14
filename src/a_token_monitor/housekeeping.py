@@ -21,6 +21,7 @@ import os
 import re
 import stat
 import tarfile
+import tempfile
 import threading
 import time
 import uuid
@@ -950,7 +951,7 @@ class HousekeepingMonitor:
         archive_path: Path,
         destination: Path | None = None,
     ) -> dict[str, Any]:
-        """把归档解包回原路径（或指定根目录）。"""
+        """把归档解包回原路径（或指定根目录），不覆盖已存在或活动中的文件。"""
 
         source = Path(archive_path).expanduser()
         if not source.is_file():
@@ -963,37 +964,96 @@ class HousekeepingMonitor:
             if _sha256(source) != manifest["archive_sha256"]:
                 raise HousekeepingError("归档摘要校验失败；未恢复任何文件")
         restored = 0
+        total = 0
+        skipped: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
         try:
             with tarfile.open(source, "r:gz") as handle:
                 members = [item for item in handle.getmembers() if item.isfile()]
+                total = len(members)
                 for item in members:
                     _guard_member(item.name)
+                # 中文注释：成员名不带盘符；不指定目标时按 manifest 里的原路径
+                # 把每个文件写回它原来的盘，而不是当前工作目录所在的盘。
+                anchors = _member_anchors(manifest) if root is None else {}
+                # 中文注释：写入任何文件之前先读一次活动名单；名单读取失败时
+                # 宁可放弃恢复，也不能把失败当成没有活动会话。
+                if members:
+                    try:
+                        active = self.active_paths()
+                    except Exception as error:  # noqa: BLE001 - 会话名单来源不可用，放弃恢复
+                        raise HousekeepingError(
+                            "无法读取活动会话名单；未恢复任何文件"
+                        ) from error
+                else:
+                    active = set()
+                targets: list[tuple[tarfile.TarInfo, Path, Path]] = []
+                for item in members:
+                    anchor = (
+                        root
+                        if root is not None
+                        else Path(anchors.get(item.name, os.sep))
+                    )
+                    targets.append((item, anchor, anchor / item.name))
+                root_resolved = root.resolve() if root is not None else None
+                for item, anchor, target in targets:
+                    if _path_is_protected(target, active):
+                        skipped.append({"path": str(target), "reason": "active"})
+                        continue
+                    if os.path.lexists(target):
+                        skipped.append({"path": str(target), "reason": "exists"})
+                        continue
+                    try:
+                        # 中文注释：预检之后目标可能被新建或开始运行，写入单个
+                        # 文件前再查一次活动名单；新出现的文件由 _restore_member
+                        # 的独占创建/硬链接兜底，绝不覆盖。
+                        if _path_is_protected(target, self.active_paths()):
+                            skipped.append(
+                                {"path": str(target), "reason": "active"}
+                            )
+                            continue
+                        outcome = _restore_member(
+                            handle,
+                            item,
+                            target,
+                            root=root_resolved,
+                        )
+                    except tarfile.TarError:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - 单个文件失败不中断其余文件
+                        failed.append({"path": str(target), "error": str(error)})
+                        continue
+                    if outcome == "exists":
+                        skipped.append({"path": str(target), "reason": "exists"})
+                    else:
+                        restored += 1
                 if root is not None:
-                    _extract_all(handle, root, members)
                     roots = [root]
                 else:
-                    # 中文注释：成员名不带盘符；不指定目标时按 manifest 里的原路径
-                    # 把每个文件写回它原来的盘，而不是当前工作目录所在的盘。
-                    anchors = _member_anchors(manifest)
-                    groups: dict[Path, list[tarfile.TarInfo]] = {}
-                    for item in members:
-                        anchor = Path(anchors.get(item.name, os.sep))
-                        groups.setdefault(anchor, []).append(item)
-                    for anchor, group in groups.items():
-                        _extract_all(handle, anchor, group)
-                    roots = list(groups) or [Path(os.sep)]
-                restored = len(members)
+                    roots = list(
+                        dict.fromkeys(anchor for _, anchor, _ in targets)
+                    ) or [Path(os.sep)]
         except (OSError, tarfile.TarError) as error:
             raise HousekeepingError(f"恢复归档失败: {error}") from error
         # 中文注释：恢复改变了会话目录内容，缓存的会话清单必须作废，
         # 否则紧接着的单会话归档/清理会误判「不在可归档目录内」。
         self._invalidate_sessions()
-        self.logger.info("已从 %s 恢复 %d 个会话文件", source, restored)
+        self.logger.info(
+            "已从 %s 恢复 %d 个会话文件（共 %d 个，跳过 %d 个，失败 %d 个）",
+            source,
+            restored,
+            total,
+            len(skipped),
+            len(failed),
+        )
         return {
             "action": "restore",
             "archive": str(source),
             "destination": ", ".join(str(item) for item in roots),
             "restored": restored,
+            "total": total,
+            "skipped": skipped,
+            "failed": failed,
             "manifest": manifest if manifest is not None else None,
         }
 
@@ -1686,17 +1746,86 @@ def _guard_member(name: str) -> None:
         raise HousekeepingError(f"归档包含不安全的路径: {name}")
 
 
-def _extract_all(
+def _restore_member(
     handle: tarfile.TarFile,
-    root: Path,
-    members: Sequence[tarfile.TarInfo],
-) -> None:
-    """把归档成员解包到指定根目录，兼容不同 Python 版本的 filter 参数。"""
+    member: tarfile.TarInfo,
+    target: Path,
+    *,
+    root: Path | None = None,
+) -> str | None:
+    """写出单个归档成员，不覆盖已存在的目标。
+
+    内容先流式写到同目录临时文件，再用硬链接原子挂到目标路径；文件系统不支持
+    硬链接时退回 ``O_CREAT | O_EXCL`` 直写。目标已存在时返回 ``"exists"``，
+    成功返回 ``None``。
+    """
+
+    source = handle.extractfile(member)
+    if source is None:
+        raise HousekeepingError(f"无法读取归档成员: {member.name}")
+    parent = target.parent
+    if root is not None:
+        _ensure_inside_root(parent, root, target)
+    parent.mkdir(parents=True, exist_ok=True)
+    if root is not None:
+        _ensure_inside_root(parent, root, target)
+    with source:
+        descriptor, temporary = tempfile.mkstemp(
+            dir=parent,
+            prefix=f".{target.name[:40]}.",
+            suffix=".restore",
+        )
+        temporary_path = Path(temporary)
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    output.write(chunk)
+            os.utime(temporary_path, (member.mtime, member.mtime))
+            try:
+                os.link(temporary_path, target)
+                return None
+            except FileExistsError:
+                return "exists"
+            except (OSError, NotImplementedError):
+                pass
+            # 中文注释：硬链接不可用时退回独占创建，同样保证不覆盖已有文件。
+            try:
+                target_descriptor = os.open(
+                    target,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+            except FileExistsError:
+                return "exists"
+            try:
+                with (
+                    os.fdopen(target_descriptor, "wb") as output,
+                    temporary_path.open("rb") as origin,
+                ):
+                    for chunk in iter(lambda: origin.read(1024 * 1024), b""):
+                        output.write(chunk)
+                os.utime(target, (member.mtime, member.mtime))
+            except BaseException:
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+                raise
+            return None
+        finally:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _ensure_inside_root(parent: Path, root: Path, target: Path) -> None:
+    """指定目标目录时，拒绝经符号链接写到目录之外。"""
 
     try:
-        handle.extractall(path=root, members=list(members), filter="data")
-    except TypeError:  # pragma: no cover - Python 3.11 及更早版本
-        handle.extractall(path=root, members=list(members))
+        parent.resolve().relative_to(root.resolve())
+    except ValueError as error:
+        raise HousekeepingError(f"恢复目标超出指定目录: {target}") from error
 
 
 def _sha256(path: Path) -> str:

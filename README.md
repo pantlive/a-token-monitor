@@ -317,6 +317,8 @@ Archive, cleanup, and restore operations run serially. Before deleting an origin
 its activity and file signature are checked again; files changed or resumed during compression
 are preserved. The archive and manifest are saved before deletion, and restore verifies the
 archive SHA-256 recorded in the manifest; legacy archives without a digest remain restorable.
+Restore never overwrites files already present at the target path or belonging to an active
+session; those conflicts are skipped and reported in the result.
 Directory changes apply to quotas, active sessions, indexing, and alert details.
 
 Usage summaries reuse per-file incremental pricing buckets while keeping cache and long-context

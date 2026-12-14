@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path, PureWindowsPath
 from unittest import mock
 
+from _platform_support import requires_symlinks
 from a_token_monitor.housekeeping import (
     AuditTarget,
     CleanupCriteria,
@@ -768,6 +769,398 @@ class ArchiveAndCleanTests(unittest.TestCase):
 
             with self.assertRaises(HousekeepingError):
                 monitor.restore(root / "archives" / "missing.tar.gz")
+
+    def test_restore_keeps_new_file_at_original_path(self) -> None:
+        """归档后原路径又出现新内容时，恢复不能把它覆盖掉。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            original = _old_session(
+                home,
+                "20260601",
+                "aaaa1212-1212-4212-8212-121212121212",
+                4096,
+                100,
+            )
+            monitor = _monitor(root, home)
+            archived = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            self.assertFalse(original.exists())
+            original.parent.mkdir(parents=True, exist_ok=True)
+            original.write_text("new session content", encoding="utf-8")
+
+            result = monitor.restore(Path(archived["archive"]))
+            content = original.read_text(encoding="utf-8")
+
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(
+            result["skipped"],
+            [{"path": str(original), "reason": "exists"}],
+        )
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(content, "new session content")
+
+    def test_restore_skips_active_target_and_leaves_it_absent(self) -> None:
+        """恢复目标属于活动会话时跳过，且不能创建该文件。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            original = _old_session(
+                home,
+                "20260601",
+                "bbbb1212-1212-4212-8212-121212121212",
+                2048,
+                100,
+            )
+            archived = _monitor(root, home).archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            monitor = _monitor(root, home, active={str(original)})
+            result = monitor.restore(Path(archived["archive"]))
+            still_absent = not original.exists()
+
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(
+            result["skipped"],
+            [{"path": str(original), "reason": "active"}],
+        )
+        self.assertEqual(result["failed"], [])
+        self.assertTrue(still_absent)
+
+    def test_restore_reports_original_kept_during_archive_cleanup(self) -> None:
+        """压缩时因删除失败保留下来的原文件，恢复时按冲突跳过。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            kept = _old_session(
+                home,
+                "20260601",
+                "cccc1212-1212-4212-8212-121212121212",
+                3072,
+                100,
+            )
+            monitor = _monitor(root, home)
+            real_unlink = Path.unlink
+
+            def deny(path: Path, *args: object, **kwargs: object) -> None:
+                if path == kept:
+                    raise PermissionError("denied")
+                real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", deny):
+                archived = monitor.archive(
+                    CleanupCriteria(older_than_days=30),
+                    confirm=True,
+                )
+            content_before = kept.read_bytes()
+            result = monitor.restore(Path(archived["archive"]))
+            content_after = kept.read_bytes()
+
+        self.assertEqual(len(archived["failed"]), 1)
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(
+            result["skipped"],
+            [{"path": str(kept), "reason": "exists"}],
+        )
+        self.assertEqual(content_after, content_before)
+
+    def test_restore_to_destination_keeps_existing_and_modified_files(self) -> None:
+        """恢复到指定目录时，已存在（含已修改）的文件都保留，其余按冲突上报。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            first = _old_session(
+                home,
+                "20260601",
+                "dddd1212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            second = _old_session(
+                home,
+                "20260602",
+                "eeee1212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            monitor = _monitor(root, home)
+            archived = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            destination = root / "restore"
+            first_restore = monitor.restore(
+                Path(archived["archive"]),
+                destination=destination,
+            )
+            restored_files = {
+                item.name: item
+                for item in destination.glob("**/*.jsonl")
+            }
+            self.assertEqual(first_restore["restored"], 2)
+            modified = restored_files[first.name]
+            modified.write_text("modified after restore", encoding="utf-8")
+
+            second_restore = monitor.restore(
+                Path(archived["archive"]),
+                destination=destination,
+            )
+            content = modified.read_text(encoding="utf-8")
+
+        self.assertEqual(second_restore["restored"], 0)
+        self.assertEqual(second_restore["total"], 2)
+        self.assertEqual(len(second_restore["skipped"]), 2)
+        self.assertEqual(
+            {item["reason"] for item in second_restore["skipped"]},
+            {"exists"},
+        )
+        self.assertEqual(
+            {Path(item["path"]).name for item in second_restore["skipped"]},
+            {first.name, second.name},
+        )
+        self.assertEqual(content, "modified after restore")
+
+    def test_repeated_restore_to_original_path_skips_all_members(self) -> None:
+        """连续恢复两次到原路径，第二次全部作为已存在跳过。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            first = _old_session(
+                home,
+                "20260601",
+                "ffff1212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            second = _old_session(
+                home,
+                "20260602",
+                "11111212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            monitor = _monitor(root, home)
+            archived = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            first_restore = monitor.restore(Path(archived["archive"]))
+            first_mtime = first.stat().st_mtime
+            second_restore = monitor.restore(Path(archived["archive"]))
+            kept_mtime = first.stat().st_mtime
+
+        self.assertEqual(first_restore["restored"], 2)
+        self.assertEqual(second_restore["restored"], 0)
+        self.assertEqual(second_restore["total"], 2)
+        self.assertEqual(len(second_restore["skipped"]), 2)
+        self.assertEqual(
+            {item["reason"] for item in second_restore["skipped"]},
+            {"exists"},
+        )
+        self.assertEqual(
+            {Path(item["path"]).name for item in second_restore["skipped"]},
+            {first.name, second.name},
+        )
+        self.assertAlmostEqual(kept_mtime, first_mtime, delta=1.0)
+
+    def test_restore_mtime_matches_archive(self) -> None:
+        """恢复出来的文件保留归档时的修改时间。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            session = _old_session(
+                home,
+                "20260601",
+                "22221212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            stamp = session.stat().st_mtime
+            monitor = _monitor(root, home)
+            archived = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            destination = root / "restore"
+            result = monitor.restore(
+                Path(archived["archive"]),
+                destination=destination,
+            )
+            restored_path = next(destination.glob("**/rollout-*.jsonl"))
+            restored_mtime = restored_path.stat().st_mtime
+
+        self.assertEqual(result["restored"], 1)
+        self.assertAlmostEqual(restored_mtime, stamp, delta=1.0)
+
+    def test_restore_skips_file_created_after_precheck(self) -> None:
+        """预检之后写入之前新出现的文件不能被覆盖，也不留临时文件。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            session = _old_session(
+                home,
+                "20260601",
+                "33331212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            monitor = _monitor(root, home)
+            archived = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            real_link = os.link
+
+            def racing_link(
+                source: object,
+                target: object,
+                *args: object,
+                **kwargs: object,
+            ) -> None:
+                Path(target).write_text("appeared during restore", encoding="utf-8")
+                real_link(source, target, *args, **kwargs)
+
+            with mock.patch(
+                "a_token_monitor.housekeeping.os.link",
+                side_effect=racing_link,
+            ):
+                result = monitor.restore(Path(archived["archive"]))
+            content = session.read_text(encoding="utf-8")
+            leftovers = [
+                item.name
+                for item in session.parent.iterdir()
+                if item.name.endswith(".restore")
+            ]
+
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(
+            result["skipped"],
+            [{"path": str(session), "reason": "exists"}],
+        )
+        self.assertEqual(content, "appeared during restore")
+        self.assertEqual(leftovers, [])
+
+    def test_restore_without_hard_links_falls_back_to_exclusive_create(self) -> None:
+        """文件系统不支持硬链接时仍能恢复，并保留内容与修改时间。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            session = _old_session(
+                home,
+                "20260601",
+                "44441212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            stamp = session.stat().st_mtime
+            expected = session.read_bytes()
+            monitor = _monitor(root, home)
+            archived = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+            destination = root / "restore"
+            with mock.patch(
+                "a_token_monitor.housekeeping.os.link",
+                side_effect=OSError("hard links unavailable"),
+            ):
+                result = monitor.restore(
+                    Path(archived["archive"]),
+                    destination=destination,
+                )
+            restored_path = next(destination.glob("**/rollout-*.jsonl"))
+            restored_bytes = restored_path.read_bytes()
+            restored_mtime = restored_path.stat().st_mtime
+
+        self.assertEqual(result["restored"], 1)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(restored_bytes, expected)
+        self.assertAlmostEqual(restored_mtime, stamp, delta=1.0)
+
+    def test_restore_aborts_before_writing_when_active_list_fails(self) -> None:
+        """读取活动会话名单失败时不恢复任何文件。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            session = _old_session(
+                home,
+                "20260601",
+                "55551212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            monitor = _monitor(root, home)
+            archived = monitor.archive(
+                CleanupCriteria(older_than_days=30),
+                confirm=True,
+            )
+
+            def broken() -> set[str]:
+                raise RuntimeError("无法读取活动会话")
+
+            monitor.active_paths = broken
+            with self.assertRaises(HousekeepingError) as raised:
+                monitor.restore(Path(archived["archive"]))
+            still_absent = not session.exists()
+
+        self.assertIn("未恢复任何文件", str(raised.exception))
+        self.assertTrue(still_absent)
+
+    @requires_symlinks
+    def test_restore_to_destination_rejects_symlink_escape(self) -> None:
+        """指定目标目录时，经目录符号链接不能写到目录之外。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            _old_session(
+                home,
+                "20260601",
+                "66661212-1212-4212-8212-121212121212",
+                1024,
+                100,
+            )
+            monitor = _monitor(root, home)
+            destination = root / "restore"
+            destination.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            (destination / "link").symlink_to(
+                outside,
+                target_is_directory=True,
+            )
+            crafted = root / "crafted.tar.gz"
+            payload = b"escaped"
+            with tarfile.open(crafted, "w:gz") as handle:
+                info = tarfile.TarInfo("link/escaped.jsonl")
+                info.size = len(payload)
+                info.mtime = time.time()
+                handle.addfile(info, io.BytesIO(payload))
+
+            result = monitor.restore(crafted, destination=destination)
+            escaped = (outside / "escaped.jsonl").exists()
+
+        self.assertEqual(result["restored"], 0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(len(result["failed"]), 1)
+        self.assertIn("超出指定目录", result["failed"][0]["error"])
+        self.assertFalse(escaped)
 
     def test_refresh_is_cached_until_forced(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

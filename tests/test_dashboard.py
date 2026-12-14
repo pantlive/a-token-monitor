@@ -5460,6 +5460,9 @@ class HousekeepingDashboardTests(unittest.TestCase):
             max(0, archived["result"]["bytes"] - archived["result"]["archive_bytes"]),
         )
         self.assertEqual(restored["result"]["restored"], 1)
+        self.assertEqual(restored["result"]["total"], 1)
+        self.assertEqual(restored["result"]["skipped"], [])
+        self.assertEqual(restored["result"]["failed"], [])
         self.assertEqual(escaping.exception.code, 400)
         self.assertEqual(unknown.exception.code, 400)
 

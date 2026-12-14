@@ -728,6 +728,7 @@ EN: dict[str, str] = {
     '已完成': 'Completed',
     '已忽略': 'Skipped',
     '已恢复': 'Restored',
+    '已跳过 ${skipped} 个已存在或活动中的文件，失败 ${failed} 个。': 'Skipped ${skipped} files that already exist or are active; ${failed} failed.',
     '已确认': 'Confirmed',
     '已禁用': 'Disabled',
     '已结束': 'Finished',

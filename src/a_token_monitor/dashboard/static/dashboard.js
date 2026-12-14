@@ -2686,11 +2686,16 @@
       renderHousekeepingProjects(housekeepingState.projects);
       if (latestState) renderHousekeeping(latestState);
       renderHousekeepingActions();
-      housekeepingNote(
-        action === 'restore'
-          ? `已恢复 ${payload.result.restored} 个会话文件到 ${payload.result.destination}。`
-          : housekeepingDoneText(action === 'archive' ? '归档' : '清理', payload.result || {})
-      );
+      if (action === 'restore') {
+        const skipped = (payload.result.skipped || []).length;
+        const failed = (payload.result.failed || []).length;
+        const conflictNote = skipped || failed
+          ? `已跳过 ${skipped} 个已存在或活动中的文件，失败 ${failed} 个。`
+          : '';
+        housekeepingNote(`已恢复 ${payload.result.restored} 个会话文件到 ${payload.result.destination}。${conflictNote}`);
+      } else {
+        housekeepingNote(housekeepingDoneText(action === 'archive' ? '归档' : '清理', payload.result || {}));
+      }
     } catch (error) {
       if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">操作失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
     }

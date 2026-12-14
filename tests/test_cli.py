@@ -1276,10 +1276,36 @@ class CliTests(unittest.TestCase):
             payload = json.loads(buffer.getvalue())
             self.assertEqual(restored, 0)
             self.assertEqual(payload["restored"], 1)
+            self.assertEqual(payload["total"], 1)
+            self.assertEqual(payload["skipped"], [])
             self.assertEqual(
                 len(list((root / "restore").glob("**/rollout-*.jsonl"))),
                 1,
             )
+
+            # 重复恢复到同一目录时全部跳过，不再覆盖已有文件，文本输出要报告冲突。
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                repeated = main(
+                    [
+                        "--state-dir",
+                        str(state_dir),
+                        "--codex-home",
+                        str(home),
+                        "sessions",
+                        "--restore",
+                        str(archive),
+                        "--to",
+                        str(root / "restore"),
+                    ]
+                )
+            repeated_output = buffer.getvalue()
+            self.assertEqual(repeated, 0)
+            self.assertIn("恢复 0 个会话文件", repeated_output)
+            self.assertIn("跳过 1 个（已存在 1 / 活动 0）", repeated_output)
 
     def test_sessions_clean_requires_yes(self) -> None:
         """没有 --yes 时 sessions --clean 只预览，不删除文件。"""
