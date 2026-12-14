@@ -31,6 +31,7 @@ class _AggregatorState:
     _cache: dict[Path, _CachedFile]
     _rollups: dict[Path, _FileRollup]
     _chat_partial: dict[Path, tuple[Any, ...]]
+    _opencode_failures: dict[tuple[Path, tuple[int, int, int]], int]
     # 中文注释：本轮已写进索引事务、等待提交的文件；提交失败时据此作废内存缓存。
     _staged_paths: set[Path]
     # 中文注释：写索引失败或检查点连续冲突、等待下一轮重试的文件及原因。
@@ -46,6 +47,9 @@ class _AggregatorState:
     _claude_sidechain_cache: dict[Path, tuple[float, bool]]
     _facets_cache: dict[str, Any] | None
     _facets_cached_at: float
+    # 中文注释：检索 / 筛选缓存代数；索引写入或历史清理时递增，旧代数的
+    # 查询结果不再写回缓存。
+    _query_cache_generation: int
 
     def _cached_paths(self, key: Path, loader: Any) -> tuple[Path, ...]:
         """由 ``_FileReaderMixin`` 实现；``_SourceDiscoveryMixin`` 也会调用。"""

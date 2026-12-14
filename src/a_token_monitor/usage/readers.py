@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from ..local_agents import (
 )
 from .parsing import (
     _delta_from_counted,
+    _file_signature,
     _merge_counted,
     _owning_home,
     _parse_usage_chunk,
@@ -53,6 +55,40 @@ from .records import (
 )
 from .state import _AggregatorState
 from .store import SAVE_CONFLICT, SAVE_SAVED
+
+
+# 中文注释：同一签名下 OpenCode 库连续读取失败的次数上限，超过后接受旧结果。
+_OPENCODE_MAX_FAILURES = 3
+
+
+def _opencode_signature(path: Path) -> tuple[int, int, int] | None:
+    """主库签名合并 ``<db>-wal`` 的 (inode, mtime_ns, size)。
+
+    没有 WAL 文件时与普通文件签名完全相同，旧索引不会被无谓重读；有 WAL 时
+    第二项换成主库 mtime 与 WAL 三项共四个值的稳定摘要，第三项为两者大小之和（用于进度和预算）。
+    签名要写进索引的三列整数，所以压成 63 位以内的非负整数。
+    """
+
+    try:
+        main = path.stat()
+    except OSError:
+        return None
+    wal_path = path.with_name(path.name + "-wal")
+    try:
+        wal = wal_path.stat()
+    except OSError:
+        return main.st_ino, main.st_mtime_ns, main.st_size
+    digest = hashlib.blake2b(
+        repr(
+            (main.st_mtime_ns, wal.st_ino, wal.st_mtime_ns, wal.st_size)
+        ).encode("ascii"),
+        digest_size=8,
+    ).digest()
+    return (
+        main.st_ino,
+        int.from_bytes(digest, "big") >> 1,
+        main.st_size + wal.st_size,
+    )
 
 
 class _FileReaderMixin(_AggregatorState):
@@ -373,18 +409,23 @@ class _FileReaderMixin(_AggregatorState):
         path: Path,
         maximum_bytes: int,
     ) -> _CachedFile | None:
-        """签名变化时整库重读。SQL 不能按偏移追加，字节数按文件大小计入预算。"""
+        """签名变化时整库重读。SQL 不能按偏移追加，字节数按文件大小计入预算。
+
+        签名同时覆盖主库和 ``-wal`` 文件：WAL 模式下新提交只写进 WAL，
+        checkpoint 之前主库的 inode、mtime、大小都不变。读取失败（返回 None）
+        时保留旧结果，不把它当成合法空库覆盖缓存；同一签名连续失败
+        ``_OPENCODE_MAX_FAILURES`` 次后才接受旧结果，避免损坏的库让索引永远停在
+        「未完成」。
+        """
 
         del maximum_bytes
+        signature = _opencode_signature(path)
+        if signature is None:
+            return None
         try:
-            stat_result = path.stat()
+            modified_at = path.stat().st_mtime
         except OSError:
             return None
-        signature = (
-            stat_result.st_ino,
-            stat_result.st_mtime_ns,
-            stat_result.st_size,
-        )
         cached = self._load_cached(path)
         if cached is not None and cached.signature == signature and cached.complete:
             unchanged = replace(cached, last_read_bytes=0)
@@ -392,22 +433,59 @@ class _FileReaderMixin(_AggregatorState):
             return unchanged
         events = read_opencode_usage(path)
         if events is None:
-            return None
+            failures = self._opencode_failures
+            key = (path, signature)
+            count = failures.get(key, 0) + 1
+            if len(failures) > 256:
+                failures.clear()
+            failures[key] = count
+            if count < _OPENCODE_MAX_FAILURES:
+                # 中文注释：保留旧增量但标成未完成（只在内存里，不落盘），
+                # 进度显示仍在索引，下一轮重试。
+                if cached is None:
+                    return None
+                pending = replace(cached, last_read_bytes=0, complete=False)
+                self._cache[path] = pending
+                return pending
+            # 中文注释：多次失败后沿用旧结果并记到新签名下，库再次变化时会重读。
+            previous = cached.deltas if cached is not None else ()
+            fallback = _CachedFile(
+                signature=signature,
+                next_offset=signature[2],
+                total_deltas=previous,
+                fallback_deltas=(),
+                state=_UsageParseState(
+                    has_total_usage=True,
+                    project=_single_project(previous),
+                    previous_timestamp=modified_at,
+                ),
+                last_read_bytes=0,
+                complete=True,
+            )
+            return self._store_replaced(path, fallback, previous)
+        self._opencode_failures.pop((path, signature), None)
         deltas = tuple(_delta_from_counted(event) for event in events)
         cached_file = _CachedFile(
             signature=signature,
-            next_offset=stat_result.st_size,
+            next_offset=signature[2],
             total_deltas=deltas,
             fallback_deltas=(),
             state=_UsageParseState(
                 has_total_usage=True,
                 project=_single_project(deltas),
-                previous_timestamp=stat_result.st_mtime,
+                previous_timestamp=modified_at,
             ),
-            last_read_bytes=stat_result.st_size,
+            last_read_bytes=signature[2],
             complete=True,
         )
         return self._store_replaced(path, cached_file, deltas)
+
+    def _current_signature(self, path: Path) -> tuple[int, int, int] | None:
+        """返回与 ``_read_file`` 一致的文件签名；OpenCode 库要带上 WAL。"""
+
+        if self._opencode_home_for(path) is not None:
+            return _opencode_signature(path)
+        return _file_signature(path)
 
     def _read_chat_file(
         self,

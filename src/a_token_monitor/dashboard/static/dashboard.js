@@ -2009,10 +2009,15 @@
     fillUsageSearchModels(facets.models);
     fillUsageSearchAccounts(facets.accounts);
     renderUsageSearchStats(search, facets);
+    // 中文注释：后台索引未完成时提示进度，避免把「还没建完」误当成「没有数据」。
+    const indexing = payload.indexing || null;
+    const indexingHint = indexing && indexing.complete === false
+      ? `正在建立用量索引（${escapeHtml(String(indexing.percent ?? 0))}%），完成后结果会更新。`
+      : '';
     if (search.available === false || facets.available === false) {
-      const scope = facets.records
+      const scope = indexingHint || (facets.records
         ? `索引覆盖 ${escapeHtml(formatDay(facets.first_at))} ~ ${escapeHtml(formatDay(facets.last_at))}`
-        : '用量索引还是空的，先让 daemon 完成一次索引再检索。';
+        : '用量索引还是空的，先让 daemon 完成一次索引再检索。');
       container.innerHTML = `<div class="empty-state"><span class="empty-title">没有可检索的用量索引</span><span class="empty-hint">${scope}</span></div>`;
       if (countLabel) countLabel.textContent = '索引为空';
       return;
@@ -2030,7 +2035,7 @@
       return;
     }
     if (rows.length === 0) {
-      container.innerHTML = '<div class="empty-state"><span class="empty-title">没有符合条件的用量记录</span><span class="empty-hint">若刚产生用量，索引可能仍在写入，可稍后重试。</span></div>';
+      container.innerHTML = `<div class="empty-state"><span class="empty-title">没有符合条件的用量记录</span><span class="empty-hint">${indexingHint || '若刚产生用量，索引可能仍在写入，可稍后重试。'}</span></div>`;
       return;
     }
     const group = search.group || usageSearchGroup;

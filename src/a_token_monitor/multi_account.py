@@ -435,14 +435,30 @@ class MultiAccountMonitor:
         try:
             result = self._history_manager.cleanup(now)
         except Exception as error:  # noqa: BLE001 - 清理失败不中断主循环
+            self._sync_usage_after_cleanup(self._history_manager.last_cleanup)
             self.health.record_failure("history-cleanup", error)
             self.logger.error("历史数据清理失败: %s", error)
             return
+        self._sync_usage_after_cleanup(result)
         self.health.record_success(
             "history-cleanup",
             deleted=result["deleted"],
             freed_bytes=result["freed_bytes"],
         )
+
+    def _sync_usage_after_cleanup(self, result: object) -> None:
+        """定期清理删除用量明细后，同步 Dashboard 用量聚合器的内存缓存。"""
+
+        aggregator = getattr(self, "_dashboard_aggregator", None)
+        if aggregator is None or not isinstance(result, Mapping):
+            return
+        cutoff = result.get("usage_cutoff")
+        if not isinstance(cutoff, (int, float)):
+            return
+        try:
+            aggregator.after_retention_cleanup(float(cutoff))
+        except Exception as error:  # noqa: BLE001 - 同步失败不中断主循环
+            self.logger.error("清理后同步用量缓存失败: %s", error)
 
     @property
     def registries(self) -> Mapping[str, MultiSessionRegistry]:

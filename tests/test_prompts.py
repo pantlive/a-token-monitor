@@ -775,6 +775,123 @@ class PromptIndexTests(unittest.TestCase):
             self.assertIn(f"claude {_KEYWORD}", texts)
 
 
+class PromptIndexPartialScanTests(unittest.TestCase):
+    def test_partial_scan_without_prune_keeps_other_directories(self) -> None:
+        now = time.time()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "codex-a"
+            second = root / "codex-b"
+            _codex_session(
+                first,
+                cwd="/home/dev/app-a",
+                session_id="019ed409-4ff8-7083-98a5-2502125735ca",
+                message=f"A {_KEYWORD}",
+                when=now - 10,
+            )
+            _codex_session(
+                second,
+                cwd="/home/dev/app-b",
+                session_id="019ed409-4ff8-7083-98a5-2502125735cb",
+                message=f"B {_KEYWORD}",
+                when=now - 20,
+            )
+            database = root / "prompts.sqlite3"
+            full = PromptIndexer(
+                database, AlertContextRoots(codex_sessions=(first, second))
+            )
+            self.addCleanup(full.close)
+            self.assertTrue(full.index_once()["complete"])
+            self.assertEqual(
+                full.search(keyword=_KEYWORD, start_worker=False)["total"], 2
+            )
+
+            # 只扫 A 的一次性实例复用同库：不能删掉 B 的索引。
+            partial = PromptIndexer(
+                database, AlertContextRoots(codex_sessions=(first,)), prune=False
+            )
+            self.addCleanup(partial.close)
+            self.assertTrue(partial.index_once()["complete"])
+            found = partial.search(keyword=_KEYWORD, start_worker=False)
+            self.assertEqual(found["total"], 2)
+            self.assertEqual(
+                {item["text"] for item in found["results"]},
+                {f"A {_KEYWORD}", f"B {_KEYWORD}"},
+            )
+
+            # 对照：默认允许清理的实例只扫 A 时会删 B（daemon 的完整扫描语义）。
+            pruning = PromptIndexer(
+                database, AlertContextRoots(codex_sessions=(first,))
+            )
+            self.addCleanup(pruning.close)
+            pruning.index_once()
+            self.assertEqual(
+                pruning.search(keyword=_KEYWORD, start_worker=False)["total"], 1
+            )
+
+    def test_write_failure_is_reported_and_retried_with_limit(self) -> None:
+        now = time.time()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            codex = root / "codex"
+            _codex_session(
+                codex,
+                cwd="/home/dev/codex-app",
+                session_id="019ed409-4ff8-7083-98a5-2502125735ce",
+                message=f"写入失败的{_KEYWORD}",
+                when=now - 10,
+            )
+            indexer = PromptIndexer(
+                root / "prompts.sqlite3",
+                AlertContextRoots(codex_sessions=(codex,)),
+            )
+            self.addCleanup(indexer.close)
+            with mock.patch.object(
+                PromptStore,
+                "replace_path",
+                side_effect=sqlite3.DatabaseError("disk I/O error"),
+            ) as replace_path:
+                progress = indexer.index_once()
+                self.assertFalse(progress["complete"])
+                self.assertEqual(progress["files_total"], 1)
+                self.assertEqual(progress["files_done"], 0)
+                self.assertEqual(progress["files_failed"], 1)
+                self.assertEqual(progress["last_error"], "DatabaseError")
+
+                second = indexer.index_once()
+                self.assertFalse(second["complete"])
+                # 第三次仍失败后重试用完：不再算未完成，但失败和错误保留。
+                third = indexer.index_once()
+                self.assertTrue(third["complete"])
+                self.assertEqual(third["files_failed"], 1)
+                self.assertEqual(third["files_done"], 0)
+                self.assertEqual(third["last_error"], "DatabaseError")
+                self.assertEqual(replace_path.call_count, 3)
+                # 之后的轮次跳过这个文件，不再尝试写库。
+                fourth = indexer.index_once()
+                self.assertEqual(replace_path.call_count, 3)
+                self.assertEqual(fourth["files_failed"], 1)
+                self.assertEqual(fourth["last_error"], "DatabaseError")
+
+            # 写库恢复、文件发生变化后重新计数并成功写入。
+            _codex_session(
+                codex,
+                cwd="/home/dev/codex-app",
+                session_id="019ed409-4ff8-7083-98a5-2502125735ce",
+                message=f"写入失败的{_KEYWORD}",
+                when=now - 10,
+                mtime=now,
+            )
+            recovered = indexer.index_once()
+            self.assertTrue(recovered["complete"])
+            self.assertEqual(recovered["files_done"], 1)
+            self.assertEqual(recovered["files_failed"], 0)
+            self.assertIsNone(recovered["last_error"])
+            self.assertEqual(
+                indexer.search(keyword=_KEYWORD, start_worker=False)["total"], 1
+            )
+
+
 class PromptCliTests(unittest.TestCase):
     def test_without_flag_prints_no_question_text(self) -> None:
         with TemporaryDirectory() as temporary:

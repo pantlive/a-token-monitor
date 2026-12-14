@@ -900,6 +900,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         """GET /api/usage/search：按条件检索用量明细。"""
 
         ctx = self.context
+        indexing = None
+        if ctx.usage_aggregator is not None:
+            # 中文注释：检索页可能先于用量页打开，这里只登记任务并启动后台索引，
+            # 不等待读盘；进度取自已发布快照，前端据此提示「正在建立索引」。
+            try:
+                current_registries, current_metadata = ctx.accounts.snapshot()
+                ctx.usage_aggregator.ensure_indexing(
+                    current_registries,
+                    current_metadata,
+                )
+            except RegistryError:
+                ctx.logger.exception("Dashboard 启动用量索引失败")
+            cached_indexing = ctx.usage_aggregator.cached_snapshot().get("indexing")
+            if isinstance(cached_indexing, dict):
+                indexing = dict(cached_indexing)
         try:
             arguments = _usage_search_arguments(self._query)
             result = (
@@ -940,6 +955,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 "updated_at": time.time(),
                 "search": result,
                 "facets": facets,
+                "indexing": indexing,
             },
         )
 
@@ -1860,6 +1876,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def _post_history(self) -> None:
         self._handle_history_post(self.context.history, self.context.retention)
 
+    def _sync_usage_after_cleanup(self, result: object) -> None:
+        """历史清理后让同一实例的用量缓存与已删除的明细保持一致。"""
+
+        aggregator = self.context.usage_aggregator
+        if aggregator is None or not isinstance(result, dict):
+            return
+        cutoff = result.get("usage_cutoff")
+        if isinstance(cutoff, (int, float)):
+            aggregator.after_retention_cleanup(float(cutoff))
+
     def _handle_housekeeping_post(
         self,
         monitor: HousekeepingMonitor | None,
@@ -2096,6 +2122,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 result = manager.cleanup()
             except RetentionError as error:
                 # 中文注释：部分库清理失败时仍回传已完成的部分结果。
+                self._sync_usage_after_cleanup(manager.last_cleanup)
                 self.context.invalidate_state_cache()
                 self._send_json(
                     status=500,
@@ -2106,6 +2133,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            self._sync_usage_after_cleanup(result)
             self.context.invalidate_state_cache()
             self._send_json(
                 status=200,

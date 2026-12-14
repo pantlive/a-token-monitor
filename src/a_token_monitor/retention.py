@@ -495,6 +495,9 @@ class HistoryDataManager:
 
         result: dict[str, object] = {
             "observed_at": timestamp,
+            # 中文注释：用量明细确实删过时才给出截止时间，供内存缓存同步清理；
+            # 删除失败时为 None，内存里的数据与索引保持一致，不做裁剪。
+            "usage_cutoff": usage_cutoff if "usage" in deleted else None,
             "deleted": deleted,
             "freed_bytes": freed_bytes,
             "vacuumed": vacuumed,

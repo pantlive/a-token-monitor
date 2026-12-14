@@ -35,6 +35,9 @@ class PromptIndexer:
     _DEFAULT_INDEX_BYTES_PER_SEC = 16 * 1024 * 1024
     _INDEX_DUTY_CYCLE = 0.5
     _INDEX_IDLE_RETRY_SECONDS = 1.0
+    # 中文注释：同一文件（签名不变）读取或写库失败的最多尝试次数，用完后跳过，
+    # 文件再变化时重新计数。
+    _MAX_ATTEMPTS = 3
 
     def __init__(
         self,
@@ -45,7 +48,14 @@ class PromptIndexer:
         index_bytes_per_sec: int = _DEFAULT_INDEX_BYTES_PER_SEC,
         refresh_interval: float = 300.0,
         lookback_days: float = 90.0,
+        prune: bool = True,
     ) -> None:
+        """``prune`` 控制完整扫描后是否删除不再出现的路径。
+
+        索引库由 daemon 与一次性命令共享；一次性命令的扫描范围可能比 daemon
+        小，清理会误删其他目录建好的索引，所以只有范围完整的 daemon 才开启。
+        """
+
         if read_budget_bytes <= 0:
             raise ValueError("read_budget_bytes 必须大于 0")
         if index_bytes_per_sec <= 0:
@@ -58,6 +68,11 @@ class PromptIndexer:
         self.index_bytes_per_sec = int(index_bytes_per_sec)
         self.refresh_interval = float(refresh_interval)
         self.lookback_days = float(lookback_days)
+        self.prune = bool(prune)
+        # 中文注释：(product, path) → (文件签名, 连续失败次数)。只在内存里。
+        self._failures: dict[
+            tuple[str, str], tuple[frozenset[tuple[str, tuple[int, int]]], int]
+        ] = {}
         self._lock = threading.Lock()
         self._worker_lock = threading.Lock()
         self._stop = threading.Event()
@@ -68,6 +83,7 @@ class PromptIndexer:
             "files_seen": 0,
             "files_done": 0,
             "files_total": 0,
+            "files_failed": 0,
             "mode": self._store.mode,
             "read_bytes": 0,
             "last_error": None,
@@ -239,13 +255,19 @@ class PromptIndexer:
                 changed.append((key, group))
         files_total = len(order)
         files_done = unchanged
+        files_failed = 0
         read_bytes = 0
         complete = not listing_failed
+        group_error: str | None = None
+        self._failures = {
+            key: value for key, value in self._failures.items() if key in seen
+        }
         self._publish(
             complete=False,
             files_seen=files_total,
             files_done=files_done,
             files_total=files_total,
+            files_failed=0,
             mode=self._store.mode,
             read_bytes=0,
         )
@@ -256,15 +278,35 @@ class PromptIndexer:
             if read_bytes > 0 and read_bytes >= self.read_budget_bytes:
                 complete = False
                 break
+            signature = _group_signature(key[0], group)
+            previous = self._failures.get(key)
+            attempts = previous[1] if previous and previous[0] == signature else 0
+            if attempts >= self._MAX_ATTEMPTS:
+                # 中文注释：重试次数用完，跳过但仍算作失败；文件变化后再试。
+                files_failed += 1
+                self._publish(files_failed=files_failed)
+                continue
             size = max((int(candidate.size) for candidate in group), default=0)
-            self._index_group(key[0], key[1], group, start, end)
+            error = self._index_group(key[0], key[1], group, start, end)
             read_bytes += size
-            files_done += 1
+            if error is None:
+                self._failures.pop(key, None)
+                files_done += 1
+            else:
+                attempts += 1
+                self._failures[key] = (signature, attempts)
+                files_failed += 1
+                group_error = error
+                if attempts < self._MAX_ATTEMPTS:
+                    # 中文注释：还能重试时本轮不算完成，后台按未完成节奏再试。
+                    complete = False
             self._publish(
                 files_done=files_done,
+                files_failed=files_failed,
                 read_bytes=read_bytes,
             )
-        if complete and not self._stop.is_set():
+        # 中文注释：只有完整扫描才清理；重试用完的失败路径仍在 seen 里，不会被删。
+        if self.prune and complete and not self._stop.is_set():
             try:
                 self._store.prune_absent(seen)
             except sqlite3.DatabaseError:
@@ -272,6 +314,12 @@ class PromptIndexer:
                 complete = False
         if listing_failed:
             last_error: str | None = "OSError"
+        elif group_error is not None:
+            last_error = group_error
+        elif files_failed > 0:
+            # 中文注释：本轮只有已用完重试次数的文件，沿用上次记下的错误。
+            stored_error = self.progress().get("last_error")
+            last_error = stored_error if isinstance(stored_error, str) else "Error"
         elif complete:
             last_error = None
         else:
@@ -282,6 +330,7 @@ class PromptIndexer:
             files_seen=files_total,
             files_done=files_done,
             files_total=files_total,
+            files_failed=files_failed,
             mode=self._store.mode,
             read_bytes=read_bytes,
             last_error=last_error,
@@ -294,11 +343,13 @@ class PromptIndexer:
         group: Sequence[_Candidate],
         start: float,
         end: float,
-    ) -> None:
+    ) -> str | None:
+        """索引一个路径；成功返回 None，失败返回异常类名（不含路径和内容）。"""
+
         source = _SOURCES[product]
         sessions: list[tuple[str, int, float]] = []
         prompts: list[tuple[str, str, float, str]] = []
-        readable = True
+        error: str | None = None
         for candidate in group:
             session_id = _session_key(product, candidate)
             sessions.append((session_id, int(candidate.size), float(candidate.mtime)))
@@ -306,14 +357,14 @@ class PromptIndexer:
             try:
                 # 中文注释：直接 extract，不走 _cached_extract，避免全文进 LRU。
                 extraction = source.extract(candidate, start, end)
-            except OSError:
+            except OSError as read_error:
                 _LOGGER.warning("提问索引读取会话失败", exc_info=True)
-                readable = False
+                error = type(read_error).__name__
                 continue
             finally:
                 capture_full_user_text.reset(token)
             if extraction.events is None:
-                readable = False
+                error = error or "ReadError"
                 continue
             if extraction.fallback:
                 continue
@@ -329,12 +380,14 @@ class PromptIndexer:
                 except (TypeError, ValueError):
                     ts = 0.0
                 prompts.append((session_id, cwd, ts, text))
-        if not readable:
-            return
+        if error is not None:
+            return error
         try:
             self._store.replace_path(product, path, sessions, prompts)
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as write_error:
             _LOGGER.warning("提问索引写入失败", exc_info=True)
+            return type(write_error).__name__
+        return None
 
     def _unchanged(
         self,
@@ -342,12 +395,7 @@ class PromptIndexer:
         group: Sequence[_Candidate],
         stored: Mapping[str, tuple[int, float]],
     ) -> bool:
-        current = {
-            _session_key(product, candidate): _signature(
-                int(candidate.size), float(candidate.mtime)
-            )
-            for candidate in group
-        }
+        current = dict(_group_signature(product, group))
         stored_signature = {
             session_id: _signature(size, mtime)
             for session_id, (size, mtime) in stored.items()
@@ -378,6 +426,20 @@ def _signature(size: int, mtime: float) -> tuple[int, int]:
     """大小用字节，时间用微秒，避免 SQLite REAL 来回之后对不上。"""
 
     return int(size), int(round(float(mtime) * 1_000_000))
+
+
+def _group_signature(
+    product: str, group: Sequence[_Candidate]
+) -> frozenset[tuple[str, tuple[int, int]]]:
+    """一个路径下全部会话的 (会话键, 签名)，用于判断是否变化。"""
+
+    return frozenset(
+        (
+            _session_key(product, candidate),
+            _signature(int(candidate.size), float(candidate.mtime)),
+        )
+        for candidate in group
+    )
 
 
 def _session_key(product: str, candidate: _Candidate) -> str:

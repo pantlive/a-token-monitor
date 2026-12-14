@@ -41,6 +41,9 @@ _PLACEHOLDER_PREFIX = "[[SECRET:"
 _PARTIAL_TAIL = re.compile(r"\[(?:\[(?:S(?:E(?:C(?:R(?:E(?:T(?::[a-z0-9_]{0,32}(?::[0-9a-f]{0,10}\]?)?)?)?)?)?)?)?)?)?$")
 
 DEFAULT_VAULT_TTL_DAYS = 30.0
+
+# 中文注释：还原时清理过期映射的最短间隔；启动时总会清理一次。
+_PRUNE_INTERVAL_SECONDS = 3600.0
 _MIN_SECRET_LENGTH = 8
 _GENERIC_MIN_LENGTH = 12
 _GENERIC_MIN_ENTROPY = 3.0
@@ -619,13 +622,48 @@ class RedactStore:
         with self._locked():
             vault = self.read_vault()
             vault.update({key: dict(value) for key, value in entries.items()})
-            cutoff = time.time() - ttl_days * 86400
+            cutoff = _vault_cutoff(ttl_days)
             vault = {
                 key: value
                 for key, value in vault.items()
-                if float(value.get("last_seen") or 0) >= cutoff
+                if _vault_entry_fresh(value, cutoff)
             }
             _write_private_json(self.vault_path, vault)
+
+    def prune_vault(self, ttl_days: float) -> int:
+        """删除磁盘上超过保留期的映射，返回删除条数；没有过期条目时不写文件。
+
+        合并新映射时才清理的话，长时间没有新密钥时过期记录会一直留在磁盘上，
+        仍可被还原。这里供启动和定期清理调用。
+        """
+
+        if not self.vault_path.exists():
+            return 0
+        with self._locked():
+            vault = self.read_vault()
+            cutoff = _vault_cutoff(ttl_days)
+            fresh = {
+                key: value
+                for key, value in vault.items()
+                if _vault_entry_fresh(value, cutoff)
+            }
+            removed = len(vault) - len(fresh)
+            if removed > 0:
+                _write_private_json(self.vault_path, fresh)
+            return removed
+
+
+def _vault_cutoff(ttl_days: float) -> float:
+    """密钥表保留期的截止时间戳；``last_seen`` 早于它的映射视为过期。"""
+
+    return time.time() - float(ttl_days) * 86400
+
+
+def _vault_entry_fresh(entry: Mapping[str, Any], cutoff: float) -> bool:
+    try:
+        return float(entry.get("last_seen") or 0) >= cutoff
+    except (TypeError, ValueError):
+        return False
 
 
 def _write_private_json(path: Path, payload: Any) -> None:
@@ -668,6 +706,9 @@ class Redactor:
         self._vault_mtime = -1.0
         self._pending: dict[str, dict[str, Any]] = {}
         self._known_pattern: re.Pattern[str] | None = None
+        # 中文注释：上次清理过期映射的时间（time.time()）；还原时按小时节流。
+        self._last_prune_at = 0.0
+        self._prune_expired()
         self._reload_vault(force=True)
 
     # ----- 占位符与密钥表 -----
@@ -680,12 +721,43 @@ class Redactor:
         mtime = self.store.vault_mtime()
         if not force and mtime == self._vault_mtime:
             return
-        vault = self.store.read_vault()
+        cutoff = _vault_cutoff(self.config.vault_ttl_days)
+        vault = {
+            key: value
+            for key, value in self.store.read_vault().items()
+            if _vault_entry_fresh(value, cutoff)
+        }
         with self._lock:
             self._vault = vault
             self._vault.update(self._pending)
             self._vault_mtime = mtime
             self._rebuild_known_pattern()
+
+    def _prune_expired(self) -> None:
+        """清理磁盘和内存里超过保留期的映射；写文件失败不影响主流程。"""
+
+        self._last_prune_at = time.time()
+        try:
+            self.store.prune_vault(self.config.vault_ttl_days)
+        except OSError as error:
+            logging.getLogger(__name__).warning("清理过期脱敏映射失败，已忽略: %s", error)
+        cutoff = _vault_cutoff(self.config.vault_ttl_days)
+        with self._lock:
+            expired = [
+                key for key, entry in self._vault.items()
+                if not _vault_entry_fresh(entry, cutoff)
+            ]
+            for key in expired:
+                self._vault.pop(key, None)
+                self._pending.pop(key, None)
+            if expired:
+                self._rebuild_known_pattern()
+
+    def _maybe_prune_expired(self) -> None:
+        """还原时按 ``_PRUNE_INTERVAL_SECONDS`` 节流地清理过期映射。"""
+
+        if time.time() - self._last_prune_at >= _PRUNE_INTERVAL_SECONDS:
+            self._prune_expired()
 
     def _rebuild_known_pattern(self) -> None:
         # 中文注释：见过的密钥值以后在任何地方出现都直接替换，不再依赖规则命中。
@@ -875,13 +947,24 @@ class Redactor:
             self._reload_vault()
             with self._lock:
                 entry = self._vault.get(placeholder)
-        return None if entry is None else str(entry["value"])
+        if entry is None:
+            return None
+        if not _vault_entry_fresh(entry, _vault_cutoff(self.config.vault_ttl_days)):
+            # 中文注释：过了保留期的映射不能再还原，同步从内存移除。
+            with self._lock:
+                if self._vault.get(placeholder) is entry:
+                    self._vault.pop(placeholder, None)
+                    self._pending.pop(placeholder, None)
+                    self._rebuild_known_pattern()
+            return None
+        return str(entry["value"])
 
     def restore(self, text: str, *, json_escape: bool = False) -> str:
         """把占位符换回原值；``json_escape`` 用于 JSON 字符串片段（工具参数增量）。"""
 
         if not self.config.restore or _PLACEHOLDER_PREFIX not in text:
             return text
+        self._maybe_prune_expired()
 
         def replace(match: re.Match[str]) -> str:
             value = self.lookup(match.group(0))

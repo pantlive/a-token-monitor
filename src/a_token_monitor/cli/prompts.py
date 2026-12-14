@@ -35,9 +35,12 @@ def _show_prompts(args: argparse.Namespace) -> int:
         else:
             print(_DISABLED)
         return 0
+    # 中文注释：一次性命令的扫描范围可能比 daemon 小，共享同一个索引库时
+    # 不能清理本次没扫到的路径，否则会删掉其他目录建好的提问索引。
     indexer = PromptIndexer(
         Path(args.state_dir).expanduser() / "prompts.sqlite3",
         _prompt_roots(args),
+        prune=False,
     )
     try:
         while True:

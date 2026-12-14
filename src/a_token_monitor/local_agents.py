@@ -264,7 +264,7 @@ def list_aider_histories(home: Path) -> tuple[Path, ...]:
 
 
 def read_opencode_usage(path: Path) -> tuple[CountedUsage, ...] | None:
-    """只读 assistant 消息上的 tokens 字段。打不开时返回 None。"""
+    """只读 assistant 消息上的 tokens 字段。打不开或查询失败时返回 None。"""
 
     try:
         connection = sqlite3.connect(_sqlite_uri(path), uri=True)
@@ -272,6 +272,15 @@ def read_opencode_usage(path: Path) -> tuple[CountedUsage, ...] | None:
         return None
     try:
         connection.execute("PRAGMA query_only = ON")
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        if not {"message", "session"} <= tables:
+            # 中文注释：OpenCode 还没建表的新库是合法空库，返回空元组。
+            return ()
         rows = connection.execute(
             """
             SELECT
@@ -293,7 +302,8 @@ def read_opencode_usage(path: Path) -> tuple[CountedUsage, ...] | None:
             """
         ).fetchall()
     except sqlite3.Error:
-        return ()
+        # 中文注释：查询失败（库被锁、损坏、权限）与合法空库区分开，调用方保留旧结果。
+        return None
     finally:
         connection.close()
     events: list[CountedUsage] = []

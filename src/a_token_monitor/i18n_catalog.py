@@ -222,6 +222,7 @@ EN: dict[str, str] = {
     '确认恢复默认保留天数？Web 配置将被清除。': 'Restore the default retention? The web config will be cleared.',
     '索引完成后才能生成习惯分析，页面会自动更新。': 'Insights are available once indexing finishes; the page updates automatically.',
     '若刚产生用量，索引可能仍在写入，可稍后重试。': 'If usage was just recorded, the index may still be writing; try again shortly.',
+    '正在建立用量索引（${escapeHtml(String(indexing.percent ?? 0))}%），完成后结果会更新。': 'Building the usage index (${escapeHtml(String(indexing.percent ?? 0))}%); results update once it finishes.',
     '起始日期（本地自然日），优先于 --days': 'From date (local calendar day), takes precedence over --days',
     '。完成前不显示 token 和金额。待处理': '. Tokens and cost stay hidden until it completes. Pending',
     '当前用量模式很健康，没有发现明显的浪费点。': 'Current usage looks healthy; no obvious waste found.',

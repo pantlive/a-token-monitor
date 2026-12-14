@@ -9,9 +9,11 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from _platform_support import requires_chmod
 
@@ -166,6 +168,51 @@ class RuleTests(_TempState):
         arguments = json.dumps({"cmd": f"echo {redacted}"})
         restored = redactor.restore(arguments, json_escape=True)
         self.assertEqual(json.loads(restored)["cmd"], f"echo {literal}")
+
+    def _vault_with_one_secret(self) -> tuple[str, float]:
+        """写入一条合成密钥映射，返回占位符文本和写入时间。"""
+
+        redactor = self.redactor(vault_ttl_days=1.0)
+        redacted, _ = redactor.redact(f"token {GITHUB}")
+        redactor.flush()
+        self.assertEqual(len(self.store.read_vault()), 1)
+        return redacted, time.time()
+
+    def test_expired_mapping_is_not_restored_on_original_instance(self) -> None:
+        redacted, written_at = self._vault_with_one_secret()
+        original = self.redactor(vault_ttl_days=1.0)
+        self.assertEqual(original.restore(redacted), f"token {GITHUB}")
+        # 期间不新增任何记录，3 天后在同一实例上还原。
+        with mock.patch("time.time", return_value=written_at + 3 * 86400):
+            self.assertEqual(original.restore(redacted), redacted)
+            self.assertEqual(self.store.read_vault(), {})
+            self.assertEqual(original._vault, {})
+
+    def test_lookup_checks_expiry_even_when_prune_is_throttled(self) -> None:
+        redacted, written_at = self._vault_with_one_secret()
+        original = self.redactor(vault_ttl_days=1.0)
+        placeholder = PLACEHOLDER_PATTERN.search(redacted).group(0)  # type: ignore[union-attr]
+        future = written_at + 3 * 86400
+        with mock.patch("time.time", return_value=future):
+            original._last_prune_at = future
+            self.assertIsNone(original.lookup(placeholder))
+            self.assertNotIn(placeholder, original._vault)
+
+    def test_expired_mapping_is_pruned_when_instance_is_recreated(self) -> None:
+        redacted, written_at = self._vault_with_one_secret()
+        with mock.patch("time.time", return_value=written_at + 3 * 86400):
+            recreated = self.redactor(vault_ttl_days=1.0)
+            # 启动即清理磁盘记录，不依赖之后有没有新映射。
+            self.assertEqual(self.store.read_vault(), {})
+            self.assertEqual(recreated.restore(redacted), redacted)
+
+    def test_fresh_mapping_survives_prune(self) -> None:
+        redacted, written_at = self._vault_with_one_secret()
+        with mock.patch("time.time", return_value=written_at + 0.5 * 86400):
+            recreated = self.redactor(vault_ttl_days=1.0)
+            self.assertEqual(len(self.store.read_vault()), 1)
+            self.assertEqual(recreated.restore(redacted), f"token {GITHUB}")
+            self.assertEqual(self.store.prune_vault(1.0), 0)
 
     def test_split_partial_tail(self) -> None:
         cases = {
