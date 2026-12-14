@@ -332,6 +332,100 @@ class PromptIndexTests(unittest.TestCase):
             self.assertTrue(again["complete"])
             self.assertEqual(again["read_bytes"], 0)
 
+    def test_hot_scan_of_unchanged_files_uses_few_connections(self) -> None:
+        now = time.time()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            codex = root / "codex"
+            for index in range(300):
+                _codex_session(
+                    codex,
+                    cwd="/home/dev/codex-app",
+                    session_id=f"019ed409-4ff8-7083-98a5-{index:012x}",
+                    message=f"第 {index} 个{_KEYWORD}",
+                    when=now - 600 - index,
+                    mtime=now - 60,
+                )
+            indexer = PromptIndexer(
+                root / "prompts.sqlite3",
+                AlertContextRoots(codex_sessions=(codex,)),
+            )
+            self.addCleanup(indexer.close)
+            first = indexer.index_once()
+            self.assertTrue(first["complete"])
+            self.assertEqual(first["files_total"], 300)
+            store = indexer._store
+            with mock.patch.object(
+                store, "_connect", wraps=store._connect
+            ) as connect, mock.patch.object(
+                store, "replace_path", wraps=store.replace_path
+            ) as replace:
+                again = indexer.index_once()
+            self.assertTrue(again["complete"])
+            self.assertEqual(again["read_bytes"], 0)
+            self.assertEqual(again["files_done"], 300)
+            replace.assert_not_called()
+            self.assertLessEqual(connect.call_count, 3)
+
+    def test_signature_lookup_failure_treats_every_file_as_changed(self) -> None:
+        now = time.time()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            codex = root / "codex"
+            for index in range(3):
+                _codex_session(
+                    codex,
+                    cwd="/home/dev/codex-app",
+                    session_id=f"019ed409-4ff8-7083-98a5-{index:012x}",
+                    message=f"第 {index} 个{_KEYWORD}",
+                    when=now - 600 - index,
+                    mtime=now - 60,
+                )
+            indexer = PromptIndexer(
+                root / "prompts.sqlite3",
+                AlertContextRoots(codex_sessions=(codex,)),
+            )
+            self.addCleanup(indexer.close)
+            indexer.index_once()
+            with mock.patch.object(
+                indexer._store,
+                "file_states",
+                side_effect=sqlite3.DatabaseError("database disk image is malformed"),
+            ):
+                again = indexer.index_once()
+            self.assertGreater(again["read_bytes"], 0)
+            self.assertEqual(again["files_done"], 3)
+            found = indexer.search(keyword=_KEYWORD, days=90, start_worker=False)
+            self.assertEqual(found["total"], 3)
+
+    def test_file_states_batches_many_paths(self) -> None:
+        with TemporaryDirectory() as temporary:
+            store = PromptStore(Path(temporary) / "prompts.sqlite3")
+            keys = [("codex", f"/sessions/{index}.jsonl") for index in range(1203)]
+            for index, (product, path) in enumerate(keys):
+                if index % 2:
+                    continue
+                store.replace_path(
+                    product, path, [(f"s{index}", index, float(index))], []
+                )
+            store.replace_path(
+                "claude", "/sessions/0.jsonl", [("other", 7, 7.0)], []
+            )
+            with mock.patch.object(
+                store, "_connect", wraps=store._connect
+            ) as connect:
+                states = store.file_states([*keys, ("claude", "/sessions/0.jsonl")])
+            self.assertEqual(connect.call_count, 1)
+            self.assertEqual(len(states), 603)
+            self.assertEqual(
+                states[("codex", "/sessions/4.jsonl")], {"s4": (4, 4.0)}
+            )
+            self.assertNotIn(("codex", "/sessions/5.jsonl"), states)
+            self.assertEqual(
+                states[("claude", "/sessions/0.jsonl")], {"other": (7, 7.0)}
+            )
+            self.assertEqual(store.file_states([]), {})
+
     def test_replaced_file_drops_the_old_question(self) -> None:
         now = time.time()
         with TemporaryDirectory() as temporary:

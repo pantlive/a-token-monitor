@@ -7,7 +7,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from ..housekeeping import (
     DEFAULT_SINGLE_WARN_GIB,
@@ -320,26 +320,32 @@ def _print_cleanup_preview(preview: dict[str, object], days: int) -> None:
 def _active_session_paths(
     args: argparse.Namespace,
 ) -> "Callable[[], set[str]]":
-    """返回读取活动会话 JSONL 路径的回调，用于保护正在运行的会话。"""
+    """返回读取活动会话 JSONL 路径的回调，用于保护正在运行的会话。
+
+    中文注释：监控器和扫描目录只在第一次调用时构造并缓存；之后每次调用
+    仍重新查询注册表和外部进程，保证拿到的是最新的活动状态。
+    """
+
+    cache: dict[str, Any] = {}
 
     def collect() -> set[str]:
-        effective_dirs = _effective_scan_dirs(args)
-        monitor = MultiAccountMonitor(
-            accounts=_accounts(args),
-            state_dir=args.state_dir,
-            config=MonitorConfig(auto_resume=False),
-            homes=effective_dirs.provider_homes(),
-        )
+        if "monitor" not in cache:
+            effective_dirs = _effective_scan_dirs(args)
+            homes = effective_dirs.provider_homes()
+            cache["monitor"] = MultiAccountMonitor(
+                accounts=_accounts(args),
+                state_dir=args.state_dir,
+                config=MonitorConfig(auto_resume=False),
+                homes=homes,
+            )
+            cache["homes"] = homes
+        monitor: MultiAccountMonitor = cache["monitor"]
         paths: set[str] = set()
         for item in monitor.account_monitors:
             for session in item.registry.list_sessions(active_only=True):
                 if session.pids and session.jsonl_path:
                     paths.add(str(Path(session.jsonl_path)))
-        paths.update(
-            external_active_session_paths(
-                homes=effective_dirs.provider_homes(),
-            )
-        )
+        paths.update(external_active_session_paths(homes=cache["homes"]))
         return paths
 
     return collect

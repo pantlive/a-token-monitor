@@ -409,14 +409,14 @@ def build_multi_dashboard_state(
     sessions: list[dict[str, Any]] = []
     accounts_by_key: dict[str, dict[str, Any]] = {}
     quota_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for state in account_states:
-        account_name = str(state["account"])
-        account_id = state.get("account_id")
-        profile_name = str(state.get("profile_name") or account_name)
-        codex_home = state.get("codex_home")
-        plan_type = state.get("plan_type")
+    for account_state in account_states:
+        account_name = str(account_state["account"])
+        account_id = account_state.get("account_id")
+        profile_name = str(account_state.get("profile_name") or account_name)
+        codex_home = account_state.get("codex_home")
+        plan_type = account_state.get("plan_type")
         account_key = str(account_id or f"profile:{profile_name}")
-        quota = state.get("quota")
+        quota = account_state.get("quota")
         if isinstance(quota, dict):
             quota_with_account = dict(quota)
             quota_with_account["account"] = account_name
@@ -431,7 +431,7 @@ def build_multi_dashboard_state(
                 quota_with_account.get("observed_at", 0)
             ) >= float(previous_quota.get("observed_at", 0)):
                 quota_by_key[quota_key] = quota_with_account
-        state_sessions = state.get("sessions")
+        state_sessions = account_state.get("sessions")
         if isinstance(state_sessions, list):
             sessions.extend(item for item in state_sessions if isinstance(item, dict))
         account = accounts_by_key.setdefault(

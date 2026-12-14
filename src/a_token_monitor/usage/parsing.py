@@ -202,9 +202,9 @@ def _parse_usage_chunk(
                     ))
                 ):
                     continue
-                line = raw_line.decode("utf-8", errors="replace")
+                decoded = raw_line.decode("utf-8", errors="replace")
                 try:
-                    event = json.loads(line)
+                    event = json.loads(decoded)
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(event, Mapping):

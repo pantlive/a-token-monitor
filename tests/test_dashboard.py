@@ -1891,6 +1891,37 @@ class AlertHistoryDashboardTests(unittest.TestCase):
         )
         return urlopen(request, timeout=2)
 
+    def test_main_refresh_only_reloads_alert_list_on_alert_page(self) -> None:
+        """主刷新只在告警页拉历史列表；未读数仍来自全局 state。"""
+
+        self.assertIn(
+            "if (alertHistoryState && currentPageId() === 'alert-history') "
+            "refreshAlertHistory();",
+            _DASHBOARD_HTML,
+        )
+        self.assertNotIn(
+            "if (alertHistoryState) refreshAlertHistory();", _DASHBOARD_HTML
+        )
+        self.assertIn("alertHistory.unread", _DASHBOARD_HTML)
+
+    def test_alert_history_drops_stale_responses(self) -> None:
+        """翻页或筛选并发请求时，只有最新的请求能渲染和恢复按钮。"""
+
+        start = _DASHBOARD_HTML.index("  const refreshAlertHistory = async () => {")
+        body = _DASHBOARD_HTML[start : _DASHBOARD_HTML.index("  const mutateAlerts", start)]
+        self.assertIn("let alertHistoryRequestSeq = 0;", _DASHBOARD_HTML)
+        self.assertIn("const requestSeq = ++alertHistoryRequestSeq;", body)
+        self.assertIn("requestSeq === alertHistoryRequestSeq", body)
+        # 渲染、错误提示和按钮恢复都要在序号检查之后。
+        render_at = body.index("renderAlertHistory(payload);")
+        self.assertLess(body.index("if (!isLatest()) return;"), render_at)
+        catch_body = body[body.index("} catch (error) {") :]
+        self.assertLess(
+            catch_body.index("if (!isLatest()) return;"),
+            catch_body.index("读取告警历史失败"),
+        )
+        self.assertIn("if (button && isLatest())", body)
+
     def test_api_returns_filtered_alert_history(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
