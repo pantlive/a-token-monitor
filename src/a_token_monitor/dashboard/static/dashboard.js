@@ -1872,7 +1872,12 @@
       });
     });
   };
+  // 中文注释：翻页、筛选和主刷新可能并发请求告警历史；只渲染最新一次请求的响应，
+  // 先发后到的旧响应直接丢弃，避免把列表覆盖回旧页码或旧筛选条件。
+  let alertHistoryRequestSeq = 0;
   const refreshAlertHistory = async () => {
+    const requestSeq = ++alertHistoryRequestSeq;
+    const isLatest = () => requestSeq === alertHistoryRequestSeq;
     const container = document.getElementById('alert-history-content');
     const button = document.getElementById('alert-history-load-button');
     if (button) {
@@ -1882,11 +1887,15 @@
     try {
       const response = await fetch(`/api/alerts?${alertQueryString()}`, { cache: 'no-store' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      renderAlertHistory(await response.json());
+      const payload = await response.json();
+      if (!isLatest()) return;
+      renderAlertHistory(payload);
     } catch (error) {
+      if (!isLatest()) return;
       if (container) container.innerHTML = `<div class="empty-state">读取告警历史失败：${escapeHtml(error.message)}</div>`;
     } finally {
-      if (button) {
+      // 中文注释：按钮状态只由最新的请求恢复，旧请求结束时新请求可能还在加载。
+      if (button && isLatest()) {
         button.disabled = false;
         button.classList.remove('is-spinning');
       }
@@ -3504,7 +3513,9 @@
     renderUpdate(state);
     renderSectionSummaries(state);
     renderAlerts();
-    if (alertHistoryState) refreshAlertHistory();
+    // 中文注释：只在告警页刷新历史列表；切到其他页面后不再请求。
+    // 全局未读数来自 state.alert_history.unread，不受影响。
+    if (alertHistoryState && currentPageId() === 'alert-history') refreshAlertHistory();
     document.getElementById('error').style.display = 'none';
   };
   const loadState = async (url, button) => {

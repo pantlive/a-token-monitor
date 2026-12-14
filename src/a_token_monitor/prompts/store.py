@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Sequence
 
 from ..redact.rules import redact_text_plain
 
@@ -15,6 +15,9 @@ from ..redact.rules import redact_text_plain
 _TEXT_LIMIT_BYTES = 4096
 
 _MODE_KEY = "search_mode"
+
+# 中文注释：批量查询签名时每批最多的路径数。
+_STATE_BATCH = 500
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,42 @@ class PromptStore:
             str(session_id): (int(size), float(mtime))
             for session_id, size, mtime in rows
         }
+
+    def file_states(
+        self, keys: Iterable[tuple[str, str]]
+    ) -> dict[tuple[str, str], dict[str, tuple[int, float]]]:
+        """用一个连接分批查多个 (product, path) 的签名。
+
+        返回 (product, path) -> {session_id: (size, mtime)}；库里没有的路径不出现。
+        中文注释：按产品分组，每批最多 ``_STATE_BATCH`` 个路径，参数个数始终低于
+        旧版 SQLite 的 999 上限。
+        """
+
+        by_product: dict[str, list[str]] = {}
+        for product, path in keys:
+            by_product.setdefault(str(product), []).append(str(path))
+        result: dict[tuple[str, str], dict[str, tuple[int, float]]] = {}
+        if not by_product:
+            return result
+        with closing(self._connect()) as connection:
+            for product, paths in by_product.items():
+                unique = list(dict.fromkeys(paths))
+                for offset in range(0, len(unique), _STATE_BATCH):
+                    batch = unique[offset : offset + _STATE_BATCH]
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = connection.execute(
+                        f"""
+                        SELECT path, session_id, size, mtime
+                        FROM prompt_file_state
+                        WHERE product = ? AND path IN ({placeholders})
+                        """,
+                        (product, *batch),
+                    ).fetchall()
+                    for path, session_id, size, mtime in rows:
+                        result.setdefault((product, str(path)), {})[
+                            str(session_id)
+                        ] = (int(size), float(mtime))
+        return result
 
     def replace_path(
         self,

@@ -222,9 +222,18 @@ class PromptIndexer:
         seen = set(order)
         changed: list[tuple[tuple[str, str], list[_Candidate]]] = []
         unchanged = 0
+        # 中文注释：一次连接分批取回全部签名；查询失败时全部当作有变化。
+        stored_states: dict[tuple[str, str], dict[str, tuple[int, float]]] | None
+        try:
+            stored_states = self._store.file_states(order)
+        except sqlite3.DatabaseError:
+            _LOGGER.warning("提问索引读取文件签名失败", exc_info=True)
+            stored_states = None
         for key in order:
             group = groups[key]
-            if self._unchanged(key[0], key[1], group):
+            if stored_states is not None and self._unchanged(
+                key[0], group, stored_states.get(key, {})
+            ):
                 unchanged += 1
             else:
                 changed.append((key, group))
@@ -328,12 +337,11 @@ class PromptIndexer:
             _LOGGER.warning("提问索引写入失败", exc_info=True)
 
     def _unchanged(
-        self, product: str, path: str, group: Sequence[_Candidate]
+        self,
+        product: str,
+        group: Sequence[_Candidate],
+        stored: Mapping[str, tuple[int, float]],
     ) -> bool:
-        try:
-            stored = self._store.file_state(product, path)
-        except sqlite3.DatabaseError:
-            return False
         current = {
             _session_key(product, candidate): _signature(
                 int(candidate.size), float(candidate.mtime)

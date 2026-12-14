@@ -547,11 +547,22 @@ dsh 没有能改写内容的 hook，只能走代理：用 `redact upstream set <
 | `scan-dirs.json` | 设置页保存的 Web 扫描目录覆盖配置 |
 | `settings.json` | 设置页保存的 Web 保留天数覆盖配置与时区设置 |
 | `archives/` | 会话归档：`sessions-*.tar.gz`（旧命名 `codex-sessions-*` 仍可恢复）及 `.manifest.json` |
+| `prompts.sqlite3` | 提问索引：脱敏并截断到 4 KiB 的历史提问及各会话文件签名（仅开启内容摘要时生成，见下） |
 | `redact/` | 脱敏：`config.json` 规则、`web.json` 设置页保存的代理设置、`key` 占位符密钥、`vault.json` 占位符对照表、`events.jsonl` / `stats.json` 拦截记录与累计统计、`backups/` 改动前的 agent 配置备份 |
 
-Dashboard 除页面和只读接口外，只额外接受少数写接口（`POST /api/alerts`、
-`POST /api/housekeeping`、设置页的扫描目录、历史数据与时区接口），都要求
-`Content-Type: application/json` 并限制请求体大小；其余路径的 POST 返回 405。
+提问索引 `prompts.sqlite3` 只在开启内容摘要时建立：带 `--alert-context-content`
+且有状态目录的 `daemon` / Dashboard 会在后台增量扫描会话日志，`prompts search
+--alert-context-content` 也会在查询前补齐同一个文件。入库的只有用户提问，先脱敏常见
+token、密码和 API Key，再按 UTF-8 截断到 4 KiB；未变化的会话文件只比对签名，不重读正文。
+文件权限为 0600。不再需要时，去掉 `--alert-context-content`（`service install`
+需重新安装）并停止 daemon 后，直接删除 `prompts.sqlite3` 即可；之后不会重新生成。
+
+Dashboard 除页面和只读接口外，只接受以下写接口：`POST /api/alerts`（告警已读与清理）、
+`/api/housekeeping`（归档、清理与恢复）、`/api/scan-dirs`、`/api/history`、
+`/api/timezone`（设置页的扫描目录、历史数据与时区）、`/api/update`（立即检查更新）、
+`/api/packages`（旧版本残留清理，默认关闭）、`/api/redact`（密钥脱敏开关与规则）、
+`/api/subscription-prices`（套餐与月费）和 `/api/banked-resets`（重置卡）。
+它们都要求 `Content-Type: application/json` 并限制请求体大小；其余路径的 POST 返回 405。
 页面默认没有鉴权，使用 `--dashboard-host 0.0.0.0` 暴露到局域网时请确认
 网络内的其他设备可信。
 
