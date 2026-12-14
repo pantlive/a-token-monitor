@@ -31,6 +31,7 @@ class _AggregatorState:
     _cache: dict[Path, _CachedFile]
     _rollups: dict[Path, _FileRollup]
     _chat_partial: dict[Path, tuple[Any, ...]]
+    _opencode_failures: dict[tuple[Path, tuple[int, int, int]], int]
     _search_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]]
     _discovered: TimedCache[Path, tuple[Path, ...]]
     _grok_sessions: TimedCache[Path, dict[str, GrokSessionInfo]]
@@ -38,6 +39,9 @@ class _AggregatorState:
     _claude_sidechain_cache: dict[Path, tuple[float, bool]]
     _facets_cache: dict[str, Any] | None
     _facets_cached_at: float
+    # 中文注释：检索 / 筛选缓存代数；索引写入或历史清理时递增，旧代数的
+    # 查询结果不再写回缓存。
+    _query_cache_generation: int
 
     def _cached_paths(self, key: Path, loader: Any) -> tuple[Path, ...]:
         """由 ``_FileReaderMixin`` 实现；``_SourceDiscoveryMixin`` 也会调用。"""

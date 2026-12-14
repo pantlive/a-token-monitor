@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, ContextManager, Iterator, Mapping
@@ -34,9 +35,6 @@ from .aggregates import (
 from .insights import (
     _build_insights,
     _conversation_metrics,
-)
-from .parsing import (
-    _file_signature,
 )
 from .periods import (
     _period_start,
@@ -132,6 +130,8 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         self._kimi_sessions: TimedCache[Path, dict[str, KimiSessionInfo]] = TimedCache()
         self._claude_sidechain_cache: dict[Path, tuple[float, bool]] = {}
         self._chat_partial: dict[Path, tuple[Any, ...]] = {}
+        # 中文注释：(路径, 签名) → OpenCode 库连续读取失败次数。
+        self._opencode_failures: dict[tuple[Path, tuple[int, int, int]], int] = {}
         self._cache: dict[Path, _CachedFile] = {}
         self._rollups: dict[Path, _FileRollup] = {}
         # 中文注释：目录列举结果按 discovery_interval 缓存，键是扫描根或缓存身份。
@@ -143,6 +143,9 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         self._facets_cache: dict[str, Any] | None = None
         self._facets_cached_at = 0.0
         self._search_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+        self._query_cache_generation = 0
+        # 中文注释：上一轮索引是否已完成；从未完成变为完成时检索缓存要作废。
+        self._index_was_complete = False
         self._index_cursor = 0
         self._deduplicated_files = 0
         self._deduplicated_bytes = 0
@@ -223,6 +226,75 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
                     return cached_snapshot
             return self._run_index_once(registries, metadata_by_profile, now, scope)
 
+    def ensure_indexing(
+        self,
+        registries: Mapping[str, MultiSessionRegistry],
+        account_metadata: Mapping[str, Mapping[str, str | None]] | None = None,
+    ) -> None:
+        """登记索引任务并确保后台线程在跑，不阻塞调用方。
+
+        检索页可能先于用量页被打开：这时还没有人调用 ``snapshot``，后台索引
+        线程没有启动，检索会一直是空结果。未启用后台索引时什么都不做。
+        """
+
+        if not self.background_indexing:
+            return
+        metadata_by_profile = account_metadata or {}
+        with self._snapshot_lock:
+            if self._job is None:
+                self._job = (registries, metadata_by_profile, None)
+        self._ensure_worker()
+
+    def after_retention_cleanup(self, cutoff: float) -> None:
+        """历史清理删除了早于 ``cutoff`` 的用量明细后，同步内存状态。
+
+        去掉内存缓存里过期的增量，丢弃分桶和展示快照、检索、筛选缓存；
+        ``next_offset``、``signature`` 等增量解析检查点保留不动，之后追加的
+        数据仍按偏移继续读取，不会把文件当新文件全量重读。
+        """
+
+        threshold = float(cutoff)
+        with self._lock:
+            for path, cached_file in tuple(self._cache.items()):
+                total = tuple(
+                    delta for delta in cached_file.total_deltas
+                    if delta.timestamp >= threshold
+                )
+                fallback = tuple(
+                    delta for delta in cached_file.fallback_deltas
+                    if delta.timestamp >= threshold
+                )
+                if (
+                    len(total) != len(cached_file.total_deltas)
+                    or len(fallback) != len(cached_file.fallback_deltas)
+                ):
+                    self._cache[path] = replace(
+                        cached_file,
+                        total_deltas=total,
+                        fallback_deltas=fallback,
+                    )
+            for rollup in self._rollups.values():
+                rollup.bins.clear()
+                rollup.sequence = ()
+            self._invalidate_display_caches()
+
+    def _invalidate_query_caches(self) -> None:
+        """作废检索和筛选缓存；调用方必须已持有 ``_snapshot_lock``。"""
+
+        self._query_cache_generation += 1
+        self._facets_cache = None
+        self._facets_cached_at = 0.0
+        self._search_cache.clear()
+
+    def _invalidate_display_caches(self) -> None:
+        """作废展示快照、检索和筛选缓存。"""
+
+        with self._snapshot_lock:
+            self._snapshot_cache = None
+            self._snapshot_cached_at = 0.0
+            self._snapshot_scope = None
+            self._invalidate_query_caches()
+
     def close(self) -> None:
         """停止后台索引线程。"""
 
@@ -240,13 +312,7 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         要重建，否则按天汇总还是旧结果。
         """
 
-        with self._snapshot_lock:
-            self._snapshot_cache = None
-            self._snapshot_cached_at = 0.0
-            self._snapshot_scope = None
-            self._facets_cache = None
-            self._facets_cached_at = 0.0
-            self._search_cache.clear()
+        self._invalidate_display_caches()
         with self._lock:
             # 中文注释：分桶键含自然日，清空后下一轮按新时区重新建桶。
             for rollup in self._rollups.values():
@@ -275,8 +341,7 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             # 中文注释：目录变化后立即丢弃展示缓存，不能继续显示旧账号或旧筛选项。
             with self._snapshot_lock:
                 self._snapshot_scope = None
-                self._facets_cache = None
-                self._search_cache.clear()
+                self._invalidate_query_caches()
 
     def _ensure_worker(self) -> None:
         """启动一次性的后台索引线程。"""
@@ -509,7 +574,7 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             self._index_cursor = next_cursor % len(ordered_paths)
         # 中文注释：账号身份按文件写进索引，检索才能按账号聚合和筛选；
         # 这里覆盖本次扫描到的全部来源，不要求这轮真的读过文件。
-        self._save_file_accounts(effective_sources)
+        accounts_changed = self._save_file_accounts(effective_sources)
         indexing = self._index_progress(
             tuple(sources),
             read_bytes_this_refresh=read_bytes_this_refresh,
@@ -554,10 +619,15 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             "cache_seconds": self.refresh_interval,
             "indexing": indexing,
         }
+        became_complete = bool(indexing["complete"]) and not self._index_was_complete
+        self._index_was_complete = bool(indexing["complete"])
         with self._snapshot_lock:
             self._snapshot_cache = snapshot
             self._snapshot_cached_at = time.monotonic()
             self._snapshot_scope = scope
+            if read_bytes_this_refresh > 0 or became_complete or accounts_changed:
+                # 中文注释：索引写入了新数据，检索和筛选缓存不能再沿用旧结果。
+                self._invalidate_query_caches()
         return snapshot
 
     def cached_snapshot(self, now: float | None = None) -> dict[str, Any]:
@@ -676,11 +746,11 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             if current != self._pruned_paths and self._persistent.prune(sources):
                 self._pruned_paths = current
 
-    def _save_file_accounts(self, sources: Mapping[Path, _UsageSource]) -> None:
-        """账号映射相对上次成功写入有变化时才写索引。"""
+    def _save_file_accounts(self, sources: Mapping[Path, _UsageSource]) -> bool:
+        """账号映射相对上次成功写入有变化时才写索引；返回是否写入。"""
 
         if self._persistent is None:
-            return
+            return False
         current = {
             path: (
                 source.account_key,
@@ -692,9 +762,11 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             for path, source in sources.items()
         }
         if current == self._saved_accounts:
-            return
+            return False
         if self._persistent.save_file_accounts(sources) is not False:
             self._saved_accounts = current
+            return True
+        return False
 
     def _warm_cache(self, sources: Mapping[Path, _UsageSource]) -> None:
         """首轮用一次批量查询把持久索引读进内存，代替逐文件开连接查询。"""
@@ -738,7 +810,7 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             current_signature = known.get(path)
             if current_signature is None:
                 try:
-                    current_signature = _file_signature(path)
+                    current_signature = self._current_signature(path)
                 except OSError:
                     continue
             if current_signature is None:

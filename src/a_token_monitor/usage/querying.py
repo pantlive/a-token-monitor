@@ -71,6 +71,7 @@ class _UsageQueryMixin(_AggregatorState):
                 and observed_at - self._facets_cached_at < _FACETS_CACHE_SECONDS
             ):
                 return cached
+            generation = self._query_cache_generation
         store = self._persistent
         facets = (
             store.facets()
@@ -86,8 +87,10 @@ class _UsageQueryMixin(_AggregatorState):
         )
         facets["available"] = store is not None and facets["records"] > 0
         with self._snapshot_lock:
-            self._facets_cache = facets
-            self._facets_cached_at = observed_at
+            # 中文注释：查询期间索引写入了新数据时结果可能已过时，不写缓存。
+            if generation == self._query_cache_generation:
+                self._facets_cache = facets
+                self._facets_cached_at = observed_at
         return facets
 
     def search(
@@ -138,6 +141,8 @@ class _UsageQueryMixin(_AggregatorState):
         cached = self._cached_search(cache_key)
         if cached is not None:
             return cached
+        with self._snapshot_lock:
+            generation = self._query_cache_generation
         if store.supports_json_aggregation() and not store.has_pending_long_context():
             result = self._search_grouped(
                 store,
@@ -168,7 +173,7 @@ class _UsageQueryMixin(_AggregatorState):
                 limit=limit,
                 offset=offset,
             )
-        self._store_search_cache(cache_key, result)
+        self._store_search_cache(cache_key, result, generation)
         return result
 
     def _search_grouped(
@@ -269,10 +274,17 @@ class _UsageQueryMixin(_AggregatorState):
         self,
         key: tuple[Any, ...],
         payload: dict[str, Any],
+        generation: int | None = None,
     ) -> None:
-        """写入检索结果缓存，超过上限时丢弃最旧的一半。"""
+        """写入检索结果缓存，超过上限时丢弃最旧的一半。
+
+        ``generation`` 是开始查询时的缓存代数；期间索引写入过新数据（代数
+        已变）时结果可能过时，不再写入缓存。
+        """
 
         with self._snapshot_lock:
+            if generation is not None and generation != self._query_cache_generation:
+                return
             self._search_cache[key] = (time.monotonic(), payload)
             if len(self._search_cache) > _SEARCH_CACHE_MAX:
                 for stale in sorted(
