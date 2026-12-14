@@ -52,11 +52,20 @@ from .records import (
     _text_value,
 )
 from .store import (
+    _TransactionResult,
     _UsageIndexStore,
 )
 from .querying import _UsageQueryMixin
 from .readers import _FileReaderMixin
 from .sources import _SourceDiscoveryMixin
+
+
+class UsageIndexCommitError(OSError):
+    """本轮用量索引没能完整写入 SQLite（提交失败或有文件写入失败）。
+
+    继承 ``OSError``，沿用调用方已有的「索引刷新失败」处理；涉及的文件已从
+    内存缓存移除，下一轮会从数据库检查点重新读取。
+    """
 
 
 class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin):
@@ -88,6 +97,9 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
     # 中文注释：一轮没有读到任何新字节却仍未完成（例如文件刚被改写、超限的
     # projcache），继续高频空转没有意义，按这个间隔重试。
     _INDEX_IDLE_RETRY_SECONDS = 1.0
+
+    # 中文注释：索引写入失败（例如别的进程长时间占着数据库）后的重试间隔。
+    _INDEX_COMMIT_RETRY_SECONDS = 10.0
 
     # 中文注释：实测吞吐的指数滑动平均系数，前端用它估算剩余时间。
     _THROUGHPUT_EMA_ALPHA = 0.3
@@ -133,6 +145,10 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         self._claude_sidechain_cache: dict[Path, tuple[float, bool]] = {}
         self._chat_partial: dict[Path, tuple[Any, ...]] = {}
         self._cache: dict[Path, _CachedFile] = {}
+        self._staged_paths: set[Path] = set()
+        self._retry_paths: dict[Path, str] = {}
+        self._round_failures: set[Path] = set()
+        self._persist_conflicts: set[Path] = set()
         self._rollups: dict[Path, _FileRollup] = {}
         # 中文注释：目录列举结果按 discovery_interval 缓存，键是扫描根或缓存身份。
         self._discovered: TimedCache[Path, tuple[Path, ...]] = TimedCache()
@@ -303,6 +319,7 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         while not self._stop.is_set():
             read_bytes = 0
             complete = True
+            commit_failed = False
             started = time.monotonic()
             # 中文注释：elapsed 是本轮读 JSONL、解析和写索引的时间，用于占空比；
             # busy 另外包含预建分桶这类纯 CPU 工作，用于按读速上限摊开整轮周期。
@@ -314,6 +331,10 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
                 if job is not None:
                     try:
                         snapshot = self._run_index_once(*job)
+                    except UsageIndexCommitError:
+                        # 中文注释：数据库被占用等写入失败，涉及的文件已作废
+                        # 内存缓存；按较短间隔重试，不必等完整刷新周期。
+                        commit_failed = True
                     except Exception:  # noqa: BLE001 - 索引失败不能杀掉后台线程
                         # 中文注释：错误已由 _run_index_once 记录；下一轮按
                         # 完整节奏重试，避免异常造成忙等。
@@ -340,6 +361,8 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
                             self._prebuild_rollups(work_end + slack)
                     busy = elapsed + (time.monotonic() - work_end)
             delay = self._background_delay(complete, read_bytes, elapsed, busy)
+            if commit_failed:
+                delay = min(self.refresh_interval, self._INDEX_COMMIT_RETRY_SECONDS)
             if not complete:
                 self._record_throughput(read_bytes, busy + delay)
             if self._stop.wait(timeout=delay):
@@ -446,6 +469,8 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             "last_indexed_at": self._last_indexed_at,
             "last_error": self._last_index_error,
             "worker_alive": worker.is_alive() if worker is not None else None,
+            # 中文注释：写索引失败、等待下一轮重试的文件数。
+            "pending_files": len(self._retry_paths),
         }
 
     def _index_once(
@@ -474,39 +499,48 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         remaining_budget = self.read_budget_bytes
         next_cursor = self._index_cursor
         read_bytes_this_refresh = 0
-        with self._index_transaction():
-            for path_index, path in enumerate(ordered_paths):
-                cached_file = self._cache.get(path)
-                if remaining_budget > 0:
-                    per_file_budget = min(
-                        remaining_budget,
-                        self._PER_FILE_READ_BUDGET,
-                    )
-                    cached_file = self._read_file(
-                        path,
-                        maximum_bytes=per_file_budget,
-                    )
-                    if cached_file is not None:
-                        signatures[path] = cached_file.signature
-                        read_bytes = cached_file.last_read_bytes
-                        remaining_budget = max(0, remaining_budget - read_bytes)
-                        read_bytes_this_refresh += read_bytes
-                        if read_bytes > 0:
-                            next_cursor = self._index_cursor + path_index + 1
-                if cached_file is None:
-                    continue
-                file_deltas[path] = cached_file.deltas
-                source = sources[path]
-                if source.project is None and cached_file.project is not None:
-                    effective_sources[path] = _UsageSource(
-                        profile_name=source.profile_name,
-                        account_id=source.account_id,
-                        codex_home=source.codex_home,
-                        project=cached_file.project,
-                        product=source.product,
-                    )
+        self._staged_paths.clear()
+        self._round_failures.clear()
+        transaction: _TransactionResult | None = None
+        try:
+            with self._index_transaction() as transaction:
+                for path_index, path in enumerate(ordered_paths):
+                    cached_file = self._cache.get(path)
+                    if remaining_budget > 0:
+                        per_file_budget = min(
+                            remaining_budget,
+                            self._PER_FILE_READ_BUDGET,
+                        )
+                        cached_file = self._read_file(
+                            path,
+                            maximum_bytes=per_file_budget,
+                        )
+                        if cached_file is not None:
+                            signatures[path] = cached_file.signature
+                            read_bytes = cached_file.last_read_bytes
+                            remaining_budget = max(0, remaining_budget - read_bytes)
+                            read_bytes_this_refresh += read_bytes
+                            if read_bytes > 0:
+                                next_cursor = self._index_cursor + path_index + 1
+                    if cached_file is None:
+                        continue
+                    file_deltas[path] = cached_file.deltas
+                    source = sources[path]
+                    if source.project is None and cached_file.project is not None:
+                        effective_sources[path] = _UsageSource(
+                            profile_name=source.profile_name,
+                            account_id=source.account_id,
+                            codex_home=source.codex_home,
+                            project=cached_file.project,
+                            product=source.product,
+                        )
+        except BaseException:
+            # 中文注释：读取中途抛错时事务照样提交；提交失败也要作废暂存缓存。
+            self._finish_index_transaction(transaction, report=False)
+            raise
         if ordered_paths:
             self._index_cursor = next_cursor % len(ordered_paths)
+        self._finish_index_transaction(transaction)
         # 中文注释：账号身份按文件写进索引，检索才能按账号聚合和筛选；
         # 这里覆盖本次扫描到的全部来源，不要求这轮真的读过文件。
         self._save_file_accounts(effective_sources)
@@ -669,6 +703,9 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         for path in tuple(self._chat_partial):
             if path not in sources:
                 del self._chat_partial[path]
+        for path in tuple(self._retry_paths):
+            if path not in sources:
+                del self._retry_paths[path]
         if self._persistent is not None and self.prune_stale:
             # 中文注释：prune 要全表读出路径再比对，来源集合没变时没有可删的行，
             # 跳过；写入失败时不记录，下一轮重试。
@@ -710,12 +747,49 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             self._cache.setdefault(path, cached)
         self._last_warm_seconds = time.monotonic() - started
 
-    def _index_transaction(self) -> ContextManager[None]:
+    def _index_transaction(self) -> ContextManager[_TransactionResult | None]:
         """一轮读取共用一个 SQLite 连接并只提交一次；没有持久索引时为空操作。"""
 
         if self._persistent is None:
             return nullcontext()
         return self._persistent.transaction()
+
+    def _finish_index_transaction(
+        self,
+        transaction: _TransactionResult | None,
+        report: bool = True,
+    ) -> None:
+        """按提交结果发布或作废本轮暂存的内存缓存。
+
+        提交成功：本轮写入都已落盘，暂存文件不再待重试。提交失败：数据库已
+        回滚到本轮之前，把暂存文件的内存状态全部丢掉，下一轮从数据库检查点
+        重新加载，再抛出 ``UsageIndexCommitError``，不发布本轮快照。单个文件
+        写入失败或检查点连续冲突时同样抛出，让健康检查记下错误。
+        """
+
+        staged = tuple(self._staged_paths)
+        self._staged_paths.clear()
+        if transaction is not None and not transaction.ok:
+            for path in staged:
+                self._discard_cached(path)
+                self._retry_paths[path] = "用量索引提交失败，等待下一轮重试"
+            self._round_failures.clear()
+            if not report:
+                return
+            raise UsageIndexCommitError(
+                f"用量索引提交失败（{len(staged)} 个文件待重试）："
+                f"{transaction.error or '未知错误'}"
+            )
+        for path in staged:
+            self._retry_paths.pop(path, None)
+        failed = tuple(self._round_failures)
+        self._round_failures.clear()
+        if failed and report:
+            reasons = sorted({self._retry_paths.get(path, "") for path in failed})
+            raise UsageIndexCommitError(
+                f"{len(failed)} 个文件未能写入用量索引："
+                + "；".join(reason for reason in reasons if reason)
+            )
 
     def _index_progress(
         self,
