@@ -567,7 +567,7 @@ class RetentionWiringTests(unittest.TestCase):
                     "cleanup",
                     side_effect=RetentionError("模拟磁盘只读"),
                 ):
-                    monitor._check_advice(1000.0)
+                    monitor._run_maintenance(1000.0)
                     failed = monitor.health.component_status("history-cleanup")
                 with patch.object(
                     monitor._history_manager,
@@ -575,7 +575,7 @@ class RetentionWiringTests(unittest.TestCase):
                     return_value={"deleted": {"usage": 0}, "freed_bytes": 0},
                 ):
                     # 失败后按天节流,下一天重试成功后恢复 ok。
-                    monitor._check_advice(1000.0 + 86400 + 61)
+                    monitor._run_maintenance(1000.0 + 86400 + 61)
                     recovered = monitor.health.component_status("history-cleanup")
 
         self.assertEqual(failed, "failed")
@@ -596,15 +596,112 @@ class RetentionWiringTests(unittest.TestCase):
                     return_value={"deleted": {}, "freed_bytes": 0},
                 ) as cleanup:
                     # 首次巡检立即清理一次;同一天的后续巡检不再重复。
-                    monitor._check_advice(1000.0)
-                    monitor._check_advice(1000.0 + 61)
-                    monitor._check_advice(1000.0 + 3600)
+                    monitor._run_maintenance(1000.0)
+                    monitor._run_maintenance(1000.0 + 61)
+                    monitor._run_maintenance(1000.0 + 3600)
                     within_day = cleanup.call_count
-                    monitor._check_advice(1000.0 + 86400 + 1)
+                    monitor._run_maintenance(1000.0 + 86400 + 1)
                     next_day = cleanup.call_count
 
         self.assertEqual(within_day, 1)
         self.assertEqual(next_day, 2)
+
+    def test_check_advice_and_discover_once_do_not_cleanup_history(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory).resolve()
+            with patch.object(
+                MultiAccountMonitor,
+                "_create_account_monitor",
+                _fake_create_account_monitor,
+            ):
+                monitor = _build_monitor(root, ())
+                with patch.object(
+                    monitor._history_manager,
+                    "cleanup",
+                    return_value={"deleted": {}, "freed_bytes": 0},
+                ) as cleanup:
+                    monitor._check_advice(1000.0)
+                    monitor.discover_once(now=1000.0)
+                    monitor.discover_once(now=1010.0)
+                    with (
+                        patch.object(monitor, "_ensure_quota_sampling"),
+                        patch.object(monitor, "_poll_traffic"),
+                    ):
+                        monitor.run_once(now=1000.0)
+                monitor.close()
+
+        self.assertEqual(cleanup.call_count, 0)
+
+    def test_discover_once_skips_quota_sampler_and_background_index(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory).resolve()
+            codex_home = root / ".codex"
+            codex_home.mkdir()
+            with patch.object(
+                MultiAccountMonitor,
+                "_create_account_monitor",
+                _fake_create_account_monitor,
+            ):
+                monitor = _build_monitor(root, (codex_home,))
+                with (
+                    patch("a_token_monitor.multi_account.QuotaSampler") as sampler_cls,
+                    patch.object(monitor, "_poll_traffic") as poll_traffic,
+                    patch.object(monitor, "_check_advice") as check_advice,
+                    patch.object(monitor, "_maybe_cleanup_history") as cleanup_history,
+                ):
+                    monitor.discover_once(now=1000.0)
+                    monitor.discover_once(now=1010.0)
+                    account_monitor = monitor.account_monitors[0].monitor
+                    sampler = monitor._quota_sampler
+                    cycle_store = monitor._quota_cycle_store
+                    index_thread = monitor._index_thread
+                    main_loop = monitor.health.component_status("main-loop")
+                monitor.close()
+
+        sampler_cls.assert_not_called()
+        poll_traffic.assert_not_called()
+        check_advice.assert_not_called()
+        cleanup_history.assert_not_called()
+        self.assertIsNone(sampler)
+        self.assertIsNone(cycle_store)
+        self.assertIsNone(index_thread)
+        self.assertEqual(account_monitor.start_calls, [True])
+        self.assertEqual(account_monitor.run_once_calls, [1000.0, 1010.0])
+        self.assertEqual(main_loop, "ok")
+
+    def test_run_triggers_maintenance_cleanup_on_first_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory).resolve()
+            with patch.object(
+                MultiAccountMonitor,
+                "_create_account_monitor",
+                _fake_create_account_monitor,
+            ):
+                monitor = _build_monitor(
+                    root,
+                    (),
+                    config=MonitorConfig(auto_resume=False, scan_interval=0.01),
+                )
+
+                def stop_after_cleanup(_now: float) -> dict[str, object]:
+                    monitor.request_stop()
+                    return {"deleted": {"usage": 0}, "freed_bytes": 0}
+
+                with (
+                    patch.object(monitor, "_ensure_quota_sampling"),
+                    patch.object(monitor, "_poll_traffic"),
+                    patch.object(
+                        monitor._history_manager,
+                        "cleanup",
+                        side_effect=stop_after_cleanup,
+                    ) as cleanup,
+                ):
+                    exit_code = monitor.run()
+                    cleanup_status = monitor.health.component_status("history-cleanup")
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(cleanup.call_count, 1)
+        self.assertEqual(cleanup_status, "ok")
 
 
 if __name__ == "__main__":

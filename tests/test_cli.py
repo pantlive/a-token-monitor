@@ -31,19 +31,24 @@ from a_token_monitor.housekeeping import (
     HousekeepingMonitor,
 )
 from a_token_monitor.local_time import to_local
+from a_token_monitor.monitor import MonitorConfig
+from a_token_monitor.multi_account import MultiAccountMonitor
+from a_token_monitor.providers import home_keys
 from a_token_monitor.retention import (
     DEFAULT_SESSION_RETENTION_DAYS,
     DEFAULT_USAGE_RETENTION_DAYS,
+    RetentionSettings,
 )
 from a_token_monitor.scan_dirs import ScanDirsConfig, ScanDirsController
 from a_token_monitor.service import ServiceConfig
 from a_token_monitor.usage import (
     DEFAULT_SESSION_TURN_WARN,
+    UsageAggregator,
+    _UsageIndexStore,
 )
 from a_token_monitor.quota import QuotaSnapshot, QuotaWindow
 from a_token_monitor.registry import MultiSessionRegistry
 from a_token_monitor.traffic import TrafficAlert
-from a_token_monitor.usage import UsageAggregator
 
 
 def _sample_alert(observed_at: float | None = None) -> TrafficAlert:
@@ -1825,6 +1830,80 @@ class CliTests(unittest.TestCase):
                 rows = connection.execute("SELECT COUNT(*) FROM usage_delta").fetchone()[0]
 
         self.assertEqual(rows, 1)
+
+    def test_sessions_command_does_not_prune_history(self) -> None:
+        """普通 sessions 查询不能触发历史清理，即使保留期低于记录年龄。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory).resolve()
+            state = root / "state"
+            state.mkdir()
+            index_path = state / "usage-index.sqlite3"
+            store = _UsageIndexStore(index_path)
+            store.close()
+            old_ts = time.time() - 100 * 86_400
+            usage_payload = json.dumps(
+                {
+                    "input_tokens": 100,
+                    "cached_input_tokens": 0,
+                    "output_tokens": 0,
+                    "reasoning_output_tokens": 0,
+                    "total_tokens": 100,
+                }
+            )
+            with contextlib.closing(sqlite3.connect(index_path)) as connection, connection:
+                connection.execute(
+                    "INSERT INTO usage_file_state "
+                    "(path, inode, mtime_ns, file_size, next_offset, complete, state_json) "
+                    "VALUES (?, 1, 1, 1, 1, 1, '{}')",
+                    (str(root / "old.jsonl"),),
+                )
+                connection.execute(
+                    "INSERT INTO usage_delta "
+                    "(path, kind, timestamp, model, usage_json, billing_usage_json, project) "
+                    "VALUES (?, 'total', ?, 'gpt-5', ?, ?, 'proj')",
+                    (str(root / "old.jsonl"), old_ts, usage_payload, usage_payload),
+                )
+
+            # 模拟 daemon 配置了长保留期（无 settings.json Web 覆盖）并跑过维护。
+            daemon = MultiAccountMonitor(
+                accounts=(),
+                state_dir=state,
+                config=MonitorConfig(auto_resume=False, usage_retention_days=365.0),
+                homes={key: () for key in home_keys()},
+            )
+            try:
+                daemon._run_maintenance(time.time())
+            finally:
+                daemon.close()
+
+            def run_sessions_twice() -> int:
+                with (
+                    mock.patch.dict(os.environ, _missing_provider_env(root)),
+                    mock.patch("a_token_monitor.multi_account.QuotaSampler") as sampler_cls,
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    main(["--state-dir", str(state), "sessions"])
+                    main(["--state-dir", str(state), "sessions"])
+                sampler_cls.assert_not_called()
+                with contextlib.closing(sqlite3.connect(index_path)) as connection:
+                    return int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM usage_delta"
+                        ).fetchone()[0]
+                    )
+
+            rows_before_settings = run_sessions_twice()
+            RetentionSettings(overrides={"usage_days": 365.0}).save(
+                state / "settings.json"
+            )
+            rows_after_settings = run_sessions_twice()
+            quota_db_exists = (state / "quota-cycles.sqlite3").exists()
+
+        self.assertEqual(rows_before_settings, 1)
+        self.assertEqual(rows_after_settings, 1)
+        self.assertFalse(quota_db_exists)
 
     def test_quota_without_any_provider_prints_hint(self) -> None:
         """没有任何账号时 quota 给出可读提示而不是空输出。"""
