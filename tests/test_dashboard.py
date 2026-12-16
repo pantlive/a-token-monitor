@@ -7980,6 +7980,21 @@ class PromptSearchDashboardTests(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_settings_page_has_content_access_section(self) -> None:
+        """设置页有内容开关区块、侧栏锚点和 API 调用。"""
+
+        self.assertIn('id="content-settings"', _SETTINGS_HTML)
+        self.assertIn('href="#content-settings"', _SETTINGS_HTML)
+        self.assertIn('id="content-access-content"', _SETTINGS_HTML)
+        self.assertIn("/api/content-access", _SETTINGS_HTML)
+        self.assertIn("refreshContentAccess", _SETTINGS_HTML)
+        self.assertIn("mutateContentAccess", _SETTINGS_HTML)
+        self.assertNotIn('id="content-settings"', _DASHBOARD_HTML)
+
+    def test_prompt_search_empty_state_links_to_settings(self) -> None:
+        self.assertIn("/settings#content-settings", _DASHBOARD_HTML)
+        self.assertIn("可到设置页打开", _DASHBOARD_HTML)
+
 
 class BankedResetDashboardTests(unittest.TestCase):
     """重置卡 GET/POST 接口和 state 挂载的测试。"""

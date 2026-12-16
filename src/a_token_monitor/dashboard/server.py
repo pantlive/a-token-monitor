@@ -7,13 +7,14 @@ import sqlite3
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, RLock, Thread
 from typing import Mapping
 
 from ..alert_context import (
     AlertContextRoots,
     configured_alert_context_roots,
 )
+from ..content_access import ContentAccessController
 from ..discovery import default_session_root
 from ..prompts import PromptIndexer
 
@@ -180,18 +181,23 @@ class DashboardServer:
         self._accounts = _AccountSet(self.registries, self.account_metadata)
         # 中文注释：内容开关关闭时不建索引，也不接管调用方传入的索引器。
         # 没有状态目录时同样不自动建库，避免测试里的短命服务去扫本机会话。
+        # Web 配置优先于 --alert-context-content；非本机监听时控制器会强制关闭。
+        self._indexer_lock = RLock()
         self.prompt_indexer: PromptIndexer | None = None
-        if self.config.alert_context_content:
+        self.content_access: ContentAccessController | None = None
+        if self.state_dir is not None:
+            self.content_access = ContentAccessController(
+                self.state_dir,
+                cli_enabled=self.config.alert_context_content,
+                writable=dashboard_writable(self.config.host),
+                on_change=self._apply_content_access,
+                logger=self.logger,
+            )
+        if self.content_enabled():
             if prompt_indexer is not None:
                 self.prompt_indexer = prompt_indexer
-            elif self.state_dir is not None:
-                try:
-                    self.prompt_indexer = PromptIndexer(
-                        self.state_dir / "prompts.sqlite3",
-                        self._prompt_roots,
-                    )
-                except (OSError, sqlite3.DatabaseError):
-                    self.logger.warning("提问索引不可用，已降级", exc_info=True)
+            else:
+                self.prompt_indexer = self._new_prompt_indexer()
         self._server: _DashboardHTTPServer | None = None
         self._thread: Thread | None = None
         self._update_thread: Thread | None = None
@@ -250,10 +256,14 @@ class DashboardServer:
                 else None
             ),
             writes_enabled=dashboard_writable(self.config.host),
-            prompt_indexer=self.prompt_indexer,
+            prompt_indexer=self.current_prompt_indexer(),
+            content_access=self.content_access,
+            content_enabled_fn=self.content_enabled,
+            prompt_indexer_fn=self.current_prompt_indexer,
         )
-        if self.prompt_indexer is not None:
-            self.prompt_indexer.ensure()
+        indexer = self.current_prompt_indexer()
+        if indexer is not None:
+            indexer.ensure()
         server = _DashboardHTTPServer(
             (self.config.host, self.config.port),
             handler,
@@ -323,9 +333,56 @@ class DashboardServer:
             server.server_close()
             if thread is not None:
                 thread.join(timeout=2)
-        if self.prompt_indexer is not None:
-            self.prompt_indexer.close()
+        with self._indexer_lock:
+            indexer = self.prompt_indexer
+            self.prompt_indexer = None
+        if indexer is not None:
+            indexer.close()
         self.usage_aggregator.close()
+
+    def content_enabled(self) -> bool:
+        """当前请求是否应返回提问原文和告警内容摘要。"""
+
+        if self.content_access is not None:
+            return self.content_access.effective()[0]
+        return self.config.alert_context_content
+
+    def current_prompt_indexer(self) -> PromptIndexer | None:
+        """返回此刻正在用的提问索引器；关闭开关后为 None。"""
+
+        with self._indexer_lock:
+            return self.prompt_indexer
+
+    def _new_prompt_indexer(self) -> PromptIndexer | None:
+        if self.state_dir is None:
+            return None
+        try:
+            return PromptIndexer(
+                self.state_dir / "prompts.sqlite3",
+                self._prompt_roots,
+            )
+        except (OSError, sqlite3.DatabaseError):
+            self.logger.warning("提问索引不可用，已降级", exc_info=True)
+            return None
+
+    def _apply_content_access(self, enabled: bool) -> None:
+        """按 Web 开关热启停提问索引；close() 之后的实例不能再复用。"""
+
+        closing: PromptIndexer | None = None
+        starting: PromptIndexer | None = None
+        with self._indexer_lock:
+            if enabled:
+                if self.prompt_indexer is None:
+                    self.prompt_indexer = self._new_prompt_indexer()
+                starting = self.prompt_indexer
+            else:
+                closing = self.prompt_indexer
+                self.prompt_indexer = None
+        # 中文注释：close() 最多等后台线程 2 秒，放到锁外，避免检索请求卡住。
+        if closing is not None:
+            closing.close()
+        if starting is not None and self._server is not None:
+            starting.ensure()
 
     def _prompt_roots(self) -> AlertContextRoots:
         """按当前账号目录生成提问索引的扫描根。热更新后下一轮才会读到新目录。"""

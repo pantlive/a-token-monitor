@@ -3646,7 +3646,7 @@
       const disabled = payload && payload.reason === 'content_disabled';
       const title = disabled ? '内容开关未打开' : '提问索引还不可用';
       const hint = disabled
-        ? '提问原文只在本机、并且打开内容开关后才会显示，展示前已脱敏。'
+        ? '提问原文只在本机、并且打开内容开关后才会显示，展示前已脱敏。<a href="/settings#content-settings">可到设置页打开</a>'
         : '请确认本机状态目录可用。';
       container.innerHTML = `<div class="empty-state"><span class="empty-title">${title}</span><span class="empty-hint">${hint}</span></div>`;
       if (countLabel) countLabel.textContent = title;

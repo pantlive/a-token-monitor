@@ -1425,7 +1425,7 @@ EN.update({
     "请填写时区，例如 Asia/Tokyo 或 UTC+9；想跟随系统请点「跟随系统」。": "Enter a time zone such as Asia/Tokyo or UTC+9; use Follow the system to go back to the time zone of this machine.",
     "当前生效：": "In effect: ",
     "。留空或点「跟随系统」表示使用机器本身的时区。": ". Leave it empty or use Follow the system to use the time zone of this machine.",
-    "Dashboard 的在线设置项。当前包含扫描目录、历史数据、密钥脱敏、订阅月费、时区、外观主题、字体大小和关于信息；之后的设置项会以平级子块追加到本页。": "Online settings for the dashboard. Currently scan directories, history data, secret redaction, subscription price, time zone, appearance themes, font size and project information; later settings will be appended here as sibling blocks.",
+    "Dashboard 的在线设置项。当前包含扫描目录、历史数据、内容开关、密钥脱敏、订阅月费、时区、外观主题、字体大小和关于信息；之后的设置项会以平级子块追加到本页。": "Online settings for the dashboard. Currently scan directories, history data, the content switch, secret redaction, subscription price, time zone, appearance themes, font size and project information; later settings will be appended here as sibling blocks.",
     "出差时手动指定时区，首页时间、「今日」用量和按天热力图都按当地日历切分。留空表示跟随系统时区。日志里的时间始终按机器本身的时区解析，不受这里影响。": "Set the time zone manually while travelling; the dashboard times, the usage of today and the daily heatmap all follow the local calendar. Leave it empty to follow the time zone of the system. Times inside logs are always read in the time zone of the machine and are not affected by this setting.",
     "这个固定偏移没有对应的 IANA 时区名，网页上的时间会按浏览器所在时区显示；按天用量与「今天」仍按上面的偏移计算。改用地区名（如 Asia/Kolkata）可以让网页时间也对齐。": "This fixed offset has no matching IANA time zone name, so the times on the page follow the time zone of the browser; the daily usage and today still use the offset above. Use a region name (such as Asia/Kolkata) to align the times on the page as well.",
 })
@@ -1470,4 +1470,21 @@ EN.update({
     "已忽略 ${ignored.length} 条": "${ignored.length} ignored",
     "${shown} 条 · 未读 ${unread.length}": "${shown} items · ${unread.length} unread",
     "${shown} 条 · 全部已处理": "${shown} items · All handled",
+})
+
+EN.update({
+    # 中文注释：设置页内容开关——提问检索与告警内容摘要，Web 配置优先于命令行。
+    "内容开关": "Content switch",
+    "打开后显示脱敏后的提问和告警原文，关闭后立即停止索引。Web 配置优先于命令行；非本机监听时只读且不生效。": "When on, prompt search and alert details show redacted text; turning it off stops indexing at once. Web config overrides the CLI flag; off-loopback it is read-only and has no effect.",
+    "正在读取内容开关…": "Loading the content switch…",
+    "该运行模式不支持在线管理内容开关": "The content switch cannot be managed online in this run mode",
+    "已打开": "On",
+    "已关闭": "Off",
+    "Dashboard 开放到了非本机地址，内容开关只读，也不会生效；请在本机修改。": "The Dashboard is exposed beyond this machine, so the content switch is read-only and has no effect; change it on this machine.",
+    "Dashboard 开放到了非本机地址，内容开关只读；请在本机用命令行修改": "The Dashboard is exposed beyond this machine, so the content switch is read-only; change it locally from the command line",
+    "在 Dashboard 显示脱敏后的提问检索和告警内容摘要": "Show redacted prompt search and alert excerpts on the Dashboard",
+    "命令行一次性命令（prompts、alerts context）仍只看启动参数，不受此开关影响。": "One-shot CLI commands (prompts, alerts context) still follow the startup flag and ignore this switch.",
+    "读取内容开关失败": "Failed to load the content switch",
+    "确认恢复命令行的内容开关？Web 配置将被清除。": "Restore the command-line content switch? The web setting will be cleared.",
+    "可到设置页打开": "Turn it on in Settings",
 })
