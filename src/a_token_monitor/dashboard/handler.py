@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any, Callable, ClassVar, Mapping
 from urllib.parse import parse_qs, urlsplit
 
@@ -111,7 +111,11 @@ _BODY_DRAIN_LIMIT = 8 * 1024 * 1024
 # 中文注释：/api/state 慢速部分（账号、额度、会话汇总等）的缓存秒数。取两倍多的
 # 5 秒轮询间隔，单页轮询时每 12 秒才重建一次；速度、流量、健康、告警数、时区、
 # 更新状态不进缓存，每次请求都重新生成。写接口、``fresh=1`` 和目录热更新会让它失效。
+# TTL 过期时先返回旧数据并在后台重建，避免额度网络超时拖垮前端 15 秒轮询。
+# 没有缓存、revision 变化、写接口脏标记、``force`` / ``bypass_cache`` 仍同步重建。
 _STATE_CACHE_TTL_SECONDS = 12
+# 中文注释：后台重建失败后，短暂推迟下一次 TTL 刷新，避免错误循环打满额度接口。
+_STATE_REFRESH_BACKOFF_SECONDS = 5
 
 # 中文注释：Dashboard 功能页共用同一份 HTML，由前端按路径只显示对应区块。
 # 带别名的路径兼容旧书签（#alert-history、/accounts）和截图脚本用过的名字。
@@ -177,7 +181,9 @@ class _DashboardContext:
     usage_index: Path | None = None
     writes_enabled: bool = False
     state_cache_lock: Lock = field(default_factory=Lock, repr=False)
+    state_build_lock: Lock = field(default_factory=Lock, repr=False)
     state_cache: dict[str, Any] = field(default_factory=dict, repr=False)
+    state_refresh_thread: Thread | None = field(default=None, repr=False)
     packages_lock: Lock = field(default_factory=Lock, repr=False)
     packages_cache: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -246,10 +252,14 @@ class _DashboardContext:
             }
 
     def invalidate_state_cache(self) -> None:
-        """让下一次 ``state_payload`` 重新构建；不清额度网络缓存。"""
+        """让下一次 ``state_payload`` 同步重新构建；不清额度网络缓存。"""
 
         with self.state_cache_lock:
             self.state_cache["expires"] = 0
+            self.state_cache["dirty"] = True
+            self.state_cache["generation"] = (
+                int(self.state_cache.get("generation") or 0) + 1
+            )
 
     def state_payload(
         self, *, force: bool = False, bypass_cache: bool = False
@@ -258,48 +268,131 @@ class _DashboardContext:
 
         状态分两部分：
         - 慢速部分（账号、额度、会话及其建议/归档、磁盘与用量索引摘要、重置卡）
-          构建开销大，缓存 ``_STATE_CACHE_TTL_SECONDS`` 秒，同时合并并发请求；
+          构建开销大，缓存 ``_STATE_CACHE_TTL_SECONDS`` 秒；同一时刻只允许一个
+          重建（``state_build_lock``），并发请求合并到这一次；
         - 实时部分（速度、流量、健康、告警统计、更新状态、时区、``updated_at``）
           每次请求都基于缓存的慢速部分重新生成。
 
         返回的是新 dict（顶层和每个账号都浅拷贝过），调用方修改它不会影响缓存。
         ``bypass_cache`` 只跳过缓存、不清额度缓存，构建结果照常写回。
 
-        目录热更新立即使缓存失效；用户手动刷新时还要清掉各 provider 的额度
-        网络缓存，否则会继续返回旧额度。清理、重建和速度采样都在同一把锁内
-        完成，避免并发请求交错清缓存或重复推进 ``SpeedTracker``。
+        目录热更新、写接口会打脏标记，下一次请求同步重建。TTL 过期且已有缓存时
+        先返回旧数据，再在后台线程重建，避免额度网络超时阻塞轮询。``force`` /
+        ``fresh=1`` 仍同步等待最新结果。拷贝 payload 和速度采样持有
+        ``state_cache_lock``，网络请求期间不持有这把锁。
         """
 
         registries, metadata, homes, revision = self.accounts.configuration()
         with self.state_cache_lock:
-            moment = time.monotonic()
-            if (
+            need_sync = (
                 force
                 or bypass_cache
+                or self.state_cache.get("payload") is None
                 or self.state_cache.get("revision") != revision
-                or moment >= self.state_cache.get("expires", 0)
-            ):
-                self._rebuild_state_base(
-                    registries, metadata, homes, revision, force=force
-                )
-            base: dict[str, Any] = self.state_cache["payload"]
-            state = dict(base)
-            accounts = base.get("accounts")
-            if isinstance(accounts, list):
-                # 中文注释：速度会写进账号 dict，必须拷贝，不能污染缓存。
-                state["accounts"] = [
-                    dict(item) if isinstance(item, dict) else item
-                    for item in accounts
-                ]
-            self._attach_live_state(state)
-            apply_live_speed(
-                state,
-                speed=self.speed,
-                homes=homes,
-                recent_files=self.recent_files,
-                accounts_by_home=self.state_cache.get("speed_keys"),
+                or bool(self.state_cache.get("dirty"))
             )
-            return state
+            ttl_expired = (
+                not need_sync
+                and time.monotonic() >= float(self.state_cache.get("expires") or 0)
+            )
+        if need_sync:
+            self._rebuild_state_base(
+                registries,
+                metadata,
+                homes,
+                revision,
+                force=force,
+                bypass_cache=bypass_cache,
+            )
+        elif ttl_expired:
+            self._spawn_state_refresh(registries, metadata, homes, revision)
+        with self.state_cache_lock:
+            return self._snapshot_from_cache(homes)
+
+    def _snapshot_from_cache(self, homes: Any) -> dict[str, Any]:
+        """基于缓存的慢速部分生成完整快照；调用方必须持有 ``state_cache_lock``。"""
+
+        base: dict[str, Any] = self.state_cache["payload"]
+        state = dict(base)
+        accounts = base.get("accounts")
+        if isinstance(accounts, list):
+            # 中文注释：速度会写进账号 dict，必须拷贝，不能污染缓存。
+            state["accounts"] = [
+                dict(item) if isinstance(item, dict) else item for item in accounts
+            ]
+        self._attach_live_state(state)
+        apply_live_speed(
+            state,
+            speed=self.speed,
+            homes=homes,
+            recent_files=self.recent_files,
+            accounts_by_home=self.state_cache.get("speed_keys"),
+        )
+        return state
+
+    def _cache_is_fresh(self, revision: Any) -> bool:
+        """慢速缓存是否仍可直接使用；调用方必须持有 ``state_cache_lock``。"""
+
+        return (
+            self.state_cache.get("payload") is not None
+            and self.state_cache.get("revision") == revision
+            and not self.state_cache.get("dirty")
+            and time.monotonic() < float(self.state_cache.get("expires") or 0)
+        )
+
+    def _spawn_state_refresh(
+        self,
+        registries: Any,
+        metadata: Any,
+        homes: Any,
+        revision: Any,
+    ) -> Thread | None:
+        """TTL 过期后启动单个后台重建；已有重建在跑时直接返回该线程。"""
+
+        with self.state_cache_lock:
+            existing = self.state_refresh_thread
+            if self.state_cache.get("refreshing") or (
+                existing is not None and existing.is_alive()
+            ):
+                return existing
+            thread = Thread(
+                target=self._refresh_state_base_in_background,
+                args=(registries, metadata, homes, revision),
+                name="a-token-monitor-state-refresh",
+                daemon=True,
+            )
+            self.state_refresh_thread = thread
+            self.state_cache["refreshing"] = True
+        thread.start()
+        return thread
+
+    def _refresh_state_base_in_background(
+        self,
+        registries: Any,
+        metadata: Any,
+        homes: Any,
+        revision: Any,
+    ) -> None:
+        """后台重建慢速状态；失败时保留旧缓存并短暂退避。"""
+
+        try:
+            self._rebuild_state_base(
+                registries,
+                metadata,
+                homes,
+                revision,
+                force=False,
+                bypass_cache=False,
+            )
+        except Exception:  # noqa: BLE001 - 后台失败不能打断轮询，保留旧快照
+            self.logger.exception("Dashboard 后台重建状态失败")
+            with self.state_cache_lock:
+                self.state_cache["expires"] = (
+                    time.monotonic() + _STATE_REFRESH_BACKOFF_SECONDS
+                )
+        finally:
+            with self.state_cache_lock:
+                self.state_cache["refreshing"] = False
 
     def _rebuild_state_base(
         self,
@@ -309,36 +402,53 @@ class _DashboardContext:
         revision: Any,
         *,
         force: bool,
+        bypass_cache: bool = False,
     ) -> None:
-        """重建状态的慢速部分并写入缓存；调用方必须持有 ``state_cache_lock``。"""
+        """重建状态的慢速部分并写入缓存。
 
-        if force:
-            clear_quota_caches()
-        state = build_multi_dashboard_state(
-            registries,
-            account_metadata=metadata,
-            homes=homes,
-            budget_usd=self.budget_usd,
-            health=self.health,
-            recent_files=self.recent_files,
-            quota_baselines=self.quota_baselines,
-            sample_speed=False,
-        )
-        # 中文注释：补采速度要用的归组键单独缓存，不能留在会发给前端的 payload 里。
-        speed_keys = state.pop(SPEED_KEYS_FIELD, None)
-        _attach_session_advice(state, self.usage_aggregator, self.thresholds_in_use)
-        _attach_session_archive(state, self.housekeeping)
-        state["housekeeping"] = _housekeeping_summary(self.housekeeping)
-        state["usage_index"] = _usage_index_summary(self.usage_aggregator)
-        self._attach_banked_resets(state)
-        # 中文注释：TTL 从构建完成后计算，慢查询也不会使排队请求重复扫描。
-        # payload 与请求无关（含 banked_resets_writable），各语言在发送时再本地化。
-        self.state_cache.update(
-            revision=revision,
-            expires=time.monotonic() + _STATE_CACHE_TTL_SECONDS,
-            payload=state,
-            speed_keys=speed_keys if isinstance(speed_keys, dict) else {},
-        )
+        同一时刻只允许一个重建。网络请求期间不持有 ``state_cache_lock``；
+        算完后再在锁内替换 payload。调用方不必持有任何锁。
+        """
+
+        with self.state_build_lock:
+            with self.state_cache_lock:
+                generation = int(self.state_cache.get("generation") or 0)
+                if (
+                    not force
+                    and not bypass_cache
+                    and self._cache_is_fresh(revision)
+                ):
+                    return
+            if force:
+                clear_quota_caches()
+            state = build_multi_dashboard_state(
+                registries,
+                account_metadata=metadata,
+                homes=homes,
+                budget_usd=self.budget_usd,
+                health=self.health,
+                recent_files=self.recent_files,
+                quota_baselines=self.quota_baselines,
+                sample_speed=False,
+            )
+            # 中文注释：补采速度要用的归组键单独缓存，不能留在会发给前端的 payload 里。
+            speed_keys = state.pop(SPEED_KEYS_FIELD, None)
+            _attach_session_advice(state, self.usage_aggregator, self.thresholds_in_use)
+            _attach_session_archive(state, self.housekeeping)
+            state["housekeeping"] = _housekeeping_summary(self.housekeeping)
+            state["usage_index"] = _usage_index_summary(self.usage_aggregator)
+            self._attach_banked_resets(state)
+            # 中文注释：TTL 从构建完成后计算。重建期间若有写接口打脏标记，
+            # 保留 dirty，让下一次请求再同步重建，避免用过期快照清掉脏标记。
+            with self.state_cache_lock:
+                current_generation = int(self.state_cache.get("generation") or 0)
+                self.state_cache.update(
+                    revision=revision,
+                    expires=time.monotonic() + _STATE_CACHE_TTL_SECONDS,
+                    payload=state,
+                    speed_keys=speed_keys if isinstance(speed_keys, dict) else {},
+                    dirty=current_generation != generation,
+                )
 
     def _attach_live_state(self, state: dict[str, Any]) -> None:
         """填入每次请求都要最新的字段（速度另由 ``apply_live_speed`` 采样）。"""
