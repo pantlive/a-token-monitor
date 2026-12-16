@@ -388,6 +388,8 @@
   const USAGE_MODEL_PREVIEW = 3;
   const expandedUsageModelLists = new Set();
   let latestState = null;
+  const STATE_POLL_TIMEOUT_MS = 15000;
+  const STATE_REFRESH_TIMEOUT_MS = 45000;
   let latestUsageState = null;
   let latestHealthState = null;
   let usagePollTimer = 0;
@@ -3067,7 +3069,7 @@
     });
     container.querySelectorAll('[data-account-refresh]').forEach((button) => {
       button.addEventListener('click', () => {
-        loadState('/api/state?refresh=1', button);
+        loadState('/api/state?refresh=1', button, { timeoutMs: STATE_REFRESH_TIMEOUT_MS });
       });
     });
     container.querySelectorAll('[data-banked-reset-open]').forEach((button) => {
@@ -3476,6 +3478,7 @@
   };
 
   let refreshInFlight = false;
+  let stateLoadFailures = 0;
   // 中文注释：状态渲染与请求分离，全局刷新和账号卡片的强制刷新复用同一套更新逻辑。
   const applyState = (state) => {
     latestState = state;
@@ -3523,12 +3526,16 @@
     if (alertHistoryState && currentPageId() === 'alert-history') refreshAlertHistory();
     document.getElementById('error').style.display = 'none';
   };
-  const loadState = async (url, button) => {
+  const loadState = async (url, button, options = {}) => {
     // 中文注释：慢请求期间不叠加轮询，避免旧响应覆盖新状态。
     if (refreshInFlight) return;
     refreshInFlight = true;
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : STATE_POLL_TIMEOUT_MS;
+    const isPoll = Boolean(options.poll);
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 15000);
+    const timeout = window.setTimeout(() => {
+      controller.abort(new DOMException('TimeoutError', 'TimeoutError'));
+    }, timeoutMs);
     if (button) {
       button.disabled = true;
       button.classList.add('is-spinning');
@@ -3538,13 +3545,25 @@
       const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       applyState(await response.json());
+      stateLoadFailures = 0;
     } catch (error) {
-      const box = document.getElementById('error');
-      box.textContent = `读取监控状态失败：${error.message}`;
-      box.style.display = 'block';
-      document.getElementById('service-state').textContent = '监控服务连接异常';
-      document.getElementById('service-sync').textContent = '同步失败';
-      document.querySelectorAll('.status-dot').forEach((dot) => dot.classList.add('error'));
+      stateLoadFailures += 1;
+      const timedOut = Boolean(
+        error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+      );
+      const seconds = Math.round(timeoutMs / 1000);
+      const message = timedOut
+        ? `请求超时（${seconds} 秒），将自动重试`
+        : `读取监控状态失败：${error && error.message ? error.message : error}`;
+      // 中文注释：轮询偶发一次失败时保留上次画面；连续失败或手动刷新才弹出错误。
+      if (!isPoll || stateLoadFailures >= 2) {
+        const box = document.getElementById('error');
+        box.textContent = message;
+        box.style.display = 'block';
+        document.getElementById('service-state').textContent = '监控服务连接异常';
+        document.getElementById('service-sync').textContent = '同步失败';
+        document.querySelectorAll('.status-dot').forEach((dot) => dot.classList.add('error'));
+      }
     } finally {
       window.clearTimeout(timeout);
       refreshInFlight = false;
@@ -3555,10 +3574,10 @@
       }
     }
   };
-  const refresh = () => loadState('/api/state', document.getElementById('refresh-button'));
+  const refresh = () => loadState('/api/state', document.getElementById('refresh-button'), { poll: true });
   // 中文注释：手动刷新，以及等异步任务结束后的刷新，要跳过服务端状态缓存：
   // 任务进行中的轮询可能刚缓存了旧状态。fresh=1 不清额度网络缓存。
-  const refreshFresh = () => loadState('/api/state?fresh=1', document.getElementById('refresh-button'));
+  const refreshFresh = () => loadState('/api/state?fresh=1', document.getElementById('refresh-button'), { timeoutMs: STATE_REFRESH_TIMEOUT_MS });
   document.getElementById('refresh-button')?.addEventListener('click', refreshFresh);
   updateElement('update-indicator')?.addEventListener('click', toggleUpdatePanel);
   updateElement('update-copy')?.addEventListener('click', copyUpdateCommand);

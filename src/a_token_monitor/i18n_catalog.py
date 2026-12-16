@@ -367,6 +367,7 @@ EN: dict[str, str] = {
     '读取习惯分析失败：': 'Failed to load insights: ',
     '读取告警历史失败：': 'Failed to load alert history: ',
     '读取监控状态失败：': 'Failed to load monitor status: ',
+    '请求超时（${seconds} 秒），将自动重试': 'Request timed out (${seconds} seconds), will retry automatically',
     '项目 / 工作目录': 'Project / working directory',
     'API 等价金额': 'API-equivalent cost',
     'Profile：': 'Profile: ',

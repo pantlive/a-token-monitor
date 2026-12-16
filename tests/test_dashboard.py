@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from threading import Event, Thread
 import zlib
 from pathlib import Path
 from unittest import mock
@@ -52,6 +53,8 @@ from a_token_monitor.dashboard.handler import (
     DashboardRequestHandler,
     _auto_banked_resets,
     _DashboardContext,
+    _STATE_CACHE_TTL_SECONDS,
+    _STATE_REFRESH_BACKOFF_SECONDS,
 )
 from a_token_monitor.dashboard import state as dashboard_state
 from a_token_monitor.dashboard.state import SPEED_KEYS_FIELD, _RecentFileCache
@@ -73,7 +76,7 @@ from a_token_monitor.provider_quota_baseline import (
     ProviderQuotaBaselineStore,
 )
 from _provider_patch import patch_provider
-from a_token_monitor.registry import MultiSessionRegistry
+from a_token_monitor.registry import MultiSessionRegistry, RegistryError
 from a_token_monitor.scan_dirs import ScanDirsController
 from a_token_monitor.traffic import TrafficAlert
 from a_token_monitor.usage import UsageAggregator
@@ -6580,6 +6583,10 @@ class HealthEndpointTests(unittest.TestCase):
                 self.assertEqual(build.call_count, 1)
                 now[0] += 2.1
                 status, _ = self._get(base_url, "/api/state")
+                thread = server._server.RequestHandlerClass.context.state_refresh_thread
+                self.assertIsNotNone(thread)
+                assert thread is not None
+                thread.join(timeout=2)
                 self.assertEqual(build.call_count, 2)
         finally:
             server.close()
@@ -6637,7 +6644,8 @@ class HealthEndpointTests(unittest.TestCase):
 
         accounts = mock.Mock()
         accounts.configuration.return_value = ({}, {}, {}, 0)
-        return _DashboardContext(accounts=accounts, logger=mock.Mock(), **kwargs)
+        logger = kwargs.pop("logger", mock.Mock())
+        return _DashboardContext(accounts=accounts, logger=logger, **kwargs)
 
     @staticmethod
     def _built_state(*args, **kwargs) -> dict:
@@ -6751,7 +6759,7 @@ class HealthEndpointTests(unittest.TestCase):
         self.assertNotIn("speed", context.state_cache["payload"]["accounts"][0])
 
     def test_state_payload_force_and_ttl_rebuild(self) -> None:
-        """超过 TTL 重新构建；force 绕过缓存并清额度网络缓存。"""
+        """超过 TTL 立即返回旧数据并后台重建；force 绕过缓存并清额度网络缓存。"""
 
         context = self._split_cache_context(speed=None)
         now = [1000.0]
@@ -6767,11 +6775,15 @@ class HealthEndpointTests(unittest.TestCase):
         ):
             clock.monotonic.side_effect = lambda: now[0]
             context.state_payload()
-            now[0] += 11.9
+            now[0] += _STATE_CACHE_TTL_SECONDS - 0.1
             payload = context.state_payload()
             self.assertEqual(build.call_count, 1)
             now[0] += 0.2
             context.state_payload()
+            thread = context.state_refresh_thread
+            self.assertIsNotNone(thread)
+            assert thread is not None
+            thread.join(timeout=2)
             self.assertEqual(build.call_count, 2)
             self.assertEqual(clear.call_count, 0)
             context.state_payload(force=True)
@@ -6782,6 +6794,146 @@ class HealthEndpointTests(unittest.TestCase):
         self.assertEqual(payload["speed"]["accounts"], {})
         self.assertIn("traffic", payload)
         self.assertIn("timezone", payload)
+
+    def test_ttl_refresh_does_not_block_other_readers(self) -> None:
+        """TTL 过期后后台重建期间，其它轮询立刻返回旧数据，且只启动一个线程。"""
+
+        started = Event()
+        release = Event()
+        calls = {"n": 0}
+
+        def fake_build(*args: object, **kwargs: object) -> dict:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"sessions": ["cached"]}
+            started.set()
+            if not release.wait(timeout=2):
+                raise AssertionError("background rebuild was not released")
+            return {"sessions": ["fresh"]}
+
+        context = self._split_cache_context(speed=None)
+        now = [1000.0]
+        try:
+            with (
+                mock.patch(
+                    "a_token_monitor.dashboard.handler.time", wraps=time
+                ) as clock,
+                mock.patch(
+                    "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                    side_effect=fake_build,
+                ) as build,
+            ):
+                clock.monotonic.side_effect = lambda: now[0]
+                first = context.state_payload()
+                self.assertEqual(first["sessions"], ["cached"])
+                self.assertEqual(build.call_count, 1)
+                now[0] += _STATE_CACHE_TTL_SECONDS
+                stale = context.state_payload()
+                self.assertEqual(stale["sessions"], ["cached"])
+                self.assertTrue(started.wait(timeout=2))
+                first_thread = context.state_refresh_thread
+                self.assertIsNotNone(first_thread)
+                started_at = time.perf_counter()
+                concurrent = context.state_payload()
+                self.assertLess(time.perf_counter() - started_at, 0.5)
+                self.assertEqual(concurrent["sessions"], ["cached"])
+                self.assertIs(context.state_refresh_thread, first_thread)
+                self.assertEqual(build.call_count, 2)
+                release.set()
+                assert first_thread is not None
+                first_thread.join(timeout=2)
+                self.assertFalse(first_thread.is_alive())
+                self.assertEqual(build.call_count, 2)
+                refreshed = context.state_payload()
+                self.assertEqual(refreshed["sessions"], ["fresh"])
+                self.assertEqual(build.call_count, 2)
+        finally:
+            release.set()
+
+    def test_background_refresh_exception_keeps_old_cache(self) -> None:
+        """后台重建抛错时仍返回旧数据，并记下日志、短暂退避。"""
+
+        logger = mock.Mock()
+        context = self._split_cache_context(speed=None, logger=logger)
+        now = [1000.0]
+        calls = {"n": 0}
+
+        def fake_build(*args: object, **kwargs: object) -> dict:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"sessions": ["old"]}
+            raise RegistryError("模拟后台重建失败")
+
+        with (
+            mock.patch("a_token_monitor.dashboard.handler.time", wraps=time) as clock,
+            mock.patch(
+                "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                side_effect=fake_build,
+            ),
+        ):
+            clock.monotonic.side_effect = lambda: now[0]
+            context.state_payload()
+            now[0] += _STATE_CACHE_TTL_SECONDS
+            stale = context.state_payload()
+            thread = context.state_refresh_thread
+            self.assertIsNotNone(thread)
+            assert thread is not None
+            thread.join(timeout=2)
+            self.assertEqual(stale["sessions"], ["old"])
+            logger.exception.assert_called_with("Dashboard 后台重建状态失败")
+            self.assertEqual(context.state_cache["payload"]["sessions"], ["old"])
+            self.assertEqual(
+                context.state_cache["expires"],
+                now[0] + _STATE_REFRESH_BACKOFF_SECONDS,
+            )
+            again = context.state_payload()
+            self.assertEqual(again["sessions"], ["old"])
+            self.assertEqual(calls["n"], 2)
+
+    def test_invalidate_state_cache_rebuilds_synchronously(self) -> None:
+        """写接口打脏标记后，下一次请求同步等待重建，而不是后台刷新。"""
+
+        started = Event()
+        release = Event()
+        calls = {"n": 0}
+
+        def fake_build(*args: object, **kwargs: object) -> dict:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"sessions": ["a"]}
+            started.set()
+            if not release.wait(timeout=2):
+                raise AssertionError("sync rebuild was not released")
+            return {"sessions": ["b"]}
+
+        context = self._split_cache_context(speed=None)
+        try:
+            with mock.patch(
+                "a_token_monitor.dashboard.handler.build_multi_dashboard_state",
+                side_effect=fake_build,
+            ):
+                first = context.state_payload()
+                self.assertEqual(first["sessions"], ["a"])
+                context.invalidate_state_cache()
+                self.assertTrue(context.state_cache.get("dirty"))
+                result: list[dict] = []
+                worker = Thread(
+                    target=lambda: result.append(context.state_payload()),
+                    daemon=True,
+                )
+                worker.start()
+                self.assertTrue(started.wait(timeout=2))
+                time.sleep(0.05)
+                self.assertTrue(worker.is_alive())
+                self.assertIsNone(context.state_refresh_thread)
+                release.set()
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(calls["n"], 2)
+                self.assertEqual(result[0]["sessions"], ["b"])
+                self.assertFalse(context.state_cache.get("dirty"))
+        finally:
+            release.set()
 
     def test_every_post_route_invalidates_state_cache(self) -> None:
         """任意写接口完成后，下一次 /api/state 都会重新构建。"""
@@ -6823,6 +6975,9 @@ class HealthEndpointTests(unittest.TestCase):
         self.assertIn("loadState('/api/state?fresh=1'", _DASHBOARD_HTML)
         self.assertIn("addEventListener('click', refreshFresh)", _DASHBOARD_HTML)
         self.assertIn("window.setInterval(refresh, 5000)", _DASHBOARD_HTML)
+        self.assertIn("timeoutMs: STATE_REFRESH_TIMEOUT_MS", _DASHBOARD_HTML)
+        self.assertIn("{ poll: true }", _DASHBOARD_HTML)
+        self.assertIn("TimeoutError", _DASHBOARD_HTML)
 
     def test_provider_failure_recorded_and_state_still_200(self) -> None:
         """provider 读取抛错时记为 failed，且 /api/state 本身仍返回 200。"""
