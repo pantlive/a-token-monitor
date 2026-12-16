@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Lock
-from typing import Any, ClassVar, Mapping
+from typing import Any, Callable, ClassVar, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from .. import __version__
@@ -29,6 +29,7 @@ from ..housekeeping import (
 from ..health import HealthTracker, sanitize_error
 from ..packages import clean_release_entries, scan_release_leftovers
 from ..providers import ProviderHomes, clear_quota_caches, home_keys
+from ..content_access import ContentAccessController, ContentAccessError
 from ..redact.control import RedactControlError, RedactController
 from ..registry import RegistryError
 from ..provider_quota_baseline import ProviderQuotaBaselineStore
@@ -147,6 +148,9 @@ class _DashboardContext:
     prompt_indexer: PromptIndexer | None = None
     budget_usd: float | None = None
     alert_context_content: bool = False
+    content_access: ContentAccessController | None = None
+    content_enabled_fn: Callable[[], bool] | None = None
+    prompt_indexer_fn: Callable[[], PromptIndexer | None] | None = None
     traffic_monitor: TrafficMonitor | None = None
     alert_store: TrafficAlertStore | None = None
     housekeeping: HousekeepingMonitor | None = None
@@ -176,6 +180,20 @@ class _DashboardContext:
     state_cache: dict[str, Any] = field(default_factory=dict, repr=False)
     packages_lock: Lock = field(default_factory=Lock, repr=False)
     packages_cache: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def content_enabled(self) -> bool:
+        """本次请求是否应返回提问原文和告警内容摘要。"""
+
+        if self.content_enabled_fn is not None:
+            return bool(self.content_enabled_fn())
+        return self.alert_context_content
+
+    def current_prompt_indexer(self) -> PromptIndexer | None:
+        """本次请求使用的提问索引器；开关关闭时为 None。"""
+
+        if self.prompt_indexer_fn is not None:
+            return self.prompt_indexer_fn()
+        return self.prompt_indexer
 
     def package_report(self, *, refresh: bool = False) -> dict[str, Any]:
         """版本/安装残留报告；扫描走 10 秒缓存，避免连点刷新反复遍历磁盘。"""
@@ -519,6 +537,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/update": "_get_update",
         "/api/packages": "_get_packages",
         "/api/redact": "_get_redact",
+        "/api/content-access": "_get_content_access",
     }
     _HEAD_ROUTES: ClassVar[dict[str, str]] = {
         **{path: "_head_dashboard_page" for path in _DASHBOARD_PAGE_PATHS},
@@ -541,6 +560,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/update": "_head_update",
         "/api/packages": "_head_packages",
         "/api/redact": "_head_redact",
+        "/api/content-access": "_head_content_access",
     }
     _POST_ROUTES: ClassVar[dict[str, str]] = {
         "/api/alerts": "_post_alerts",
@@ -550,6 +570,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/update": "_post_update",
         "/api/packages": "_post_packages",
         "/api/redact": "_post_redact",
+        "/api/content-access": "_post_content_access",
         "/api/subscription-prices": "_post_subscription_prices",
         "/api/banked-resets": "_post_banked_resets",
         "/api/timezone": "_post_timezone",
@@ -821,7 +842,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 codex_sessions=tuple(codex_roots),
                 homes=homes,
             ),
-            include_content=ctx.alert_context_content,
+            include_content=ctx.content_enabled(),
         )
         self._send_json(
             status=200,
@@ -964,14 +985,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         """GET /api/prompts/search：检索已索引的历史提问。"""
 
         ctx = self.context
-        if not ctx.alert_context_content:
+        if not ctx.content_enabled():
             self._send_json(status=200, payload=content_disabled_payload())
             return
-        if ctx.prompt_indexer is None:
+        indexer = ctx.current_prompt_indexer()
+        if indexer is None:
             self._send_json(status=200, payload=indexer_unavailable_payload())
             return
         arguments = _prompt_search_arguments(self._query)
-        result = ctx.prompt_indexer.search(**arguments)
+        result = indexer.search(**arguments)
         for item in result.get("results") or ():
             if isinstance(item, dict):
                 item.pop("text", None)
@@ -1567,6 +1589,87 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.context.invalidate_state_cache()
         self._send_json(status=200, payload={"updated_at": time.time(), **payload})
 
+    def _content_access_payload(self, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """组装内容开关快照；索引器可用时附带进度。"""
+
+        ctx = self.context
+        controller = ctx.content_access
+        if controller is None:
+            payload: dict[str, Any] = {
+                "updated_at": time.time(),
+                "available": False,
+            }
+        else:
+            payload = {"updated_at": time.time(), **controller.snapshot()}
+            indexer = ctx.current_prompt_indexer()
+            payload["indexing"] = (
+                indexer.progress() if indexer is not None else None
+            )
+        if extra:
+            payload.update(extra)
+        return payload
+
+    def _get_content_access(self) -> None:
+        """GET /api/content-access：内容开关状态与提问索引进度。"""
+
+        self._send_json(status=200, payload=self._content_access_payload())
+
+    def _head_content_access(self) -> None:
+        """HEAD /api/content-access：只回响应头。"""
+
+        self._send_json(
+            status=200,
+            payload={
+                "updated_at": time.time(),
+                "available": self.context.content_access is not None,
+            },
+            include_body=False,
+        )
+
+    def _post_content_access(self) -> None:
+        """POST /api/content-access：打开或关闭内容开关，或恢复命令行设置。"""
+
+        controller = self.context.content_access
+        if controller is None:
+            self._send_json(status=503, payload={"error": "content_access_unavailable"})
+            return
+        try:
+            body = self._read_json_body()
+        except AlertStoreError as error:
+            self._send_json(
+                status=400,
+                payload={"error": "invalid_content_access_action", "message": str(error)},
+            )
+            return
+        try:
+            payload = controller.apply(body)
+        except ContentAccessError as error:
+            status = 403 if not controller.writable else 400
+            self._send_json(
+                status=status,
+                payload={"error": "invalid_content_access_action", "message": str(error)},
+            )
+            return
+        except OSError as error:
+            self._send_json(
+                status=500,
+                payload={
+                    "error": "content_access_write_failed",
+                    "message": sanitize_error(error),
+                },
+            )
+            return
+        self.context.invalidate_state_cache()
+        indexer = self.context.current_prompt_indexer()
+        self._send_json(
+            status=200,
+            payload={
+                "updated_at": time.time(),
+                **payload,
+                "indexing": indexer.progress() if indexer is not None else None,
+            },
+        )
+
     def _head_scan_dirs(self) -> None:
         """HEAD /api/scan-dirs：只回响应头，不做实际查询。"""
 
@@ -1641,9 +1744,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         """HEAD /api/prompts/search：只回响应头，不查询也不返回提问。"""
 
         ctx = self.context
-        if not ctx.alert_context_content:
+        if not ctx.content_enabled():
             payload: dict[str, Any] = content_disabled_payload()
-        elif ctx.prompt_indexer is None:
+        elif ctx.current_prompt_indexer() is None:
             payload = indexer_unavailable_payload()
         else:
             payload = {
@@ -2392,19 +2495,28 @@ def _make_handler(
     usage_index: Path | None = None,
     writes_enabled: bool = False,
     prompt_indexer: PromptIndexer | None = None,
+    content_access: ContentAccessController | None = None,
+    content_enabled_fn: Callable[[], bool] | None = None,
+    prompt_indexer_fn: Callable[[], PromptIndexer | None] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """为一个 Dashboard 服务创建绑定了依赖的请求处理器类型。"""
 
     accounts.update_homes(
         {key: tuple((homes or {}).get(key, ())) for key in home_keys()}
     )
+    attached_indexer = prompt_indexer
+    if prompt_indexer_fn is None and not alert_context_content:
+        attached_indexer = None
     context = _DashboardContext(
         accounts=accounts,
         logger=logger,
         usage_aggregator=usage_aggregator,
-        prompt_indexer=prompt_indexer if alert_context_content else None,
+        prompt_indexer=attached_indexer,
         budget_usd=budget_usd,
         alert_context_content=alert_context_content,
+        content_access=content_access,
+        content_enabled_fn=content_enabled_fn,
+        prompt_indexer_fn=prompt_indexer_fn,
         traffic_monitor=traffic_monitor,
         alert_store=alert_store,
         housekeeping=housekeeping,

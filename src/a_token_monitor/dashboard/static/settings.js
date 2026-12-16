@@ -284,6 +284,72 @@
       }
     }
   };
+  // 内容开关：提问检索和告警内容摘要。Web 配置优先于命令行，daemon 运行中立即生效。
+  const contentAccessSourceLabel = (source) => ({ web: 'Web 配置', cli: '命令行' })[source] || source || '未知';
+  const contentAccessSourceClass = (source) => source === 'web' ? 'ok' : 'other';
+  const renderContentAccess = (payload) => {
+    const container = document.getElementById('content-access-content');
+    const countLabel = document.getElementById('content-access-count');
+    if (!container) return;
+    if (!payload || payload.available === false) {
+      container.innerHTML = '<div class="empty-state"><span class="empty-title">该运行模式不支持在线管理内容开关</span><span class="empty-hint">请以 daemon 或 service 模式运行。</span></div>';
+      if (countLabel) countLabel.textContent = '不可用';
+      return;
+    }
+    const writable = payload.writable !== false;
+    const disabled = writable ? '' : ' disabled';
+    const enabled = Boolean(payload.enabled);
+    const source = payload.source || 'cli';
+    const indexing = payload.indexing || null;
+    const indexingNote = indexing && indexing.complete === false ? '<div class="usage-note">索引进行中</div>' : '';
+    const readOnlyNote = writable
+      ? ''
+      : '<div class="usage-note">Dashboard 开放到了非本机地址，内容开关只读，也不会生效；请在本机修改。</div>';
+    if (countLabel) countLabel.textContent = enabled ? '已打开' : '已关闭';
+    container.innerHTML = `${readOnlyNote}
+      <div class="criteria-row">
+        <label class="field check"><input type="checkbox" id="content-access-enabled"${enabled ? ' checked' : ''}${disabled}><span>在 Dashboard 显示脱敏后的提问检索和告警内容摘要</span></label>
+        <span class="pill ${contentAccessSourceClass(source)}">${escapeHtml(contentAccessSourceLabel(source))}</span>
+        <div class="toolbar-actions">
+          <button class="btn mini warn" type="button" id="content-access-reset"${disabled}>恢复命令行设置</button>
+        </div>
+      </div>
+      ${indexingNote}
+      <div class="usage-note">命令行一次性命令（prompts、alerts context）仍只看启动参数，不受此开关影响。</div>`;
+    document.getElementById('content-access-enabled')?.addEventListener('change', (event) => {
+      mutateContentAccess({ action: 'set', enabled: Boolean(event.target.checked) });
+    });
+    document.getElementById('content-access-reset')?.addEventListener('click', () => {
+      if (!window.confirm('确认恢复命令行的内容开关？Web 配置将被清除。')) return;
+      mutateContentAccess({ action: 'reset' });
+    });
+  };
+  const refreshContentAccess = async () => {
+    const container = document.getElementById('content-access-content');
+    try {
+      const response = await fetch('/api/content-access', { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      renderContentAccess(await response.json());
+    } catch (error) {
+      if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">读取内容开关失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
+    }
+  };
+  const mutateContentAccess = async (body) => {
+    const container = document.getElementById('content-access-content');
+    try {
+      const response = await fetch('/api/content-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
+      renderContentAccess(payload);
+    } catch (error) {
+      if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">操作失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
+      refreshContentAccess();
+    }
+  };
   // 密钥脱敏：各 agent 的 hook / 代理方式、代理在线启停、上游、规则与测试。
   const redactModeLabel = { off: '关闭', hook: 'hook', proxy: '代理', both: 'hook + 代理' };
   const redactModeClass = (mode) => mode === 'off' ? 'other' : 'ok';
@@ -820,6 +886,7 @@
   document.getElementById('scan-dirs-refresh-button')?.addEventListener('click', () => {
     refreshScanDirs();
     refreshHistory();
+    refreshContentAccess();
     refreshRedact();
     refreshSubscriptionPrices();
     refreshTimezone();
@@ -829,6 +896,7 @@ __THEME_SCRIPT__
   renderThemePalettes();
   refreshScanDirs();
   refreshHistory();
+  refreshContentAccess();
   refreshRedact();
   refreshSubscriptionPrices();
   refreshTimezone();

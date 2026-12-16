@@ -269,9 +269,12 @@ GitHub API 限流时设置 `GITHUB_TOKEN` 即可提高限额。
 普通文件读取不会被标为上传，无法识别的调用显示「用途无法判断」，工具输出按调用 ID 关联用途。
 这是本地活动线索，不能确认实际网络请求的载荷。此功能会按需读取会话日志，
 默认不向页面或 API 返回用户消息、工具参数和搜索词的内容摘要，也不持久化这些内容。
-需要消息摘要和目标文件名时，可为 `daemon` 或 `service install` 添加 `--alert-context-content`：
-仅允许本机监听地址，摘要会先脱敏常见 token、密码和 API Key，再截断显示。
-此开关不适用于 `--dashboard-host 0.0.0.0`。
+需要消息摘要和目标文件名时，可为 `daemon` 或 `service install` 添加 `--alert-context-content`，
+或在 daemon 已运行时到设置页打开内容开关。网页开关保存在 `content-access.json`，优先于
+`--alert-context-content`；关闭后不用重启就会立刻不再返回原文。仅允许本机监听地址，
+摘要会先脱敏常见 token、密码和 API Key，再截断显示。此开关不适用于
+`--dashboard-host 0.0.0.0`（此时只读且不会生效）。一次性命令 `prompts` 和
+`alerts context` 仍只看命令行参数。
 
 归档、清理和恢复串行执行；删除原会话前再次检查活动状态及文件签名，
 压缩期间重新写入或恢复活动的文件会保留。归档和 manifest 在删除前落盘，
@@ -285,7 +288,7 @@ Dashboard 合并同时发生的状态刷新，浏览器在慢请求期间不会�
 
 ### 设置页
 
-独立的 `/settings` 页面，目前包含四块：
+独立的 `/settings` 页面，目前包含：
 
 - **扫描目录**：查看、添加、编辑和移除各 provider（Codex / Grok / Kimi Code /
   DeepSeek Harness / Command Code / Claude Code / OpenCode / Cursor /
@@ -302,6 +305,10 @@ Dashboard 合并同时发生的状态刷新，浏览器在慢请求期间不会�
   清理前给出预览（删除范围 + 预计释放空间）；daemon 每天按生效保留期自动清理
   并 VACUUM 压缩。清理只删过期历史行，绝不影响活动会话和增量索引检查点；
   自动清理失败会记录原因并在 Dashboard 顶栏提示。
+- **内容开关**：在 daemon 运行中打开或关闭提问检索和告警内容摘要，持久化在
+  `content-access.json`。优先级为 **Web 配置 > `--alert-context-content`**。关闭时保留
+  `prompts.sqlite3`，只停掉索引。Dashboard 监听非本机地址（`--dashboard-host 0.0.0.0`）
+  时这一块只读且不会生效。一次性命令 `prompts` / `alerts context` 仍只看命令行参数。
 - **密钥脱敏**：给每个 agent 切换 关闭 / hook / 代理 / 两者；daemon 运行中直接启停脱敏代理、
   改端口；添加代理上游；编辑 `redact/config.json` 里的规则，并粘贴文本测试。代理设置的优先级为
   **Web 配置 > `--redact-proxy` / `--redact-proxy-port`**，持久化在 `redact/web.json`。
@@ -545,23 +552,26 @@ dsh 没有能改写内容的 hook，只能走代理：用 `redact upstream set <
 | `traffic-alerts.sqlite3` | 异常流量告警历史 |
 | `service.json` | `service install` 保存的 daemon 配置（三个平台一致） |
 | `scan-dirs.json` | 设置页保存的 Web 扫描目录覆盖配置 |
+| `content-access.json` | 设置页保存的 Web 内容开关 |
 | `settings.json` | 设置页保存的 Web 保留天数覆盖配置与时区设置 |
 | `archives/` | 会话归档：`sessions-*.tar.gz`（旧命名 `codex-sessions-*` 仍可恢复）及 `.manifest.json` |
 | `prompts.sqlite3` | 提问索引：脱敏并截断到 4 KiB 的历史提问及各会话文件签名（仅开启内容摘要时生成，见下） |
 | `redact/` | 脱敏：`config.json` 规则、`web.json` 设置页保存的代理设置、`key` 占位符密钥、`vault.json` 占位符对照表、`events.jsonl` / `stats.json` 拦截记录与累计统计、`backups/` 改动前的 agent 配置备份 |
 
 提问索引 `prompts.sqlite3` 只在开启内容摘要时建立：带 `--alert-context-content`
-且有状态目录的 `daemon` / Dashboard 会在后台增量扫描会话日志，`prompts search
---alert-context-content` 也会在查询前补齐同一个文件。入库的只有用户提问，先脱敏常见
-token、密码和 API Key，再按 UTF-8 截断到 4 KiB；未变化的会话文件只比对签名，不重读正文。
-文件权限为 0600。不再需要时，去掉 `--alert-context-content`（`service install`
-需重新安装）并停止 daemon 后，直接删除 `prompts.sqlite3` 即可；之后不会重新生成。
+（或在设置页打开内容开关）且有状态目录的 `daemon` / Dashboard 会在后台增量扫描会话日志，
+`prompts search --alert-context-content` 也会在查询前补齐同一个文件。入库的只有用户提问，
+先脱敏常见 token、密码和 API Key，再按 UTF-8 截断到 4 KiB；未变化的会话文件只比对签名，
+不重读正文。文件权限为 0600。网页开关关闭时保留该文件，只停止索引。不再需要时，先关掉
+网页开关、去掉 `--alert-context-content`（`service install` 需重新安装）并停止 daemon 后，
+直接删除 `prompts.sqlite3` 即可；直到再次打开内容摘要前不会重新生成。
 
 Dashboard 除页面和只读接口外，只接受以下写接口：`POST /api/alerts`（告警已读与清理）、
 `/api/housekeeping`（归档、清理与恢复）、`/api/scan-dirs`、`/api/history`、
-`/api/timezone`（设置页的扫描目录、历史数据与时区）、`/api/update`（立即检查更新）、
-`/api/packages`（旧版本残留清理，默认关闭）、`/api/redact`（密钥脱敏开关与规则）、
-`/api/subscription-prices`（套餐与月费）和 `/api/banked-resets`（重置卡）。
+`/api/timezone`（设置页的扫描目录、历史数据与时区）、`/api/content-access`（提问检索与
+告警内容摘要开关）、`/api/update`（立即检查更新）、`/api/packages`（旧版本残留清理，默认关闭）、
+`/api/redact`（密钥脱敏开关与规则）、`/api/subscription-prices`（套餐与月费）和
+`/api/banked-resets`（重置卡）。
 它们都要求 `Content-Type: application/json` 并限制请求体大小；其余路径的 POST 返回 405。
 页面默认没有鉴权，使用 `--dashboard-host 0.0.0.0` 暴露到局域网时请确认
 网络内的其他设备可信。

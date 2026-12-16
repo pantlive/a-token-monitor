@@ -309,9 +309,13 @@ outputs are linked to their originating purposes by call ID. Timestamps and loca
 byte counts are also shown. These are local activity clues, not proof of the
 actual network payload. This feature reads session logs on demand; message, tool argument,
 and search excerpts are hidden from the page and API by default and are never persisted.
-To show message excerpts and target filenames, add `--alert-context-content` to `daemon` or `service install`.
-It requires a loopback listening address, redacts common tokens, passwords, and API keys
-before truncation, and cannot be combined with `--dashboard-host 0.0.0.0`.
+To show message excerpts and target filenames, add `--alert-context-content` to `daemon` or `service install`,
+or turn on the content switch on the settings page while the daemon is already running.
+The web switch is stored in `content-access.json` and takes priority over `--alert-context-content`;
+turning it off hides excerpts again immediately without a restart. It requires a loopback listening
+address, redacts common tokens, passwords, and API keys before truncation, and cannot be combined
+with `--dashboard-host 0.0.0.0` (the switch is then read-only and has no effect). One-shot
+`prompts` and `alerts context` commands still follow the CLI flag only.
 
 Archive, cleanup, and restore operations run serially. Before deleting an original session,
 its activity and file signature are checked again; files changed or resumed during compression
@@ -328,7 +332,7 @@ snapshot, and browser polling does not overlap slow requests.
 
 ### Settings page
 
-A separate `/settings` page with four blocks:
+A separate `/settings` page with these blocks:
 
 - **Scan directories**: view, add, edit and remove the data directories of each provider
   (Codex / Grok / Kimi Code / DeepSeek Harness / Command Code / Claude Code / OpenCode /
@@ -350,6 +354,12 @@ A separate `/settings` page with four blocks:
   Cleanup only removes expired rows and never touches active sessions or incremental-index
   checkpoints; a failed automatic cleanup records the reason and surfaces it in the
   Dashboard top bar.
+- **Content switch**: turn prompt search and alert content excerpts on or off while the
+  daemon runs, persisted in `content-access.json`. Priority is **web config >
+  `--alert-context-content`**. Turning it off keeps `prompts.sqlite3` and only stops the
+  indexer. The switch is read-only and has no effect when the Dashboard listens beyond
+  loopback (`--dashboard-host 0.0.0.0`). One-shot `prompts` / `alerts context` commands
+  still follow the CLI flag only.
 - **Secret redaction**: switch each agent between off / hook / proxy / both, start or stop the
   redaction proxy and change its port while the daemon runs, add proxy upstreams, edit the
   rules in `redact/config.json` and test them on pasted text. Priority for the proxy is
@@ -637,24 +647,29 @@ Uninstalling the service never deletes monitoring data. Files in the state direc
 | `traffic-alerts.sqlite3` | Traffic alert history |
 | `service.json` | Daemon configuration saved by `service install` (identical on all three platforms) |
 | `scan-dirs.json` | Web scan-directory overrides saved from the settings page |
+| `content-access.json` | Web content-switch setting saved from the settings page |
 | `settings.json` | Web retention overrides and the time zone setting saved from the settings page |
 | `archives/` | Session archives: `sessions-*.tar.gz` (legacy `codex-sessions-*` archives still restore) plus `.manifest.json` |
 | `prompts.sqlite3` | Prompt index: past prompts, redacted and truncated to 4 KiB, plus per-session file signatures (created only when content excerpts are enabled; see below) |
 | `redact/` | Redaction: `config.json` rules, `web.json` proxy settings from the settings page, `key` placeholder key, `vault.json` placeholder table, `events.jsonl` / `stats.json` interception log and totals, `backups/` agent config backups |
 
 The prompt index `prompts.sqlite3` is built only when content excerpts are enabled: a
-`daemon` / Dashboard started with `--alert-context-content` and a state directory scans
-session logs incrementally in the background, and `prompts search --alert-context-content`
-also brings the same file up to date before querying. Only user prompts are stored; common
-tokens, passwords and API keys are redacted first, then the text is truncated to 4 KiB of
-UTF-8. Unchanged session files are compared by signature and not re-read. The file is created
-with mode 0600. To get rid of it, drop `--alert-context-content` (reinstall the service if you
-used `service install`), stop the daemon and delete `prompts.sqlite3`; it will not be recreated.
+`daemon` / Dashboard started with `--alert-context-content` (or with the settings-page
+content switch on) and a state directory scans session logs incrementally in the background,
+and `prompts search --alert-context-content` also brings the same file up to date before
+querying. Only user prompts are stored; common tokens, passwords and API keys are redacted
+first, then the text is truncated to 4 KiB of UTF-8. Unchanged session files are compared by
+signature and not re-read. The file is created with mode 0600. Turning the web switch off
+keeps the file and only stops the indexer. To get rid of it, turn the switch off, drop
+`--alert-context-content` (reinstall the service if you used `service install`), stop the
+daemon and delete `prompts.sqlite3`; it will not be recreated until content excerpts are
+enabled again.
 
 Besides pages and read-only endpoints, the Dashboard accepts only these write endpoints:
 `POST /api/alerts` (mark alerts read, clear history), `/api/housekeeping` (archive, clean,
 restore), `/api/scan-dirs`, `/api/history`, `/api/timezone` (settings page scan directories,
-history data and time zone), `/api/update` (check for updates now), `/api/packages` (old-version leftover
+history data and time zone), `/api/content-access` (content switch for prompt search and
+alert excerpts), `/api/update` (check for updates now), `/api/packages` (old-version leftover
 cleanup, off by default), `/api/redact` (redaction switches and rules), `/api/subscription-prices`
 (plans and monthly fees) and `/api/banked-resets` (banked reset cards).
 All of them require `Content-Type: application/json` and enforce a
