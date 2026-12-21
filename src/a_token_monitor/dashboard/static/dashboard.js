@@ -2837,6 +2837,36 @@
     const known = [...new Set(Array.isArray(saved) ? saved : [])].filter((name) => names.includes(name));
     return known.concat(names.filter((name) => !known.includes(name)));
   };
+  // 中文注释：账号卡片只要有一条额度窗口就算「有额度」，包括凭据过期时保留的
+  // 上次成功读取的旧窗口。归属规则和 renderAccounts 里 accountQuotas 的过滤一致：
+  // quota.account 缺省时归到 codex。
+  const accountHasQuotaWindows = (name, quotas) => {
+    const list = Array.isArray(quotas) ? quotas : [];
+    return list.some((quota) => quota
+      && (quota.account || 'codex') === name
+      && Array.isArray(quota.windows)
+      && quota.windows.length > 0);
+  };
+  // 中文注释：有额度窗口的账号卡片排在前面，只统计用量的排后面；组内仍然服从
+  // 拖动保存的顺序，没保存过的新账号按原顺序追加。跨组拖动不会生效，松手后
+  // 卡片会立刻回到本组位置。
+  const orderAccountNamesByQuota = (names, saved, quotas) => {
+    const ordered = orderAccountNames(names, saved);
+    const withWindows = [];
+    const withoutWindows = [];
+    ordered.forEach((name) => {
+      (accountHasQuotaWindows(name, quotas) ? withWindows : withoutWindows).push(name);
+    });
+    return withWindows.concat(withoutWindows);
+  };
+  // 中文注释：最近一次画过的账号状态。拖动松手或键盘换位后用它重画，
+  // 跨组拖动的卡片马上回到本组，不用等下一次定时刷新。
+  let lastAccountState = null;
+  const refreshAccountCardOrder = () => {
+    const state = pendingAccountState || lastAccountState;
+    pendingAccountState = null;
+    if (state) renderAccounts(state);
+  };
   const accountDragHandle = () => `<button class="account-drag-handle" type="button" data-account-drag aria-label="拖动调整卡片位置" title="拖动调整卡片位置"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>`;
   const accountCards = (container) => [...container.querySelectorAll('.account-block')];
   const saveAccountCardOrder = (container) => writeAccountOrder(accountCards(container).map((card) => card.dataset.accountName));
@@ -2906,9 +2936,7 @@
       ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((type) => handle.removeEventListener(type, finish));
       card.classList.remove('is-dragging');
       saveAccountCardOrder(container);
-      const state = pendingAccountState;
-      pendingAccountState = null;
-      if (state) renderAccounts(state);
+      refreshAccountCardOrder();
     };
     handle.addEventListener('pointermove', onMove);
     ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((type) => handle.addEventListener(type, finish));
@@ -2923,9 +2951,16 @@
     if (!neighbor) return;
     moveAccountCard(card, offset < 0 ? neighbor : neighbor.nextElementSibling);
     saveAccountCardOrder(container);
-    handle.scrollIntoView({ block: 'nearest' });
+    // 中文注释：换位后立刻按分组重排，跨组的卡片会马上回到本组位置。
+    const name = card?.dataset?.accountName;
+    refreshAccountCardOrder();
+    // 中文注释：重排会换掉把手节点，滚动要用新节点，否则键盘用户会失去位置感。
+    const moved = accountCards(container).find((item) => item.dataset.accountName === name);
+    moved?.querySelector?.('[data-account-drag]')?.scrollIntoView?.({ block: 'nearest' });
   };
   const renderAccounts = (state) => {
+    // 中文注释：记下最近一次画过的状态，拖动松手后用它重画（跨组拖动立刻归位）。
+    lastAccountState = state;
     // 中文注释：拖动中重绘会把正在拖的卡片换掉，先记下最新状态，松手后补画。
     if (accountDragActive) {
       pendingAccountState = state;
@@ -2954,7 +2989,7 @@
     }
     // 中文注释：定时重绘会换掉把手节点，记下焦点所在账号，画完交还给键盘用户。
     const focusedName = document.activeElement?.closest?.('[data-account-drag]')?.closest('.account-block')?.dataset.accountName;
-    container.innerHTML = orderAccountNames(names, readAccountOrder()).map((name) => {
+    container.innerHTML = orderAccountNamesByQuota(names, readAccountOrder(), quotas).map((name) => {
       const account = configuredAccounts.find((item) => item.name === name) || {};
       const accountQuotas = quotas.filter((quota) => (quota.account || 'codex') === name);
       const accountSessions = sessions.filter((session) => (session.account || 'codex') === name);
