@@ -394,6 +394,126 @@ for (let from = 0; from < 4; from += 1) {
         self.assertIn("touch-action: none;", _DASHBOARD_CSS)
         self.assertIn(".account-block.is-dragging {", _DASHBOARD_CSS)
 
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证账号卡片分组排序")
+    def test_account_cards_with_quota_windows_first(self) -> None:
+        """有额度窗口的账号卡片排在前面，组内仍服从拖动顺序。"""
+
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const escapeHtml =") : _DASHBOARD_HTML.index(
+                "  const formatRelativeTime ="
+            )
+        ]
+        renderer = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const quotaStaleBadge =") : _DASHBOARD_HTML.index(
+                "  // 运行健康徽标"
+            )
+        ]
+        script = (
+            helpers
+            + renderer
+            + """
+const assert = require('node:assert/strict');
+const card = {innerHTML: '', dataset: {}, querySelectorAll: () => []};
+const document = {getElementById: (id) => id === 'account-list' ? card : {}};
+const stored = {};
+const window = {localStorage: {
+  getItem: (key) => stored[key] ?? null,
+  setItem: (key, value) => { stored[key] = String(value); },
+}};
+const accountProfileLabel = (value) => value;
+const accountProductLabel = () => 'Claude Code';
+const planLabel = (value) => value || '';
+const distinctSorted = (values) => [...new Set(values.filter(Boolean))].sort();
+const subscriptionInitials = () => 'CC';
+const speedBadge = () => '';
+const speedNote = () => '';
+const renderQuotaRows = () => '';
+const renderSessionTable = () => '';
+const rendered = () => [...card.innerHTML.matchAll(/data-account-name="([^"]*)"/g)].map((match) => match[1]);
+const windowOf = (name) => ({account: name, windows: [{limit_id: 'primary', name: 'primary'}]});
+
+const names = ['a', 'b', 'c'];
+
+// a. 只有 c 有额度窗口，没保存顺序时 c 排到最前面，组内保持原顺序。
+assert.deepEqual(
+  orderAccountNamesByQuota(names, [], [windowOf('c')]),
+  ['c', 'a', 'b']
+);
+
+// b. 保存顺序 ['b','a','c'] 且 a、c 都有窗口：组内按保存顺序，无窗口的 b 排后面。
+assert.deepEqual(
+  orderAccountNamesByQuota(names, ['b', 'a', 'c'], [windowOf('a'), windowOf('c')]),
+  ['a', 'c', 'b']
+);
+
+// c. windows 为空数组或缺失都算没有额度窗口。
+assert.deepEqual(
+  orderAccountNamesByQuota(names, [], [
+    {account: 'a', windows: []},
+    {account: 'b'}
+  ]),
+  ['a', 'b', 'c']
+);
+
+// d. quota 没有 account 字段时归到 codex。
+assert.deepEqual(
+  orderAccountNamesByQuota(['codex', 'a'], [], [{windows: [{limit_id: 'primary'}]}]),
+  ['codex', 'a']
+);
+assert.equal(accountHasQuotaWindows('codex', [{windows: [{}]}]), true);
+assert.equal(accountHasQuotaWindows('codex', [{windows: []}]), false);
+assert.equal(accountHasQuotaWindows('codex', [{}]), false);
+assert.equal(accountHasQuotaWindows('codex', null), false);
+
+// e. 真正渲染一次，data-account-name 的顺序按分组规则来。
+stored[ACCOUNT_ORDER_STORAGE_KEY] = JSON.stringify(['b', 'a', 'c']);
+renderAccounts({
+  accounts: [{name: 'a'}, {name: 'b'}, {name: 'c'}],
+  quotas: [windowOf('c')],
+  sessions: []
+});
+// 组内仍按保存顺序：b 排在 a 前面，只是有窗口的 c 提到最前。
+assert.deepEqual(rendered(), ['c', 'b', 'a']);
+
+// 跨组拖动：没有额度窗口的卡片被拖到有窗口的卡片前面，松手后立刻回到本组。
+renderAccounts({
+  accounts: [{name: 'a'}, {name: 'b'}],
+  quotas: [windowOf('a')],
+  sessions: []
+});
+assert.deepEqual(rendered(), ['a', 'b']);
+const dragParent = {children: [], insertBefore(node, reference) {
+  this.children.splice(this.children.indexOf(node), 1);
+  const index = reference ? this.children.indexOf(reference) : this.children.length;
+  this.children.splice(index, 0, node);
+}};
+const dragCard = (name) => ({dataset: {accountName: name}, parentElement: dragParent, get nextElementSibling() {
+  return dragParent.children[dragParent.children.indexOf(this) + 1] || null;
+}, get previousElementSibling() {
+  return dragParent.children[dragParent.children.indexOf(this) - 1] || null;
+}});
+dragParent.children = [dragCard('a'), dragCard('b')];
+const dragContainer = {querySelectorAll: (selector) => selector === '.account-block' ? dragParent.children : []};
+const handle = {
+  closest: (selector) => selector === '.account-block' ? dragParent.children[1] : null,
+  scrollIntoView: () => {}
+};
+moveAccountCardByKey({key: 'ArrowUp', preventDefault: () => {}}, dragContainer, handle);
+// DOM 里 b 确实挪到了 a 前面，但重画后 b 立刻回到本组末尾。
+assert.deepEqual(dragParent.children.map((item) => item.dataset.accountName), ['b', 'a']);
+assert.deepEqual(rendered(), ['a', 'b']);
+"""
+        )
+        for language in ("zh", "en"):
+            with self.subTest(language=language):
+                result = subprocess.run(
+                    [shutil.which("node"), "-e", substitute(script, language)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证额度重置文案")
     def test_quota_reset_shows_days_hours_and_minutes(self) -> None:
         """长额度窗口先拆出天数，再用「h + m」紧凑展示，不再只堆成几千分钟。"""
