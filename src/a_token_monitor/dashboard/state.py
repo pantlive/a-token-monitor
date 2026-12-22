@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Any, Mapping, Sequence
 
 from ..accounts import read_codex_plan_type
+from ..agents import product_label
 from ..housekeeping import _SESSION_SPECS
 from ..housekeeping import (
     HousekeepingMonitor,
@@ -880,6 +881,12 @@ def _housekeeping_summary(
         "directories": [
             {
                 "label": item.get("label"),
+                "product": item.get("product"),
+                "product_label": (
+                    item.get("label")
+                    if item.get("product") == "state"
+                    else product_label(str(item.get("product") or ""))
+                ),
                 "path": item.get("path"),
                 "bytes": item.get("bytes"),
                 "files": item.get("files"),

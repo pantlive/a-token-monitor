@@ -1865,6 +1865,117 @@ class ProjectCriteriaFilterTests(unittest.TestCase):
         self.assertEqual(beta["selected_files"], 1)
 
 
+class ProductCriteriaFilterTests(unittest.TestCase):
+    """验证 CleanupCriteria.products 的 Agent 筛选与安全边界。"""
+
+    @staticmethod
+    def _environment(
+        root: Path,
+    ) -> tuple[HousekeepingMonitor, Path, Path, Path]:
+        codex_home = root / ".codex"
+        dsh_home = root / ".dsh"
+        codex = _codex_session(
+            codex_home,
+            "aaaa1111-1111-4111-8111-111111111111",
+            "/home/user/shared",
+            100,
+        )
+        dsh = _dsh_session(
+            dsh_home,
+            "dsh-shared",
+            "/home/user/shared",
+            100,
+        )
+        dsh_other = _dsh_session(
+            dsh_home,
+            "dsh-other",
+            "/home/user/dsh-only",
+            100,
+        )
+        monitor = HousekeepingMonitor(
+            targets=(_target("codex", codex_home), _target("dsh", dsh_home)),
+            archive_dir=root / "archives",
+        )
+        return monitor, codex, dsh, dsh_other
+
+    def test_products_filter_plan_and_project_aggregation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            monitor, codex, dsh, dsh_other = self._environment(
+                Path(temporary_directory)
+            )
+            criteria = CleanupCriteria(older_than_days=30, products=("dsh",))
+
+            plan = monitor.plan(criteria, now=time.time())
+            projects = monitor.projects(criteria)
+            unknown = monitor.preview(
+                CleanupCriteria(products=("not-installed",)),
+                now=time.time(),
+            )
+
+        self.assertEqual(
+            {str(item.path) for item in plan.files},
+            {str(dsh), str(dsh_other)},
+        )
+        self.assertNotIn(str(codex), {str(item.path) for item in plan.files})
+        self.assertEqual(plan.criteria.to_dict()["products"], ["dsh"])
+        self.assertEqual(
+            {item["project"] for item in projects},
+            {"/home/user/shared", "/home/user/dsh-only"},
+        )
+        self.assertTrue(all(item["selected_files"] == 1 for item in projects))
+        self.assertEqual(unknown["count"], 0)
+        self.assertEqual(unknown["files"], [])
+
+    def test_products_combine_with_projects_and_paths_take_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            monitor, codex, dsh, dsh_other = self._environment(
+                Path(temporary_directory)
+            )
+
+            combined = monitor.plan(
+                CleanupCriteria(
+                    products=("dsh",),
+                    projects=("/home/user/dsh-only",),
+                ),
+                now=time.time(),
+            )
+            targeted = monitor.plan(
+                CleanupCriteria(products=("dsh",), paths=(str(codex),)),
+                now=time.time(),
+            )
+
+        self.assertEqual([str(item.path) for item in combined.files], [str(dsh_other)])
+        self.assertEqual(combined.skipped_project, 1)
+        self.assertNotIn(str(dsh), {str(item.path) for item in combined.files})
+        self.assertEqual([str(item.path) for item in targeted.files], [str(codex)])
+
+    def test_clean_with_products_preserves_other_agents(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            monitor, codex, dsh, dsh_other = self._environment(
+                Path(temporary_directory)
+            )
+
+            result = monitor.clean(
+                CleanupCriteria(
+                    products=("dsh",),
+                    projects=("/home/user/shared",),
+                ),
+                confirm=True,
+            )
+            remaining = (codex.exists(), dsh.exists(), dsh_other.exists())
+
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(remaining, (True, False, True))
+
+    def test_invalid_products_are_rejected(self) -> None:
+        for products in (("",), ("   ",), ("x" * 129,)):
+            with self.subTest(products=products), self.assertRaises(ValueError):
+                CleanupCriteria(products=products)
+        criteria = CleanupCriteria(products=("x" * 128,))
+        self.assertEqual(len(criteria.products[0]), 128)
+
+
 class BatchArchiveEfficiencyTests(unittest.TestCase):
     """批量归档复用计划总大小和活动名单快照，删除前仍逐个核对。"""
 

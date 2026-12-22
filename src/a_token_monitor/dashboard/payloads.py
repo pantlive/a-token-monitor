@@ -260,6 +260,7 @@ def _housekeeping_arguments(raw_query: str) -> dict[str, Any]:
     min_size_mb = _bounded_float(single("min_size_mb"), maximum=1_000_000) or 0.0
     task = single("task")
     project = single("project")
+    product = single("product")
     if project is not None and len(project) > 512:
         # 中文注释：项目来自查询串，限制长度避免构造异常大的筛选条件。
         project = project[:512]
@@ -269,6 +270,7 @@ def _housekeeping_arguments(raw_query: str) -> dict[str, Any]:
         "refresh": single("refresh") not in {None, "0", "false"},
         "task": task if task and task.isalnum() else None,
         "project": project or None,
+        "product": product or None,
     }
 
 

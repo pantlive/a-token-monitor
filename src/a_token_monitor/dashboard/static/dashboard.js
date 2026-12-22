@@ -2164,6 +2164,9 @@
   // 中文注释：会话表格的列排序；空值表示保持后端「体积 × 闲置时长」的默认顺序。
   let housekeepingSortKey = '';
   let housekeepingSortDir = -1;
+  // 中文注释：选中值独立于下拉框 DOM；选项暂时消失时也不能回退成全部 Agent。
+  let housekeepingSelectedProduct = '';
+  let housekeepingRequestSequence = 0;
   const housekeepingValue = (id, fallback) => {
     const element = document.getElementById(id);
     if (!element) return fallback;
@@ -2178,16 +2181,81 @@
     return {
       days: Math.max(1, Math.round(housekeepingValue('housekeeping-days', 30))),
       min_size_mb: Math.max(0, housekeepingValue('housekeeping-min-size', 0)),
-      project
+      project,
+      product: housekeepingSelectedProduct
     };
+  };
+  const housekeepingDirectories = (summary) => (
+    Array.isArray(summary.directories) ? summary.directories : []
+  );
+  const housekeepingVisibleDirectories = (summary) => {
+    const directories = housekeepingDirectories(summary);
+    return housekeepingSelectedProduct
+      ? directories.filter((item) => item.product === housekeepingSelectedProduct)
+      : directories;
+  };
+  const housekeepingTotals = (summary, directories) => {
+    if (!housekeepingSelectedProduct) return summary.totals || {};
+    return directories.reduce((totals, item) => ({
+      bytes: totals.bytes + Number(item.bytes || 0),
+      files: totals.files + Number(item.files || 0),
+      session_bytes: totals.session_bytes + Number(item.session_bytes || 0),
+      session_files: totals.session_files + Number(item.session_files || 0),
+      directories: totals.directories + 1
+    }), { bytes: 0, files: 0, session_bytes: 0, session_files: 0, directories: 0 });
+  };
+  const housekeepingReminders = (summary, directories) => {
+    const reminders = Array.isArray(summary.reminders) ? summary.reminders : [];
+    if (!housekeepingSelectedProduct) return reminders;
+    const paths = new Set(directories.map((item) => String(item.path || '')));
+    return reminders.filter((item) => item.path && paths.has(String(item.path)));
+  };
+  const housekeepingProductLabel = (product) => {
+    if (!product) return '';
+    const summary = (latestState && latestState.housekeeping) || {};
+    const item = housekeepingDirectories(summary).find((entry) => entry.product === product);
+    return String((item && (item.product_label || item.label)) || product);
+  };
+  const renderHousekeepingAgents = (directories) => {
+    const select = document.getElementById('housekeeping-agent');
+    if (!select) return;
+    const grouped = new Map();
+    directories.forEach((item) => {
+      const product = String(item.product || '').trim();
+      if (!product) return;
+      const current = grouped.get(product) || {
+        product,
+        label: String(item.product_label || item.label || product),
+        bytes: 0
+      };
+      current.bytes += Number(item.bytes || 0);
+      grouped.set(product, current);
+    });
+    // 中文注释：同一产品的多个账号目录合并，按合计占用降序展示。
+    const agents = Array.from(grouped.values()).sort((left, right) => (
+      right.bytes - left.bytes || left.label.localeCompare(right.label)
+    ));
+    // 中文注释：目录临时不可见时补一个保留项，避免界面看似回到全部而筛选仍生效。
+    if (housekeepingSelectedProduct && !grouped.has(housekeepingSelectedProduct)) {
+      agents.push({
+        product: housekeepingSelectedProduct,
+        label: housekeepingProductLabel(housekeepingSelectedProduct),
+        bytes: 0
+      });
+    }
+    select.innerHTML = '<option value="">全部 Agent</option>' + agents.map((item) => (
+      `<option value="${escapeHtml(item.product)}">${escapeHtml(item.label)} — ${escapeHtml(formatDataSize(item.bytes))}</option>`
+    )).join('');
+    select.value = housekeepingSelectedProduct;
   };
   const renderHousekeepingStats = (summary, payload) => {
     const container = document.getElementById('housekeeping-stats');
     if (!container) return;
-    const totals = summary.totals || {};
+    const directories = housekeepingVisibleDirectories(summary);
+    const totals = housekeepingTotals(summary, directories);
     const preview = (payload && payload.preview) || summary.preview || {};
     const archives = (payload && payload.archives) || [];
-    const reminderCount = (summary.reminders || []).length;
+    const reminderCount = housekeepingReminders(summary, directories).length;
     const singleWarn = (summary.thresholds || {}).single_warn_bytes || 0;
     container.innerHTML = [
       `<div class="stat"><div class="stat-label">目录合计</div><div class="stat-value">${escapeHtml(formatDataSize(totals.bytes || 0))}</div><div class="stat-foot">${escapeHtml(formatNumber(totals.directories || 0))} 个目录 · ${escapeHtml(formatNumber(totals.files || 0))} 个文件</div></div>`,
@@ -2202,16 +2270,18 @@
     const countLabel = document.getElementById('housekeeping-count');
     if (!container) return;
     const summary = (state && state.housekeeping) || {};
-    const directories = Array.isArray(summary.directories) ? summary.directories : [];
-    const totals = summary.totals || {};
+    const allDirectories = housekeepingDirectories(summary);
+    renderHousekeepingAgents(allDirectories);
+    const directories = housekeepingVisibleDirectories(summary);
     if (summary.available === false) {
       container.innerHTML = '<div class="empty-state"><span class="empty-title">磁盘统计不可用</span><span class="empty-hint">监控进程未启动磁盘扫描，或状态目录不可读。</span></div>';
       if (countLabel) countLabel.textContent = '不可用';
       return;
     }
-    const preview = summary.preview || {};
+    // 中文注释：GET 预览已带 Agent / 项目条件，/api/state 的预览始终是全局值。
+    const preview = (housekeepingState && housekeepingState.preview) || summary.preview || {};
     renderHousekeepingStats(summary, housekeepingState);
-    const reminderBanners = (summary.reminders || []).map((reminder) => (
+    const reminderBanners = housekeepingReminders(summary, directories).map((reminder) => (
       `<div class="alert-banner ${reminder.level === 'danger' ? 'danger' : 'warn'}">${escapeHtml(reminder.message || reminder.title || '')}</div>`
     )).join('');
     const cards = directories.map((item) => {
@@ -2272,7 +2342,10 @@
     const pkgBytes = Number(pkgTotals.removable_bytes || 0);
     const pkgCleanable = Boolean(packagesState && packagesState.cleanup_enabled);
     if (countLabel) {
-      countLabel.textContent = `可释放约 ${formatDataSize(sessionBytes + pkgBytes)} · ${formatNumber(sessionCount + pkgCount)} 项`;
+      // 中文注释：包残留保持全局；选中 Agent 时顶部合计只计该 Agent 的会话。
+      const quickBytes = housekeepingSelectedProduct ? sessionBytes : sessionBytes + pkgBytes;
+      const quickCount = housekeepingSelectedProduct ? sessionCount : sessionCount + pkgCount;
+      countLabel.textContent = `可释放约 ${formatDataSize(quickBytes)} · ${formatNumber(quickCount)} 项`;
     }
     if (!housekeepingState && !packagesState) {
       container.innerHTML = '';
@@ -2586,7 +2659,16 @@
     }
   };
 
+  const changeHousekeepingAgent = () => {
+    const select = document.getElementById('housekeeping-agent');
+    housekeepingSelectedProduct = select ? String(select.value || '').trim() : '';
+    const project = document.getElementById('housekeeping-project');
+    if (project) project.value = '';
+    housekeepingTablePage = 0;
+    refreshHousekeeping();
+  };
   const refreshHousekeeping = async () => {
+    const requestSequence = ++housekeepingRequestSequence;
     const criteria = housekeepingCriteria();
     const button = document.getElementById('housekeeping-scan-button');
     if (button) {
@@ -2595,19 +2677,24 @@
     }
     try {
       const projectQuery = criteria.project ? `&project=${encodeURIComponent(criteria.project)}` : '';
-      const response = await fetch(`/api/housekeeping?days=${criteria.days}&min_size_mb=${criteria.min_size_mb}&refresh=1${projectQuery}`, { cache: 'no-store' });
+      const productQuery = criteria.product ? `&product=${encodeURIComponent(criteria.product)}` : '';
+      const response = await fetch(`/api/housekeeping?days=${criteria.days}&min_size_mb=${criteria.min_size_mb}&refresh=1${productQuery}${projectQuery}`, { cache: 'no-store' });
+      if (requestSequence !== housekeepingRequestSequence) return;
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      housekeepingState = await response.json();
+      const payload = await response.json();
+      if (requestSequence !== housekeepingRequestSequence) return;
+      housekeepingState = payload;
       renderHousekeepingProjects(housekeepingState.projects);
       if (latestState) renderHousekeeping(latestState);
       renderHousekeepingActions();
       refreshPackages(true);
       refreshFresh();
     } catch (error) {
+      if (requestSequence !== housekeepingRequestSequence) return;
       const container = document.getElementById('housekeeping-content');
       if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">磁盘扫描失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
     } finally {
-      if (button) {
+      if (requestSequence === housekeepingRequestSequence && button) {
         button.disabled = false;
         button.classList.remove('is-spinning');
       }
@@ -2689,7 +2776,7 @@
       const response = await fetch('/api/housekeeping', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, days: criteria.days, min_size_mb: criteria.min_size_mb, project: criteria.project || undefined, confirm: true, async: background, ...body })
+        body: JSON.stringify({ action, days: criteria.days, min_size_mb: criteria.min_size_mb, product: criteria.product || undefined, project: criteria.project || undefined, confirm: true, async: background, ...body })
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
@@ -2716,16 +2803,20 @@
       if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">操作失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
     }
   };
+  const housekeepingAgentConfirmNote = (product) => (
+    product ? `\n仅处理 Agent ${housekeepingProductLabel(product)}，其他 Agent 的会话不受影响。` : ''
+  );
   // 中文注释：归档/清理的确认文案按是否选中项目分整句，便于整句翻译（词序不同）。
   const housekeepingConfirm = (action, criteria) => {
+    const agentNote = housekeepingAgentConfirmNote(criteria.product);
     if (action === 'archive') {
-      return criteria.project
+      return (criteria.project
         ? `确认把项目 ${criteria.project} 下、${criteria.days} 天前、非活动的会话压缩归档（tar.gz）并删除原文件？归档在后台执行，可在本页恢复。`
-        : `确认把 ${criteria.days} 天前、非活动的会话压缩归档（tar.gz）并删除原文件？归档在后台执行，可在本页恢复。`;
+        : `确认把 ${criteria.days} 天前、非活动的会话压缩归档（tar.gz）并删除原文件？归档在后台执行，可在本页恢复。`) + agentNote;
     }
-    return criteria.project
+    return (criteria.project
       ? `确认直接删除项目 ${criteria.project} 下、${criteria.days} 天前、非活动的会话文件？删除在后台执行且不可撤销，建议先归档。`
-      : `确认直接删除 ${criteria.days} 天前、非活动的会话文件？删除在后台执行且不可撤销，建议先归档。`;
+      : `确认直接删除 ${criteria.days} 天前、非活动的会话文件？删除在后台执行且不可撤销，建议先归档。`) + agentNote;
   };
   const requestHousekeepingArchive = () => {
     const criteria = housekeepingCriteria();
@@ -2734,9 +2825,10 @@
   };
   // 中文注释：项目卡片的一键操作覆盖该项目全部非活动会话，不看保留天数与体积下限。
   const housekeepingProjectAllConfirm = (action, project) => (
-    action === 'archive'
+    (action === 'archive'
       ? `确认把项目 ${project} 下的全部非活动会话压缩归档（tar.gz）并删除原文件？不看保留天数与体积下限；活动会话与 10 分钟内写入的文件仍会跳过。归档在后台执行，可在本页恢复。`
-      : `确认直接删除项目 ${project} 下的全部非活动会话文件？不看保留天数与体积下限；活动会话与 10 分钟内写入的文件仍会跳过。删除在后台执行且不可撤销，建议先归档。`
+      : `确认直接删除项目 ${project} 下的全部非活动会话文件？不看保留天数与体积下限；活动会话与 10 分钟内写入的文件仍会跳过。删除在后台执行且不可撤销，建议先归档。`)
+    + housekeepingAgentConfirmNote(housekeepingSelectedProduct)
   );
   // 中文注释：磁盘与会话管理表格里的行级归档/清理，进度提示写回本区域。
   const manageSession = async (action, path) => {
@@ -3819,6 +3911,7 @@
     if (!window.confirm(housekeepingConfirm('clean', criteria))) return;
     mutateHousekeeping('clean');
   });
+  document.getElementById('housekeeping-agent')?.addEventListener('change', changeHousekeepingAgent);
   ['housekeeping-days', 'housekeeping-min-size', 'housekeeping-project'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', () => {
       housekeepingTablePage = 0;
