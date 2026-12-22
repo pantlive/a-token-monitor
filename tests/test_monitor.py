@@ -20,6 +20,7 @@ from a_token_monitor.multi_models import (
     DetectionConfidence,
     SessionStatus,
     TrackedSession,
+    display_session_error,
 )
 from a_token_monitor.quota import QuotaSnapshot, QuotaWindow
 from a_token_monitor.registry import MultiSessionRegistry
@@ -319,7 +320,8 @@ class MonitorTests(unittest.TestCase):
             )
             monitor.scan_processes(now=100)
             blocked = registry.get_session("session-1")
-            self.assertEqual(blocked.status, SessionStatus.LIMIT_BLOCKED)
+            self.assertEqual(blocked.status, SessionStatus.RUNNING)
+            self.assertEqual(blocked.metadata.get("quota_blocked"), "1")
             scanner.observations = ()
             monitor.scan_processes(now=101)
             monitor.finalize_sessions(now=101)
@@ -328,12 +330,12 @@ class MonitorTests(unittest.TestCase):
             result = registry.get_session("session-1")
             monitor.close()
 
-        self.assertEqual(finished.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(finished.status, SessionStatus.ORPHANED)
         self.assertFalse(finished.auto_resume)
         self.assertIsNone(finished.next_attempt_at)
         self.assertIn("进程已退出，不自动恢复", finished.last_error)
         self.assertEqual(started, 0)
-        self.assertEqual(result.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(result.status, SessionStatus.ORPHANED)
         self.assertEqual(result.resume_attempts, 0)
 
     def test_quota_failure_queues_while_process_still_running(self) -> None:
@@ -400,7 +402,7 @@ class MonitorTests(unittest.TestCase):
                     jsonl_path=str(path),
                     cwd=str(root),
                     source="cli",
-                    status=SessionStatus.LIMIT_BLOCKED,
+                    status=SessionStatus.RUNNING,
                     confidence=DetectionConfidence.OPEN_FILE,
                     first_seen_at=90,
                     last_seen_at=100,
@@ -433,7 +435,7 @@ class MonitorTests(unittest.TestCase):
 
         self.assertIsNotNone(cancelled)
         assert cancelled is not None
-        self.assertEqual(cancelled.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(cancelled.status, SessionStatus.RUNNING)
         self.assertFalse(cancelled.auto_resume)
         self.assertIsNone(cancelled.next_attempt_at)
         self.assertEqual(cancelled.last_resume_result, "cancelled")
@@ -572,7 +574,7 @@ class MonitorTests(unittest.TestCase):
             deferred = registry.get_session("thread-1")
 
         self.assertEqual(started, 0)
-        self.assertEqual(deferred.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(deferred.status, SessionStatus.ORPHANED)
         self.assertFalse(deferred.auto_resume)
         self.assertIsNone(deferred.next_attempt_at)
 
@@ -649,7 +651,7 @@ class MonitorTests(unittest.TestCase):
 
         self.assertEqual(started, 0)
         self.assertIsNone(preserved.account_id)
-        self.assertEqual(preserved.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(preserved.status, SessionStatus.ORPHANED)
         self.assertFalse(preserved.auto_resume)
         self.assertEqual(app_server.read_count, 0)
 
@@ -664,19 +666,23 @@ class MonitorTests(unittest.TestCase):
                     jsonl_path=None,
                     cwd=str(root),
                     source="cli",
-                    status=SessionStatus.LIMIT_BLOCKED,
+                    status=SessionStatus.QUEUED,
                     confidence=DetectionConfidence.PERSISTED,
                     first_seen_at=1,
                     last_seen_at=1,
                     quota_reset_at=200,
                     next_attempt_at=100,
+                    auto_resume=True,
                     account_id="account-personal",
                     metadata={"quota_blocked": "1"},
                 )
             )
             monitor = MultiSessionMonitor(
                 registry=registry,
-                config=MonitorConfig(account_id="account-work"),
+                config=MonitorConfig(
+                    auto_resume=True,
+                    account_id="account-work",
+                ),
                 app_server=_FakeAppServer(self._available_quota()),  # type: ignore[arg-type]
             )
 
@@ -684,7 +690,7 @@ class MonitorTests(unittest.TestCase):
             preserved = registry.get_session("thread-other-account-finalize")
             monitor.close()
 
-        self.assertEqual(preserved.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(preserved.status, SessionStatus.QUEUED)
         self.assertEqual(preserved.next_attempt_at, 100)
 
     def test_unidentified_dead_quota_session_is_not_resumed(self) -> None:
@@ -698,7 +704,7 @@ class MonitorTests(unittest.TestCase):
                     jsonl_path=None,
                     cwd=str(root),
                     source="cli",
-                    status=SessionStatus.LIMIT_BLOCKED,
+                    status=SessionStatus.RUNNING,
                     confidence=DetectionConfidence.PERSISTED,
                     first_seen_at=1,
                     last_seen_at=1,
@@ -719,7 +725,7 @@ class MonitorTests(unittest.TestCase):
 
         self.assertIsNotNone(dropped)
         assert dropped is not None
-        self.assertEqual(dropped.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(dropped.status, SessionStatus.ORPHANED)
         self.assertFalse(dropped.auto_resume)
         self.assertIn("进程已退出，不自动恢复", dropped.last_error or "")
 
@@ -789,7 +795,7 @@ class MonitorTests(unittest.TestCase):
             monitor.close()
 
         self.assertEqual(started, 0)
-        self.assertEqual(queued.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(queued.status, SessionStatus.ORPHANED)
         self.assertFalse(queued.auto_resume)
         self.assertIsNone(queued.next_attempt_at)
 
@@ -854,8 +860,184 @@ class MonitorTests(unittest.TestCase):
         assert session is not None
         self.assertFalse(session.auto_resume)
         self.assertEqual(session.metadata.get("quota_blocked"), "1")
-        self.assertEqual(session.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(session.status, SessionStatus.ORPHANED)
         self.assertIn("进程已退出，不自动恢复", session.last_error or "")
+
+    def test_quota_limit_stays_running_then_orphans_when_process_exits(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            session_root = root / "sessions"
+            session_root.mkdir()
+            jsonl_path = session_root / "one.jsonl"
+            _write_session(jsonl_path, "session-1", event="turn.failed")
+            with jsonl_path.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    '{"type":"turn.failed","rate_limit_reached_type":"primary",'
+                    '"error":{"message":"usage limit reached",'
+                    '"resets_at":150}}\n'
+                )
+            scanner = _FakeScanner(
+                (ProcessObservation(11, "start-11", root, ("codex",), (jsonl_path,)),)
+            )
+            registry = MultiSessionRegistry(root / "state")
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(
+                    auto_resume=False,
+                    account_id="account-work",
+                ),
+                session_root=session_root,
+                app_server=_FakeAppServer(self._available_quota()),  # type: ignore[arg-type]
+                process_scanner=scanner,  # type: ignore[arg-type]
+            )
+            monitor.scan_processes(now=100)
+            live = registry.get_session("session-1")
+            scanner.observations = ()
+            monitor.scan_processes(now=101)
+            monitor.finalize_sessions(now=101)
+            finished = registry.get_session("session-1")
+            monitor.close()
+
+        self.assertIsNotNone(live)
+        assert live is not None
+        self.assertEqual(live.status, SessionStatus.RUNNING)
+        self.assertEqual(live.pids, (11,))
+        self.assertEqual(live.metadata.get("quota_blocked"), "1")
+        self.assertIn("额度限制事件", live.last_error or "")
+        self.assertIsNotNone(finished)
+        assert finished is not None
+        self.assertEqual(finished.status, SessionStatus.ORPHANED)
+        self.assertEqual(display_session_error(finished.last_error), "额度限制事件")
+
+    def test_finalize_orphans_other_account_quota_leftover(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "state")
+            registry.upsert_session(
+                TrackedSession(
+                    thread_id="thread-other-leftover",
+                    session_id="session-other-leftover",
+                    jsonl_path=None,
+                    cwd=str(root),
+                    source="cli",
+                    status=SessionStatus.RUNNING,
+                    confidence=DetectionConfidence.PERSISTED,
+                    first_seen_at=1,
+                    last_seen_at=1,
+                    account_id="account-personal",
+                    last_error="Codex 额度限制事件（turn.failed）",
+                    metadata={"quota_blocked": "1"},
+                )
+            )
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(
+                    auto_resume=False,
+                    account_id="account-work",
+                ),
+                app_server=_FakeAppServer(self._available_quota()),  # type: ignore[arg-type]
+                process_scanner=_FakeScanner(()),  # type: ignore[arg-type]
+            )
+
+            monitor.finalize_sessions(now=100)
+            leftover = registry.get_session("thread-other-leftover")
+            monitor.close()
+
+        self.assertEqual(leftover.status, SessionStatus.ORPHANED)
+        self.assertEqual(display_session_error(leftover.last_error), "额度限制事件")
+
+    def test_queued_with_auto_resume_disabled_returns_to_running_while_alive(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            path = root / "session.jsonl"
+            _write_session(path, "session-queued")
+            scanner = _FakeScanner(
+                (ProcessObservation(11, "start-11", root, ("codex",), (path,)),)
+            )
+            registry = MultiSessionRegistry(root / "state")
+            registry.upsert_session(
+                TrackedSession(
+                    thread_id="session-queued",
+                    session_id="session-queued",
+                    jsonl_path=str(path),
+                    cwd=str(root),
+                    source="cli",
+                    status=SessionStatus.QUEUED,
+                    confidence=DetectionConfidence.OPEN_FILE,
+                    first_seen_at=90,
+                    last_seen_at=100,
+                    pids=(11,),
+                    next_attempt_at=200,
+                    auto_resume=True,
+                    account_id="account-work",
+                    metadata={"quota_blocked": "1"},
+                )
+            )
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(
+                    auto_resume=False,
+                    account_id="account-work",
+                ),
+                session_root=root,
+                app_server=_FakeAppServer(self._available_quota()),  # type: ignore[arg-type]
+                process_scanner=scanner,  # type: ignore[arg-type]
+            )
+
+            monitor.finalize_sessions(now=110)
+            restored = registry.get_session("session-queued")
+            monitor.close()
+
+        self.assertEqual(restored.status, SessionStatus.RUNNING)
+        self.assertIsNone(restored.next_attempt_at)
+        self.assertEqual(restored.pids, (11,))
+
+    def test_queued_with_auto_resume_disabled_orphans_dead_resume_cycle(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "state")
+            registry.upsert_session(
+                TrackedSession(
+                    thread_id="thread-queued-dead",
+                    session_id="session-queued-dead",
+                    jsonl_path=None,
+                    cwd=str(root),
+                    source="cli",
+                    status=SessionStatus.QUEUED,
+                    confidence=DetectionConfidence.PERSISTED,
+                    first_seen_at=1,
+                    last_seen_at=1,
+                    next_attempt_at=200,
+                    auto_resume=True,
+                    resume_attempts=1,
+                    last_resume_result="quota_blocked",
+                    account_id="account-work",
+                    metadata={"quota_blocked": "1"},
+                )
+            )
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(
+                    auto_resume=False,
+                    account_id="account-work",
+                ),
+                app_server=_FakeAppServer(self._available_quota()),  # type: ignore[arg-type]
+                process_scanner=_FakeScanner(()),  # type: ignore[arg-type]
+            )
+
+            monitor.finalize_sessions(now=100)
+            dropped = registry.get_session("thread-queued-dead")
+            monitor.close()
+
+        self.assertEqual(dropped.status, SessionStatus.ORPHANED)
+        self.assertFalse(dropped.auto_resume)
+        self.assertIsNone(dropped.next_attempt_at)
 
     def test_daemon_lifecycle_can_start_dashboard(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

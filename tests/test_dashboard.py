@@ -1918,7 +1918,7 @@ assert.equal(scrolled[0][0], 'list');
                     jsonl_path=None,
                     cwd=str(root),
                     source="cli",
-                    status=SessionStatus.LIMIT_BLOCKED,
+                    status=SessionStatus.RUNNING,
                     confidence=DetectionConfidence.PERSISTED,
                     first_seen_at=90,
                     last_seen_at=100,
@@ -1931,6 +1931,191 @@ assert.equal(scrolled[0][0], 'list');
         error = state["sessions"][0]["last_error"]
         self.assertEqual(error, "历史会话状态")
         self.assertNotIn("自动恢复", error)
+
+    def test_expired_quota_leftover_is_not_listed_or_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "state")
+            old = time.time() - 25 * 3600
+            jsonl_path = root / "old.jsonl"
+            jsonl_path.write_text("{}\n", encoding="utf-8")
+            registry.upsert_session(
+                TrackedSession(
+                    thread_id="thread-old-quota",
+                    session_id="session-old-quota",
+                    jsonl_path=str(jsonl_path),
+                    cwd=str(root),
+                    source="cli",
+                    status=SessionStatus.ORPHANED,
+                    confidence=DetectionConfidence.PERSISTED,
+                    first_seen_at=old,
+                    last_seen_at=old,
+                    last_error="Codex 额度限制事件（turn.failed）",
+                    quota_blocked_at=old,
+                    metadata={"quota_blocked": "1"},
+                )
+            )
+
+            state = build_multi_dashboard_state({"personal": registry})
+
+        self.assertEqual(state["sessions"], [])
+        self.assertEqual(state["counts"].get("active", 0), 0)
+
+    def test_merges_same_session_threads_and_samples_hidden_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            registry = MultiSessionRegistry(root / "state")
+            session_id = "01a06f59-2375-7710-9f77-2edee6243627"
+            now = time.time()
+            hidden_path = str(root / "hidden-thread.jsonl")
+            primary_path = str(root / "primary-thread.jsonl")
+            Path(hidden_path).write_text("{}\n", encoding="utf-8")
+            Path(primary_path).write_text("{}\n", encoding="utf-8")
+            for index in range(6):
+                thread_id = session_id if index == 0 else f"{session_id}-t{index}"
+                registry.upsert_session(
+                    TrackedSession(
+                        thread_id=thread_id,
+                        session_id=session_id,
+                        jsonl_path=primary_path if index == 0 else (
+                            hidden_path if index == 1 else str(root / f"t{index}.jsonl")
+                        ),
+                        cwd=str(root),
+                        source="codex-tui",
+                        status=SessionStatus.RUNNING,
+                        confidence=DetectionConfidence.OPEN_FILE
+                        if index == 0
+                        else DetectionConfidence.PERSISTED,
+                        first_seen_at=now,
+                        last_seen_at=now + index,
+                        pids=(11,) if index == 0 else (),
+                        last_event_at=now + index,
+                    )
+                )
+            for index in range(2):
+                registry.upsert_session(
+                    TrackedSession(
+                        thread_id=f"empty-thread-{index}",
+                        session_id="",
+                        jsonl_path=str(root / f"empty-{index}.jsonl"),
+                        cwd=str(root),
+                        source="codex-tui",
+                        status=SessionStatus.RUNNING,
+                        confidence=DetectionConfidence.PERSISTED,
+                        first_seen_at=now,
+                        last_seen_at=now,
+                    )
+                )
+            speed = mock.Mock()
+            speed.snapshot.return_value = {
+                "sampled_at": now,
+                "window_seconds": 0,
+                "accounts": {},
+                "totals": {
+                    "tps": 0.0,
+                    "accounts": 0,
+                    "live_accounts": 0,
+                    "ttft_ms": None,
+                },
+            }
+
+            state = build_multi_dashboard_state(
+                {"personal": registry},
+                speed=speed,
+            )
+
+        sessions = state["sessions"]
+        merged = [
+            item for item in sessions if item.get("session_id") == session_id
+        ]
+        empty = [item for item in sessions if not item.get("session_id")]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(len(empty), 2)
+        self.assertEqual(len(sessions), 3)
+        self.assertEqual(merged[0]["thread_count"], 6)
+        self.assertEqual(merged[0]["thread_id"], session_id)
+        self.assertEqual(merged[0]["pids"], [11])
+        self.assertTrue(merged[0]["process_backed"])
+        self.assertIn(hidden_path, merged[0]["thread_log_paths"])
+        self.assertEqual(state["counts"]["active"], 3)
+        self.assertEqual(state["counts"]["process_backed"], 1)
+        account_counts = state["accounts"][0]["counts"]
+        self.assertEqual(account_counts["active"], 3)
+        sampled_paths = []
+        for call in speed.sample_sessions.call_args_list:
+            for item in call.args[0]:
+                sampled_paths.append(item.get("jsonl_path"))
+        self.assertIn(hidden_path, sampled_paths)
+        self.assertIn(primary_path, sampled_paths)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证线程数文案")
+    def test_session_table_shows_thread_count_without_duplicate_finished(
+        self,
+    ) -> None:
+        names = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const statusNames =") : _DASHBOARD_HTML.index(
+                "  const escapeHtml ="
+            )
+        ]
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const escapeHtml =") : _DASHBOARD_HTML.index(
+                "  const formatRelativeTime ="
+            )
+        ]
+        numbers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const formatNumber =") : _DASHBOARD_HTML.index(
+                "  // 中文注释：实时速度展示"
+            )
+        ]
+        status = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const statusClass =") : _DASHBOARD_HTML.index(
+                "  // 额度窗口按周期成行"
+            )
+        ]
+        sessions = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index(
+                "  const expandedSessionTables = new Set();"
+            ) : _DASHBOARD_HTML.index("  let selectedUsagePeriod = 'today';")
+        ]
+        dashboard_js = names + helpers + numbers + status + sessions
+        assertion = """
+const assert = require('node:assert/strict');
+const merged = {
+  session_id: 'sess-1',
+  thread_id: 'sess-1',
+  jsonl_path: '/tmp/session.jsonl',
+  source: 'codex-tui',
+  status: 'orphaned',
+  active: false,
+  pids: [],
+  process_backed: false,
+  thread_count: 6,
+  cwd: '/tmp',
+  last_event_type: 'turn.failed',
+  last_event_at: 1,
+  last_error: '额度限制事件'
+};
+const html = renderSessionTable([merged], 'codex');
+assert.ok(html.includes('共 6 个线程') || html.includes('6 threads'));
+assert.equal((html.match(/已结束/g) || []).length + (html.match(/Finished/g) || []).length, 1);
+assert.ok(!html.includes('额度受限'));
+assert.ok(!html.includes('limit_blocked'));
+"""
+        for language in ("zh", "en"):
+            with self.subTest(language=language):
+                localized = substitute(dashboard_js, language)
+                result = subprocess.run(
+                    [shutil.which("node"), "-e", localized + assertion],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if language == "zh":
+                    self.assertIn("共 ${threadCount} 个线程", localized)
+                else:
+                    self.assertIn("${threadCount} threads", localized)
+                    self.assertNotIn("共 ${threadCount} 个线程", localized)
 
 
 class AlertHistoryDashboardTests(unittest.TestCase):

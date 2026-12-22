@@ -504,6 +504,7 @@ def build_multi_dashboard_state(
                     provider_key=spec.product_id,
                     error=error,
                 )
+    sessions = _merge_duplicate_session_views(sessions)
     counts: dict[str, int] = {}
     for account in accounts_by_key.values():
         account["counts"] = {}
@@ -604,7 +605,26 @@ def apply_live_speed(
     accounts = state.get("accounts")
     # 中文注释：实时速度只从本地会话日志采样（每次状态请求一次），不读提示词。
     if isinstance(sessions, list):
-        speed.sample_sessions(sessions)
+        sampled: list[Any] = []
+        for session in sessions:
+            if not isinstance(session, Mapping):
+                continue
+            sampled.append(session)
+            extra_paths = session.get("thread_log_paths")
+            if not isinstance(extra_paths, list):
+                continue
+            for raw_path in extra_paths:
+                if not raw_path:
+                    continue
+                sampled.append(
+                    {
+                        "jsonl_path": raw_path,
+                        "account_id": session.get("account_id"),
+                        "account": session.get("account"),
+                        "product": session.get("product"),
+                    }
+                )
+        speed.sample_sessions(sampled)
     # 中文注释：Claude / Grok / Kimi / DSH / Command Code 的会话不一定在
     # ``sessions`` 里（没有活动进程就不入表），按 provider 目录直接找最近
     # 改动的会话文件补采，否则这些账号永远没有速度。补采必须沿用账号卡片
@@ -778,6 +798,96 @@ def _record_account_name(record: Mapping[str, Any]) -> str:
     if isinstance(account_name, str) and account_name.strip():
         return account_name.strip()
     return "codex"
+
+
+def _session_merge_rank(session: Mapping[str, Any]) -> tuple[int, int, int, int, float]:
+    """主行优先级：活动、有进程、主线程、有日志、最近活动。"""
+
+    thread_id = str(session.get("thread_id") or "")
+    session_id = str(session.get("session_id") or "")
+    activity = session.get("last_activity_at")
+    if activity is None:
+        activity = session.get("last_seen_at") or 0
+    try:
+        recency = -float(activity)
+    except (TypeError, ValueError):
+        recency = 0.0
+    return (
+        0 if session.get("active", True) else 1,
+        0 if session.get("process_backed") else 1,
+        0 if thread_id and thread_id == session_id else 1,
+        0 if session.get("jsonl_path") else 1,
+        recency,
+    )
+
+
+def _merge_session_thread_group(
+    group: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """把同一 session_id 的线程收成一行，并保留其余线程的日志路径。"""
+
+    ranked = sorted(group, key=_session_merge_rank)
+    primary = dict(ranked[0])
+    pids: list[Any] = []
+    seen_pids: set[Any] = set()
+    process_backed = False
+    extra_paths: list[str] = []
+    primary_path = str(primary.get("jsonl_path") or "")
+    seen_paths = {primary_path} if primary_path else set()
+    for item in ranked:
+        process_backed = process_backed or bool(item.get("process_backed"))
+        for pid in item.get("pids") or ():
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            pids.append(pid)
+        path = item.get("jsonl_path")
+        if not path:
+            continue
+        text = str(path)
+        if text in seen_paths:
+            continue
+        seen_paths.add(text)
+        extra_paths.append(text)
+    primary["pids"] = pids
+    primary["process_backed"] = process_backed
+    primary["thread_count"] = len(group)
+    primary["thread_log_paths"] = extra_paths
+    return primary
+
+
+def _merge_duplicate_session_views(
+    sessions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """同一账号、产品和 session_id 的多线程合并为一行；空 ID 不合并。"""
+
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    order: list[tuple[Any, ...]] = []
+    for index, session in enumerate(sessions):
+        session_id = str(session.get("session_id") or "").strip()
+        if session_id:
+            key: tuple[Any, ...] = (
+                "id",
+                _record_account_key(session),
+                str(session.get("product") or ""),
+                session_id,
+            )
+        else:
+            key = ("one", index)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(session)
+    merged: list[dict[str, Any]] = []
+    for key in order:
+        group = groups[key]
+        if len(group) == 1:
+            row = dict(group[0])
+            row.setdefault("thread_count", 1)
+            merged.append(row)
+            continue
+        merged.append(_merge_session_thread_group(group))
+    return merged
 
 
 def _quota_summary(
