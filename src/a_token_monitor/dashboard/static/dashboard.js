@@ -2897,6 +2897,7 @@
     const reasons = {
       credentials_expired: '凭据已过期或续期失败，显示上次成功读取的额度',
       rate_limited: '额度接口限流，退避期间显示上次成功读取的额度',
+      app_server_unavailable: 'Codex App Server 不可用，显示本地日志中的旧额度，实际用量可能更高',
       unavailable: '额度接口暂不可用，显示上次成功读取的额度'
     };
     const oldest = stale.reduce((a, b) => Number(a.observed_at) <= Number(b.observed_at) ? a : b);

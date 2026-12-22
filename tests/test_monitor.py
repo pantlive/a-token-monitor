@@ -65,6 +65,33 @@ class _FailingAppServer(_FakeAppServer):
         raise AppServerError("模拟网络不可达")
 
 
+class _RestartableAppServer(_FakeAppServer):
+    """可控制 process 状态和 start() 结果的假 App Server,用于测试自动重连。"""
+
+    def __init__(self, snapshot: QuotaSnapshot, start_results: list[object]) -> None:
+        super().__init__(snapshot)
+        self.process: object | None = None
+        self._start_results = list(start_results)
+        self.start_calls = 0
+
+    def start(self) -> None:
+        """按顺序消费预设结果：异常就抛出,否则把 process 设成给定对象。"""
+
+        self.start_calls += 1
+        if not self._start_results:
+            return
+        outcome = self._start_results.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        self.process = outcome
+
+    def list_threads(self) -> list[dict[str, object]]:
+        """记录对账调用次数,返回空的 App Server 活动列表。"""
+
+        self.reconcile_calls = getattr(self, "reconcile_calls", 0) + 1
+        return []
+
+
 class _FakeScanner:
     """可切换进程快照的扫描器。"""
 
@@ -1181,6 +1208,225 @@ class _LiveProcess:
         """返回 None 表示进程仍存活。"""
 
         return None
+
+
+class AppServerReconnectTests(unittest.TestCase):
+    """验证 App Server 断线后的自动重连、退避和强制刷新。"""
+
+    def _monitor(self, app_server: object) -> MultiSessionMonitor:
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        root = Path(temporary_directory.name)
+        session_root = root / "sessions"
+        session_root.mkdir()
+        registry = MultiSessionRegistry(root / "state")
+        return MultiSessionMonitor(
+            registry=registry,
+            config=MonitorConfig(auto_resume=False),
+            session_root=session_root,
+            app_server=app_server,  # type: ignore[arg-type]
+            process_scanner=_FakeScanner(()),  # type: ignore[arg-type]
+        )
+
+    def test_skips_restart_when_process_is_alive(self) -> None:
+        app_server = _RestartableAppServer(MonitorTests._available_quota(), [])
+        app_server.process = _LiveProcess()
+        monitor = self._monitor(app_server)
+
+        monitor._ensure_app_server(now=100)
+
+        self.assertEqual(app_server.start_calls, 0)
+
+    def test_reconnect_failure_schedules_backoff_without_forcing_refresh(self) -> None:
+        app_server = _RestartableAppServer(
+            MonitorTests._available_quota(),
+            [AppServerError("模拟重连失败")],
+        )
+        monitor = self._monitor(app_server)
+
+        monitor._ensure_app_server(now=100)
+
+        self.assertEqual(app_server.start_calls, 1)
+        self.assertEqual(app_server.read_count, 0)
+        self.assertEqual(monitor._app_server_reconnect_at, 130.0)
+        self.assertEqual(monitor._app_server_reconnect_backoff, 60.0)
+
+        # 退避期内不重试。
+        monitor._ensure_app_server(now=110)
+        self.assertEqual(app_server.start_calls, 1)
+
+        # 退避结束后再次尝试。
+        monitor._ensure_app_server(now=131)
+        self.assertEqual(app_server.start_calls, 2)
+
+    def test_reconnect_success_forces_refresh_and_reconcile(self) -> None:
+        app_server = _RestartableAppServer(
+            MonitorTests._available_quota(),
+            [_LiveProcess()],
+        )
+        monitor = self._monitor(app_server)
+        monitor._last_quota_at = 50  # 距离上次刷新很近,确认是被强制触发的。
+
+        monitor._ensure_app_server(now=100)
+
+        self.assertEqual(app_server.start_calls, 1)
+        self.assertEqual(app_server.read_count, 1)
+        self.assertEqual(app_server.reconcile_calls, 1)
+        self.assertEqual(monitor._app_server_reconnect_backoff, 30.0)
+        self.assertEqual(monitor._app_server_reconnect_at, 0.0)
+
+    def test_start_without_error_but_still_no_process_keeps_backing_off(self) -> None:
+        """兼容没有 process 属性的假 App Server：start() 不报错也不能当成重连成功。"""
+
+        app_server = _FakeAppServer(MonitorTests._available_quota())
+        monitor = self._monitor(app_server)
+
+        monitor._ensure_app_server(now=100)
+
+        self.assertEqual(app_server.read_count, 0)
+        self.assertGreater(monitor._app_server_reconnect_at, 100)
+
+
+class QuotaFreshnessTests(unittest.TestCase):
+    """验证 refresh_quota 在 App Server 失败时如何选择、标注过期额度。"""
+
+    def test_marks_quota_stale_once_fallback_exceeds_max_age(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            session_root = root / "sessions"
+            session_root.mkdir()
+            path = session_root / "one.jsonl"
+            path.write_text(
+                '{"timestamp":100,"type":"token_count",'
+                '"rate_limits":{"primary":{"used_percent":55,'
+                '"window_minutes":300,"resets_at":200}}}\n',
+                encoding="utf-8",
+            )
+            scanner = _FakeScanner(
+                (ProcessObservation(11, "start-11", root, ("codex",), (path,)),)
+            )
+            registry = MultiSessionRegistry(root / "state")
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(auto_resume=False, fallback_max_age=60.0),
+                session_root=session_root,
+                app_server=_FailingAppServer(MonitorTests._available_quota()),  # type: ignore[arg-type]
+                process_scanner=scanner,  # type: ignore[arg-type]
+            )
+
+            snapshot = monitor.refresh_quota(force=True, now=1000)
+            health = monitor.quota_health()
+
+        self.assertEqual(snapshot.metadata.get("stale"), "1")
+        self.assertEqual(snapshot.metadata.get("stale_reason"), "app_server_unavailable")
+        self.assertEqual(snapshot.observed_at, 100)
+        self.assertFalse(health["is_current"])
+        self.assertIsNone(health["last_success_at"])
+
+    def test_keeps_newer_existing_snapshot_instead_of_older_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            session_root = root / "sessions"
+            session_root.mkdir()
+            # JSONL 快照故意比已有快照旧。
+            path = session_root / "one.jsonl"
+            path.write_text(
+                '{"timestamp":50,"type":"token_count",'
+                '"rate_limits":{"primary":{"used_percent":10,'
+                '"window_minutes":300,"resets_at":200}}}\n',
+                encoding="utf-8",
+            )
+            scanner = _FakeScanner(
+                (ProcessObservation(11, "start-11", root, ("codex",), (path,)),)
+            )
+            registry = MultiSessionRegistry(root / "state")
+            newer_existing = QuotaSnapshot(
+                observed_at=900,
+                windows=(QuotaWindow("codex", "primary", 70, 300, 1000),),
+                source="app-server",
+            )
+            registry.save_quota(newer_existing)
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(auto_resume=False, fallback_max_age=10_000.0),
+                session_root=session_root,
+                app_server=_FailingAppServer(MonitorTests._available_quota()),  # type: ignore[arg-type]
+                process_scanner=scanner,  # type: ignore[arg-type]
+            )
+
+            snapshot = monitor.refresh_quota(force=True, now=950)
+
+        self.assertEqual(snapshot.observed_at, 900)
+        self.assertEqual(snapshot.window("codex", "primary").used_percent, 70)
+
+    def test_fresh_fallback_still_counts_as_success(self) -> None:
+        """回归：既有行为（新鲜回退仍标记为当前成功）不应被过期判断破坏。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            session_root = root / "sessions"
+            session_root.mkdir()
+            path = session_root / "one.jsonl"
+            path.write_text(
+                '{"timestamp":100,"type":"token_count",'
+                '"rate_limits":{"primary":{"used_percent":55,'
+                '"window_minutes":300,"resets_at":200}}}\n',
+                encoding="utf-8",
+            )
+            scanner = _FakeScanner(
+                (ProcessObservation(11, "start-11", root, ("codex",), (path,)),)
+            )
+            registry = MultiSessionRegistry(root / "state")
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(auto_resume=False, fallback_max_age=600.0),
+                session_root=session_root,
+                app_server=_FailingAppServer(MonitorTests._available_quota()),  # type: ignore[arg-type]
+                process_scanner=scanner,  # type: ignore[arg-type]
+            )
+
+            snapshot = monitor.refresh_quota(force=True, now=110)
+            health = monitor.quota_health()
+
+        self.assertNotIn("stale", snapshot.metadata)
+        self.assertTrue(health["is_current"])
+        self.assertEqual(health["last_success_at"], 110)
+
+    def test_recovery_clears_stale_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            session_root = root / "sessions"
+            session_root.mkdir()
+            path = session_root / "one.jsonl"
+            path.write_text(
+                '{"timestamp":100,"type":"token_count",'
+                '"rate_limits":{"primary":{"used_percent":55,'
+                '"window_minutes":300,"resets_at":200}}}\n',
+                encoding="utf-8",
+            )
+            scanner = _FakeScanner(
+                (ProcessObservation(11, "start-11", root, ("codex",), (path,)),)
+            )
+            registry = MultiSessionRegistry(root / "state")
+            app_server = _FailingAppServer(MonitorTests._available_quota())
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(auto_resume=False, fallback_max_age=60.0),
+                session_root=session_root,
+                app_server=app_server,  # type: ignore[arg-type]
+                process_scanner=scanner,  # type: ignore[arg-type]
+            )
+            stale = monitor.refresh_quota(force=True, now=1000)
+            self.assertEqual(stale.metadata.get("stale"), "1")
+
+            # App Server 恢复,真实读取成功。
+            app_server.read_rate_limits = (  # type: ignore[method-assign]
+                lambda now=None: MonitorTests._available_quota()
+            )
+            recovered = monitor.refresh_quota(force=True, now=1001)
+
+        self.assertNotIn("stale", recovered.metadata)
+        self.assertEqual(recovered.source, "app-server")
 
 
 class MonitorConfigRetentionTests(unittest.TestCase):

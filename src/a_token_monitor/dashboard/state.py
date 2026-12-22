@@ -914,6 +914,17 @@ def _quota_summary(
         # 中文注释：预测固定使用快照的观察时间，页面刷新时不会因为「现在」变化
         # 而让同一份额度数据反复改口。
         projection = project_quota_exhaustion(window, snapshot.observed_at)
+        projection_status = projection.status
+        projected_exhausted_at = projection.projected_exhausted_at
+        if (
+            now is not None
+            and projected_exhausted_at is not None
+            and projected_exhausted_at < now
+        ):
+            # 中文注释：预计用完的时间已经过去却还没被新数据刷新掉，
+            # 这是过期预测，不能再当成「即将用完」展示。
+            projection_status = "unknown"
+            projected_exhausted_at = None
         day_start_used: float | None = None
         today_used: float | None = None
         baseline = (
@@ -942,8 +953,8 @@ def _quota_summary(
                 "period": quota_period(window),
                 "period_label": quota_period_label(quota_period(window)),
                 "duration_label": quota_window_duration(window),
-                "projection_status": projection.status,
-                "projected_exhausted_at": projection.projected_exhausted_at,
+                "projection_status": projection_status,
+                "projected_exhausted_at": projected_exhausted_at,
                 # 中文注释：今日值来自已保存的最高水位；缺失基线时不画第二段。
                 "day_start_used_percent": day_start_used,
                 "today_used_percent": today_used,

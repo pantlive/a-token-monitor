@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .process_backend import launch_command
+from collections import deque
+
+from .process_backend import environment_with_node_path, launch_command
 from .quota import QuotaSnapshot, parse_rate_limits_result
 
 
@@ -64,26 +66,39 @@ class AppServerClient:
         self._write_lock = threading.Lock()
         self._next_id = 1
         self._reader_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
         self._reader_error: str | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=60)
+        self._generation = 0
         self._closed = False
 
     def start(self) -> None:
-        """启动并完成 App Server 初始化握手。"""
+        """启动并完成 App Server 初始化握手；旧进程已退出时先清理再启动。"""
 
         if self.process is not None:
-            return
+            if self.process.poll() is None:
+                return
+            self._cleanup_dead_process()
         command = launch_command(
             self.config.codex_path,
             "app-server",
             "--listen",
             "stdio://",
         )
+        # 中文注释：每次启动都换新队列和待处理表，旧读取线程靠 generation
+        # 校验，不会把残留消息写进这一轮的队列。
+        self._messages = queue.Queue()
+        self._pending = {}
+        self._reader_error = None
+        self._stderr_tail = deque(maxlen=60)
+        self._generation += 1
+        generation = self._generation
         try:
             self.process = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 bufsize=1,
@@ -95,10 +110,18 @@ class AppServerClient:
         self._closed = False
         self._reader_thread = threading.Thread(
             target=self._read_loop,
+            args=(generation,),
             name="codex-app-server-reader",
             daemon=True,
         )
         self._reader_thread.start()
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_loop,
+            args=(generation,),
+            name="codex-app-server-stderr",
+            daemon=True,
+        )
+        self._stderr_thread.start()
         try:
             self.request(
                 "initialize",
@@ -117,7 +140,7 @@ class AppServerClient:
             raise
 
     def close(self) -> None:
-        """关闭 App Server 子进程和读取线程。"""
+        """关闭 App Server 子进程和读取线程；主动关闭不算异常退出。"""
 
         self._closed = True
         process = self.process
@@ -139,6 +162,20 @@ class AppServerClient:
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=1)
         self._reader_thread = None
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
+        self._stderr_thread = None
+
+    def _cleanup_dead_process(self) -> None:
+        """旧进程已经退出：回收读取线程和句柄，不触发 close() 的主动关闭语义。"""
+
+        self.process = None
+        if self._reader_thread is not None:
+            self._reader_thread.join(timeout=1)
+        self._reader_thread = None
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
+        self._stderr_thread = None
 
     def __enter__(self) -> "AppServerClient":
         """进入上下文并启动连接。"""
@@ -164,8 +201,10 @@ class AppServerClient:
     ) -> Mapping[str, Any]:
         """发送 JSON-RPC 请求并返回 result 对象。"""
 
-        if self.process is None or self.process.poll() is not None:
+        if self.process is None:
             raise AppServerError("Codex App Server 尚未运行")
+        if self.process.poll() is not None:
+            raise AppServerError(self._exit_error_message(self.process))
         wait_timeout = timeout if timeout is not None else self.config.request_timeout
         with self._request_lock:
             request_id = self._next_id
@@ -183,10 +222,16 @@ class AppServerClient:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise AppServerError(f"App Server 请求超时: {method}")
+                # 中文注释：短轮询等待，进程中途退出时不用等满整个超时才报错。
+                poll_interval = min(remaining, 0.5)
                 try:
-                    message = self._messages.get(timeout=remaining)
-                except queue.Empty as error:
-                    raise AppServerError(f"App Server 请求超时: {method}") from error
+                    message = self._messages.get(timeout=poll_interval)
+                except queue.Empty:
+                    process = self.process
+                    if process is not None and process.poll() is not None:
+                        raise AppServerError(self._exit_error_message(process))
+                    message = None
+                    continue
                 if "id" not in message:
                     self._dispatch_notification(message)
                     message = None
@@ -215,13 +260,13 @@ class AppServerClient:
         return parse_rate_limits_result(result, observed_at=observed_at)
 
     def _environment(self) -> dict[str, str] | None:
-        """为当前账号构造子进程环境，隔离 ``CODEX_HOME``。"""
+        """为当前账号构造子进程环境：隔离 ``CODEX_HOME``，按需补全 node PATH。"""
 
-        if self.config.codex_home is None:
-            return None
-        environment = dict(os.environ)
-        environment["CODEX_HOME"] = str(self.config.codex_home.expanduser())
-        return environment
+        environment: dict[str, str] | None = None
+        if self.config.codex_home is not None:
+            environment = dict(os.environ)
+            environment["CODEX_HOME"] = str(self.config.codex_home.expanduser())
+        return environment_with_node_path(self.config.codex_path, environment)
 
     def list_threads(
         self,
@@ -298,26 +343,53 @@ class AppServerClient:
             except (BrokenPipeError, OSError) as error:
                 raise AppServerError("写入 App Server 失败") from error
 
-    def _read_loop(self) -> None:
-        """后台读取 App Server 的 JSONL 输出。"""
+    def _read_loop(self, generation: int) -> None:
+        """后台读取 App Server 的 JSONL 输出；generation 防止旧线程写入新队列。"""
 
         process = self.process
         if process is None or process.stdout is None:
             return
         try:
             for line in process.stdout:
+                if generation != self._generation:
+                    return
                 try:
                     message = json.loads(line)
                 except json.JSONDecodeError:
                     self.logger.debug("忽略 App Server 非 JSON 输出")
                     continue
-                if isinstance(message, Mapping):
+                if isinstance(message, Mapping) and generation == self._generation:
                     self._messages.put(message)
         except (OSError, ValueError) as error:
             self._reader_error = str(error)
         finally:
-            if not self._closed:
+            if not self._closed and generation == self._generation:
                 self._messages.put({"method": "app-server/closed", "params": {}})
+
+    def _stderr_loop(self, generation: int) -> None:
+        """后台持续读取 stderr，只保留末尾少量内容，避免管道阻塞。"""
+
+        process = self.process
+        if process is None or process.stderr is None:
+            return
+        try:
+            for line in process.stderr:
+                if generation != self._generation:
+                    return
+                self._stderr_tail.append(line.rstrip("\n"))
+        except (OSError, ValueError):
+            pass
+
+    def _exit_error_message(self, process: "subprocess.Popen[str]") -> str:
+        """组装进程异常退出的报错，附带退出码和截断后的 stderr。"""
+
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=0.5)
+        tail = "\n".join(self._stderr_tail)
+        if len(tail) > 2000:
+            tail = tail[-2000:]
+        suffix = f": {tail}" if tail else ""
+        return f"Codex App Server 已退出（退出码 {process.returncode}）{suffix}"
 
     def _dispatch_notification(self, message: Mapping[str, Any]) -> None:
         """把通知交给调用方，并维护额度稀疏更新。"""

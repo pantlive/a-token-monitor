@@ -711,6 +711,9 @@ def merge_sparse_update(
     for key in _RESET_CREDIT_METADATA_KEYS:
         if key in update_snapshot.metadata:
             metadata[key] = update_snapshot.metadata[key]
+    # 中文注释：实时通知说明连接已经恢复，清掉上一轮标记的过期提示。
+    metadata.pop("stale", None)
+    metadata.pop("stale_reason", None)
     return QuotaSnapshot(
         observed_at=observed_at,
         windows=tuple(merged.values()),

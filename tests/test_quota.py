@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
 
 from a_token_monitor.local_time import local_day_key, local_day_start
 from a_token_monitor.quota import (
@@ -250,6 +251,42 @@ class QuotaParserTests(unittest.TestCase):
         )
         self.assertEqual(replaced.metadata["reset_credits_available"], "1")
         self.assertEqual(replaced.metadata["reset_credits_nearest_expires_at"], "9000")
+
+    def test_merge_sparse_update_clears_stale_markers(self) -> None:
+        """实时通知说明连接已恢复,合并结果不能继续带着上一轮的过期标记。"""
+
+        previous = replace(
+            parse_rate_limits_result(
+                {
+                    "rateLimits": {
+                        "primary": {
+                            "usedPercent": 10,
+                            "windowDurationMins": 300,
+                            "resetsAt": 200,
+                        }
+                    }
+                },
+                observed_at=100,
+            ),
+            metadata={"stale": "1", "stale_reason": "app_server_unavailable"},
+        )
+
+        updated = merge_sparse_update(
+            previous,
+            {
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 30,
+                        "windowDurationMins": 300,
+                        "resetsAt": 200,
+                    }
+                }
+            },
+            observed_at=150,
+        )
+
+        self.assertNotIn("stale", updated.metadata)
+        self.assertNotIn("stale_reason", updated.metadata)
 
     def test_reset_credit_batches_have_period_sorted_by_expiry(self) -> None:
         snapshot = parse_rate_limits_result(

@@ -9,7 +9,7 @@ import signal
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -33,7 +33,7 @@ from .multi_models import (
     SessionStatus,
     TrackedSession,
 )
-from .process_backend import launch_command
+from .process_backend import environment_with_node_path, launch_command
 from .quota import QuotaSnapshot, merge_sparse_update
 from .quota_fallback import JsonlQuotaFallbackReader, recent_session_paths
 from .providers import PROVIDER_SPECS, resolve_provider_homes
@@ -242,6 +242,9 @@ class MultiSessionMonitor:
         self._last_quota_success_at: float | None = None
         self._last_quota_error: str | None = None
         self._last_reconcile_at: float | None = None
+        # 中文注释：App Server 自动重连的退避状态，成功一次就清零。
+        self._app_server_reconnect_backoff: float = 30.0
+        self._app_server_reconnect_at: float = 0.0
         self._active_app_threads: set[str] = set()
         self._app_thread_status: dict[str, AppServerThread] = {}
         self._resume_workers: dict[str, _ResumeWorker] = {}
@@ -431,6 +434,7 @@ class MultiSessionMonitor:
         current_time = now if now is not None else time.time()
         if not self._started:
             self.start()
+        self._ensure_app_server(current_time)
         self.app_server.drain_notifications()
         if (
             self._last_quota_at is None
@@ -462,6 +466,47 @@ class MultiSessionMonitor:
         else:
             tracker.record_success(key)
 
+    def _ensure_app_server(self, now: float) -> None:
+        """检测 App Server 进程是否已经退出或从未就绪，按退避自动重连。
+
+        只有真实进程不存在或已退出时才重启；进程还在、只是单次请求超时的
+        情况不在这里处理。重连成功后立即强制刷新额度并重新对账会话，
+        失败则按指数退避重试，不中断本轮扫描。
+        """
+
+        process = getattr(self.app_server, "process", None)
+        if process is not None and process.poll() is None:
+            return
+        if now < self._app_server_reconnect_at:
+            return
+        try:
+            self.app_server.start()
+        except AppServerError as error:
+            self.logger.warning(
+                "App Server 重连失败，%.0f 秒后重试: %s",
+                self._app_server_reconnect_backoff,
+                error,
+            )
+            self._app_server_reconnect_at = now + self._app_server_reconnect_backoff
+            self._app_server_reconnect_backoff = min(
+                self._app_server_reconnect_backoff * 2, 600.0
+            )
+            return
+        new_process = getattr(self.app_server, "process", None)
+        if new_process is None or new_process.poll() is not None:
+            # start() 没有抛错，但进程仍不可用（例如测试用的假 App Server 没有
+            # process 属性）：按退避继续尝试，不算重连成功，不强制刷新。
+            self._app_server_reconnect_at = now + self._app_server_reconnect_backoff
+            self._app_server_reconnect_backoff = min(
+                self._app_server_reconnect_backoff * 2, 600.0
+            )
+            return
+        self._app_server_reconnect_backoff = 30.0
+        self._app_server_reconnect_at = 0.0
+        self.logger.info("App Server 已重新连接，强制刷新额度并重新对账会话")
+        self.refresh_quota(force=True, now=now)
+        self.reconcile_threads(now=now)
+
     def refresh_quota(
         self,
         force: bool = False,
@@ -480,8 +525,39 @@ class MultiSessionMonitor:
             snapshot = self.app_server.read_rate_limits(now=current_time)
         except AppServerError as error:
             fallback = self._read_fallback_quota(current_time)
-            if fallback is not None:
-                self._set_quota(fallback)
+            existing = self.quota
+            chosen = fallback
+            if (
+                fallback is not None
+                and existing is not None
+                and existing.observed_at >= fallback.observed_at
+            ):
+                # 中文注释：现有快照比这次读到的回退快照更新，保留较新的一份，
+                # 不能用更旧的回退数据覆盖它。
+                chosen = existing
+            if chosen is not None:
+                age = current_time - chosen.observed_at
+                if age > self.config.fallback_max_age:
+                    stale_snapshot = replace(
+                        chosen,
+                        metadata={
+                            **chosen.metadata,
+                            "stale": "1",
+                            "stale_reason": "app_server_unavailable",
+                        },
+                    )
+                    self._set_quota(stale_snapshot)
+                    self._quota_is_current = False
+                    self._last_quota_error = sanitize_error(error)
+                    self._last_quota_at = current_time
+                    self.logger.warning(
+                        "App Server 额度查询失败且本地快照已过期（%.0f 秒前），"
+                        "标记为过期: %s",
+                        age,
+                        error,
+                    )
+                    return stale_snapshot
+                self._set_quota(chosen)
                 self._quota_is_current = True
                 self._last_quota_success_at = current_time
                 # 中文注释：fallback 成功仍保留 App Server 的错误原因，
@@ -492,7 +568,7 @@ class MultiSessionMonitor:
                     error,
                 )
                 self._last_quota_at = current_time
-                return fallback
+                return chosen
             self.logger.warning("主动查询额度失败，保留上次快照: %s", error)
             self._quota_is_current = False
             self._last_quota_error = sanitize_error(error)
@@ -1783,13 +1859,13 @@ class MultiSessionMonitor:
         )
 
     def _environment(self) -> dict[str, str] | None:
-        """为当前账号构造 Codex 子进程环境。"""
+        """为当前账号构造 Codex 子进程环境：隔离 CODEX_HOME，按需补全 node PATH。"""
 
-        if self.config.codex_home is None:
-            return None
-        environment = dict(os.environ)
-        environment["CODEX_HOME"] = str(self.config.codex_home.expanduser())
-        return environment
+        environment: dict[str, str] | None = None
+        if self.config.codex_home is not None:
+            environment = dict(os.environ)
+            environment["CODEX_HOME"] = str(self.config.codex_home.expanduser())
+        return environment_with_node_path(self.config.codex_path, environment)
 
     def _remove_finished_workers(self) -> None:
         """清理已退出后台线程，使下一个队列项可以获得槽位。"""
