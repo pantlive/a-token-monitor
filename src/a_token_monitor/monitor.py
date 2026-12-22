@@ -507,6 +507,38 @@ class MultiSessionMonitor:
         self.refresh_quota(force=True, now=now)
         self.reconcile_threads(now=now)
 
+    def _mark_quota_stale(
+        self,
+        snapshot: QuotaSnapshot,
+        current_time: float,
+        error: AppServerError,
+        *,
+        no_fallback: bool = False,
+    ) -> QuotaSnapshot:
+        """把快照标记为过期并持久化，保留原始 observed_at，不更新成功时间。"""
+
+        age = current_time - snapshot.observed_at
+        stale_snapshot = replace(
+            snapshot,
+            metadata={
+                **snapshot.metadata,
+                "stale": "1",
+                "stale_reason": "app_server_unavailable",
+            },
+        )
+        self._set_quota(stale_snapshot)
+        self._quota_is_current = False
+        self._last_quota_error = sanitize_error(error)
+        self._last_quota_at = current_time
+        reason_suffix = "，且没有新的回退数据" if no_fallback else ""
+        self.logger.warning(
+            "App Server 额度查询失败且本地快照已过期（%.0f 秒前）%s，标记为过期: %s",
+            age,
+            reason_suffix,
+            error,
+        )
+        return stale_snapshot
+
     def refresh_quota(
         self,
         force: bool = False,
@@ -538,25 +570,7 @@ class MultiSessionMonitor:
             if chosen is not None:
                 age = current_time - chosen.observed_at
                 if age > self.config.fallback_max_age:
-                    stale_snapshot = replace(
-                        chosen,
-                        metadata={
-                            **chosen.metadata,
-                            "stale": "1",
-                            "stale_reason": "app_server_unavailable",
-                        },
-                    )
-                    self._set_quota(stale_snapshot)
-                    self._quota_is_current = False
-                    self._last_quota_error = sanitize_error(error)
-                    self._last_quota_at = current_time
-                    self.logger.warning(
-                        "App Server 额度查询失败且本地快照已过期（%.0f 秒前），"
-                        "标记为过期: %s",
-                        age,
-                        error,
-                    )
-                    return stale_snapshot
+                    return self._mark_quota_stale(chosen, current_time, error)
                 self._set_quota(chosen)
                 self._quota_is_current = True
                 self._last_quota_success_at = current_time
@@ -569,6 +583,16 @@ class MultiSessionMonitor:
                 )
                 self._last_quota_at = current_time
                 return chosen
+            if existing is not None:
+                # 中文注释：没有新的回退数据（例如会话已归档、本地没有额度
+                # 事件），但已有旧快照：仍要按超龄判断是否过期，不能让几
+                # 小时前的额度一直显示成当前值；未过期时保持原有行为，不能
+                # 当成一次成功读取。
+                age = current_time - existing.observed_at
+                if age > self.config.fallback_max_age:
+                    return self._mark_quota_stale(
+                        existing, current_time, error, no_fallback=True
+                    )
             self.logger.warning("主动查询额度失败，保留上次快照: %s", error)
             self._quota_is_current = False
             self._last_quota_error = sanitize_error(error)

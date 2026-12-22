@@ -1210,6 +1210,18 @@ class _LiveProcess:
         return None
 
 
+class _ExitedProcess:
+    """模拟已经退出（而不是从未启动）的 App Server 子进程。"""
+
+    def __init__(self, returncode: int = 1) -> None:
+        self.returncode = returncode
+
+    def poll(self) -> int:
+        """返回退出码，表示进程已经退出。"""
+
+        return self.returncode
+
+
 class AppServerReconnectTests(unittest.TestCase):
     """验证 App Server 断线后的自动重连、退避和强制刷新。"""
 
@@ -1285,6 +1297,45 @@ class AppServerReconnectTests(unittest.TestCase):
 
         self.assertEqual(app_server.read_count, 0)
         self.assertGreater(monitor._app_server_reconnect_at, 100)
+
+    def test_run_once_reconnects_after_process_exit_and_forces_refresh(self) -> None:
+        """验收标准：App Server 运行中途退出后，run_once 能自动恢复，无需重启监控。"""
+
+        app_server = _RestartableAppServer(
+            MonitorTests._available_quota(), [_LiveProcess()]
+        )
+        app_server.process = _ExitedProcess()
+        monitor = self._monitor(app_server)
+        monitor._started = True
+        monitor._last_quota_at = 50  # 距离上次刷新很近，确认是被强制触发的。
+
+        monitor.run_once(now=100)
+
+        self.assertEqual(app_server.start_calls, 1)
+        self.assertEqual(app_server.read_count, 1)
+        self.assertGreaterEqual(app_server.reconcile_calls, 1)
+        self.assertEqual(monitor._app_server_reconnect_backoff, 30.0)
+        self.assertEqual(monitor._app_server_reconnect_at, 0.0)
+
+    def test_run_once_keeps_scanning_when_reconnect_fails(self) -> None:
+        """重连失败不能中断本轮扫描：run_once 要正常跑完，不抛异常。"""
+
+        app_server = _RestartableAppServer(
+            MonitorTests._available_quota(),
+            [AppServerError("模拟重连失败")],
+        )
+        app_server.process = _ExitedProcess()
+        monitor = self._monitor(app_server)
+        monitor._started = True
+
+        monitor.run_once(now=100)
+
+        self.assertEqual(app_server.start_calls, 1)
+        self.assertEqual(monitor._app_server_reconnect_at, 130.0)
+        self.assertEqual(monitor._app_server_reconnect_backoff, 60.0)
+        # 重连失败也不能跳过本轮扫描里其他本就会执行的步骤。
+        self.assertEqual(app_server.reconcile_calls, 1)
+        self.assertEqual(monitor._last_quota_at, 100)
 
 
 class QuotaFreshnessTests(unittest.TestCase):
@@ -1391,6 +1442,75 @@ class QuotaFreshnessTests(unittest.TestCase):
         self.assertNotIn("stale", snapshot.metadata)
         self.assertTrue(health["is_current"])
         self.assertEqual(health["last_success_at"], 110)
+
+    def test_marks_existing_snapshot_stale_when_no_fallback_available(self) -> None:
+        """回退为空（没有任何 JSONL 额度事件）时，旧快照超龄也要标记过期。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            session_root = root / "sessions"
+            session_root.mkdir()
+            registry = MultiSessionRegistry(root / "state")
+            old_existing = QuotaSnapshot(
+                observed_at=100,
+                windows=(QuotaWindow("codex", "primary", 63, 300, 200),),
+                source="app-server",
+            )
+            registry.save_quota(old_existing)
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(auto_resume=False, fallback_max_age=60.0),
+                session_root=session_root,
+                app_server=_FailingAppServer(MonitorTests._available_quota()),  # type: ignore[arg-type]
+                process_scanner=_FakeScanner(()),  # type: ignore[arg-type]
+            )
+
+            snapshot = monitor.refresh_quota(force=True, now=1000)
+            health = monitor.quota_health()
+            persisted = registry.load_quota()
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot.metadata.get("stale"), "1")
+        self.assertEqual(snapshot.metadata.get("stale_reason"), "app_server_unavailable")
+        self.assertEqual(snapshot.observed_at, 100)
+        self.assertFalse(health["is_current"])
+        self.assertIsNone(health["last_success_at"])
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(persisted.metadata.get("stale"), "1")
+
+    def test_fresh_existing_snapshot_without_fallback_not_marked_success(self) -> None:
+        """回退为空但现有快照还新鲜时，保持原有行为，不能当成一次成功读取。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            session_root = root / "sessions"
+            session_root.mkdir()
+            registry = MultiSessionRegistry(root / "state")
+            fresh_existing = QuotaSnapshot(
+                observed_at=950,
+                windows=(QuotaWindow("codex", "primary", 63, 300, 200),),
+                source="app-server",
+            )
+            registry.save_quota(fresh_existing)
+            monitor = MultiSessionMonitor(
+                registry=registry,
+                config=MonitorConfig(auto_resume=False, fallback_max_age=600.0),
+                session_root=session_root,
+                app_server=_FailingAppServer(MonitorTests._available_quota()),  # type: ignore[arg-type]
+                process_scanner=_FakeScanner(()),  # type: ignore[arg-type]
+            )
+
+            snapshot = monitor.refresh_quota(force=True, now=1000)
+            health = monitor.quota_health()
+
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot.observed_at, 950)
+        self.assertNotIn("stale", snapshot.metadata)
+        self.assertFalse(health["is_current"])
+        self.assertIsNone(health["last_success_at"])
 
     def test_recovery_clears_stale_marker(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

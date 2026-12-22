@@ -124,6 +124,52 @@ class AppServerRestartTests(unittest.TestCase):
         script.chmod(0o755)
         return script
 
+    @staticmethod
+    def _write_echo_server_script(directory: Path) -> Path:
+        """写一个能完成 ``initialize`` 握手、并应答额度查询的最小假 App Server。
+
+        持续从 stdin 读取 JSON-RPC 请求直到管道关闭，模拟真实 App Server 在
+        连接建立后保持运行，而不是立即退出。
+        """
+
+        script = directory / "fake-app-server.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "import sys\n"
+            "\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    try:\n"
+            "        message = json.loads(line)\n"
+            "    except ValueError:\n"
+            "        continue\n"
+            "    message_id = message.get('id')\n"
+            "    if message_id is None:\n"
+            "        continue\n"
+            "    if message.get('method') == 'account/rateLimits/read':\n"
+            "        result = {\n"
+            "            'planType': 'plus',\n"
+            "            'rateLimits': {\n"
+            "                'limitId': 'codex',\n"
+            "                'primary': {\n"
+            "                    'usedPercent': 5,\n"
+            "                    'windowDurationMins': 300,\n"
+            "                    'resetsAt': 100,\n"
+            "                },\n"
+            "            },\n"
+            "        }\n"
+            "    else:\n"
+            "        result = {}\n"
+            "    sys.stdout.write(json.dumps({'id': message_id, 'result': result}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
     def test_start_fails_fast_with_stderr_when_process_exits_immediately(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             script = self._write_exit_script(Path(temporary_directory), "codex: boom")
@@ -138,7 +184,9 @@ class AppServerRestartTests(unittest.TestCase):
         self.assertLess(elapsed, 5.0)
         self.assertIn("boom", str(context.exception))
 
-    def test_can_restart_after_previous_process_exited(self) -> None:
+    def test_start_after_handshake_failure_leaves_process_none(self) -> None:
+        """握手失败时 close() 会回收进程：self.process 不该让 start() 误判仍在运行。"""
+
         with tempfile.TemporaryDirectory() as temporary_directory:
             script = self._write_exit_script(Path(temporary_directory), "codex: boom")
             client = AppServerClient(
@@ -146,25 +194,59 @@ class AppServerRestartTests(unittest.TestCase):
             )
             with self.assertRaises(AppServerError):
                 client.start()
-            # 旧进程已经退出：self.process 不是 None 不该让 start() 直接当成仍在运行。
             with self.assertRaises(AppServerError):
                 client.start()
 
         self.assertIsNone(client.process)
 
-    def test_old_queue_does_not_leak_into_new_connection(self) -> None:
+    def test_can_restart_and_serve_requests_after_process_crashes(self) -> None:
+        """握手成功后运行中途被杀掉（不经过 close()）：start() 要能清理旧进程、
+        建立新连接，并且新连接能正常处理请求。"""
+
         with tempfile.TemporaryDirectory() as temporary_directory:
-            script = self._write_exit_script(Path(temporary_directory), "codex: boom")
+            script = self._write_echo_server_script(Path(temporary_directory))
             client = AppServerClient(
                 AppServerConfig(codex_path=str(script), request_timeout=5.0)
             )
-            with self.assertRaises(AppServerError):
-                client.start()
+            client.start()
+            first_process = client.process
+            self.assertIsNotNone(first_process)
+            assert first_process is not None
+
+            # 模拟 App Server 运行中途被杀掉退出，而不是通过 close() 主动关闭。
+            first_process.kill()
+            first_process.wait(timeout=5)
+
+            client.start()
+            try:
+                self.assertIsNotNone(client.process)
+                self.assertIsNot(client.process, first_process)
+                snapshot = client.read_rate_limits(now=1000)
+            finally:
+                client.close()
+
+        self.assertEqual(snapshot.window("codex", "primary").used_percent, 5)
+
+    def test_old_queue_does_not_leak_after_process_crashes(self) -> None:
+        """崩溃后重连：旧连接残留在队列里的消息不能进入新连接的队列。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            script = self._write_echo_server_script(Path(temporary_directory))
+            client = AppServerClient(
+                AppServerConfig(codex_path=str(script), request_timeout=5.0)
+            )
+            client.start()
+            first_process = client.process
             stale_queue = client._messages
+            self.assertIsNotNone(first_process)
+            assert first_process is not None
+
+            first_process.kill()
+            first_process.wait(timeout=5)
             stale_queue.put({"id": 999, "result": {}})
 
-            with self.assertRaises(AppServerError):
-                client.start()
+            client.start()
+            client.close()
 
         self.assertIsNot(client._messages, stale_queue)
         self.assertTrue(client._messages.empty())
