@@ -805,6 +805,8 @@ class ClaudeUsageAggregatorTests(unittest.TestCase):
         official = {
             "claude-fable-5-1": (10, 0.25, 50),
             "claude-fable-5": (10, 1, 50),
+            "claude-opus-5-6": (4, 0.2, 20),
+            "claude-opus-5-6-20261201": (4, 0.2, 20),
             "claude-opus-5-5": (4, 0.2, 20),
             "claude-opus-5": (5, 0.5, 25),
             "claude-opus-4-8": (5, 0.5, 25),
@@ -812,6 +814,8 @@ class ClaudeUsageAggregatorTests(unittest.TestCase):
             "claude-opus-4-6": (5, 0.5, 25),
             "claude-opus-4-5-20251101": (5, 0.5, 25),
             "claude-opus-4-1-20250805": (15, 1.5, 75),
+            "claude-sonnet-5-6": (2, 0.1, 10),
+            "claude-sonnet-5-6-20261201": (2, 0.1, 10),
             "claude-sonnet-5-5": (2, 0.1, 10),
             "claude-sonnet-5": (2, 0.2, 10),
             "claude-sonnet-4-6": (3, 0.3, 15),
@@ -838,6 +842,8 @@ class ClaudeUsageAggregatorTests(unittest.TestCase):
 
         # 中文注释：4.6 及之后在 1M 上下文内不加价（超过全局 272K 阈值也一样）。
         self.assertEqual(cost("claude-opus-5-5", 1_000_000, 1_000_000), 24.0)
+        self.assertEqual(cost("claude-opus-5-6", 1_000_000, 1_000_000), 24.0)
+        self.assertEqual(cost("claude-sonnet-5-6", 1_000_000, 1_000_000), 12.0)
         self.assertEqual(cost("claude-opus-4-8", 1_000_000, 0), 5.0)
         # 中文注释：Haiku 5.5 提示超过 100K 时全部单价 ×5。
         self.assertEqual(cost("claude-haiku-5-5", 100_000, 0), 0.01)
