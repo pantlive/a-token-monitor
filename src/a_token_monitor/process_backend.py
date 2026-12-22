@@ -805,6 +805,68 @@ def launch_command(executable: str, *arguments: str) -> list[str]:
     return [resolved, *arguments]
 
 
+def environment_with_node_path(
+    executable: str,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """为依赖 node 的脚本补全子进程 PATH，隔离用户安装差异。
+
+    中文注释：某些安装方式（例如解包的 npm 全局包）把 ``#!/usr/bin/env node``
+    脚本放到一个 PATH 里没有 node 的目录，子进程启动后立即因为「找不到
+    解释器」而退出。只在非 Windows、入口确实是这种 node 脚本、且当前 PATH
+    找不到 node 时才生效；解析符号链接后从脚本所在目录逐级向上找
+    ``bin/node``，找到就补到子进程 PATH 最前面。不写死任何用户路径，
+    不修改 ``os.environ``，读文件失败时原样返回 ``base_env``。
+    """
+
+    if base_env is None:
+        unchanged: dict[str, str] | None = None
+        reference: Mapping[str, str] = os.environ
+    else:
+        unchanged = dict(base_env)
+        reference = base_env
+    if sys.platform == "win32":
+        return unchanged
+    if shutil.which("node", path=reference.get("PATH")) is not None:
+        return unchanged
+    resolved = shutil.which(executable, path=reference.get("PATH"))
+    if resolved is None:
+        candidate = Path(executable)
+        resolved = str(candidate) if candidate.is_file() else None
+    if resolved is None:
+        return unchanged
+    try:
+        real_path = Path(resolved).resolve()
+        with open(real_path, "r", encoding="utf-8", errors="ignore") as handle:
+            first_line = handle.readline()
+    except OSError:
+        return unchanged
+    if not first_line.startswith("#!") or "env node" not in first_line:
+        return unchanged
+    node_dir = _find_node_bin_dir(real_path)
+    if node_dir is None:
+        return unchanged
+    environment = dict(base_env) if base_env is not None else dict(os.environ)
+    current_path = environment.get("PATH", "")
+    environment["PATH"] = (
+        f"{node_dir}{os.pathsep}{current_path}" if current_path else str(node_dir)
+    )
+    return environment
+
+
+def _find_node_bin_dir(entry_file: Path) -> Path | None:
+    """从入口脚本的真实路径逐级向上查找 ``bin/node``，也检查入口文件所在目录。"""
+
+    directory = entry_file.parent
+    if (directory / "node").is_file():
+        return directory
+    for parent in (directory, *directory.parents):
+        candidate = parent / "bin" / "node"
+        if candidate.is_file():
+            return candidate.parent
+    return None
+
+
 def scan_windows_processes(now: float | None = None) -> dict[int, ObservedProcess]:
     """Windows 进程表，键为 PID。"""
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import types
@@ -409,6 +410,128 @@ class ProcAgentCacheTests(unittest.TestCase):
         self.assertEqual(self._pids(proc_root=self.proc_root), [101, 202])
         self._write_agent(303, "claude")
         self.assertEqual(self._pids(proc_root=self.proc_root), [101, 202, 303])
+
+
+class NodePathEnvironmentTests(unittest.TestCase):
+    """验证子进程 PATH 补全：仅在找不到 node 且入口是 node 脚本时才生效。"""
+
+    @staticmethod
+    def _write_node_script(directory: Path, name: str = "entry.js") -> Path:
+        script = directory / name
+        script.write_text("#!/usr/bin/env node\nconsole.log('hi')\n", encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    @staticmethod
+    def _write_fake_node(bin_dir: Path) -> Path:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        node_path = bin_dir / "node"
+        node_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        node_path.chmod(0o755)
+        return node_path
+
+    @posix_only
+    def test_supplements_path_via_sibling_bin_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            install_dir = root / "install"
+            bin_dir = install_dir / "bin"
+            self._write_fake_node(bin_dir)
+            script = self._write_node_script(install_dir)
+
+            environment = process_backend.environment_with_node_path(
+                str(script), {"PATH": "/usr/bin"}
+            )
+
+        self.assertIsNotNone(environment)
+        assert environment is not None
+        self.assertTrue(environment["PATH"].startswith(str(bin_dir)))
+        self.assertIn("/usr/bin", environment["PATH"])
+
+    @posix_only
+    def test_checks_entry_files_own_directory_for_node(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            install_dir = root / "install"
+            install_dir.mkdir()
+            self._write_fake_node(install_dir)
+            script = self._write_node_script(install_dir)
+
+            environment = process_backend.environment_with_node_path(
+                str(script), {"PATH": "/usr/bin"}
+            )
+
+        self.assertIsNotNone(environment)
+        assert environment is not None
+        self.assertTrue(environment["PATH"].startswith(str(install_dir)))
+
+    @requires_symlinks
+    @posix_only
+    def test_resolves_symlink_entry_before_searching(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            install_dir = root / "install"
+            bin_dir = install_dir / "bin"
+            self._write_fake_node(bin_dir)
+            real_script = self._write_node_script(install_dir)
+            link_dir = root / "shim"
+            link_dir.mkdir()
+            link = link_dir / "codex"
+            link.symlink_to(real_script)
+
+            environment = process_backend.environment_with_node_path(
+                str(link), {"PATH": "/usr/bin"}
+            )
+
+        self.assertIsNotNone(environment)
+        assert environment is not None
+        self.assertTrue(environment["PATH"].startswith(str(bin_dir)))
+
+    @posix_only
+    def test_leaves_env_untouched_when_node_already_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bin_dir = root / "bin"
+            self._write_fake_node(bin_dir)
+            script = self._write_node_script(root)
+
+            environment = process_backend.environment_with_node_path(
+                str(script), {"PATH": str(bin_dir)}
+            )
+
+        self.assertEqual(environment, {"PATH": str(bin_dir)})
+
+    @posix_only
+    def test_leaves_native_binary_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            script = root / "codex"
+            script.write_bytes(b"\x7fELF" + b"\0" * 12)
+            script.chmod(0o755)
+
+            environment = process_backend.environment_with_node_path(
+                str(script), {"PATH": "/usr/bin"}
+            )
+
+        self.assertEqual(environment, {"PATH": "/usr/bin"})
+
+    def test_windows_returns_env_unchanged(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            environment = process_backend.environment_with_node_path(
+                "codex", {"PATH": "C:\\x"}
+            )
+        self.assertEqual(environment, {"PATH": "C:\\x"})
+
+    @posix_only
+    def test_none_base_env_without_supplement_stays_none(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            script = root / "codex"
+            script.write_bytes(b"\x7fELF")
+            script.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=False):
+                environment = process_backend.environment_with_node_path(str(script), None)
+        self.assertIsNone(environment)
 
 
 if __name__ == "__main__":

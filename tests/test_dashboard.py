@@ -250,6 +250,7 @@ Date.now = () => 1600 * 1000;
 for (const [reason, expected] of Object.entries({
   credentials_expired: '凭据已过期或续期失败，显示上次成功读取的额度',
   rate_limited: '额度接口限流，退避期间显示上次成功读取的额度',
+  app_server_unavailable: 'Codex App Server 不可用，显示本地日志中的旧额度，实际用量可能更高',
   unavailable: '额度接口暂不可用，显示上次成功读取的额度',
   '<img src=x onerror=alert(1)>': '额度接口暂不可用，显示上次成功读取的额度'
 })) {
@@ -4819,6 +4820,50 @@ class FaviconTests(unittest.TestCase):
         self.assertEqual(windows[1]["projected_exhausted_at"], 11_000.0)
         self.assertEqual(windows[2]["projection_status"], "unknown")
         self.assertIsNone(windows[2]["projected_exhausted_at"])
+
+    def test_quota_payload_hides_past_predicted_exhaustion(self) -> None:
+        """预计用完时间已经过去却还没被新数据刷新时，不能再展示成倒计时。"""
+
+        summary = _quota_summary(
+            QuotaSnapshot(
+                observed_at=11_000.0,
+                windows=(QuotaWindow("codex", "primary", 60.0, 300.0, 20_000.0),),
+            ),
+            now=20_500.0,
+        )
+        self.assertIsNotNone(summary)
+        windows = summary["windows"]
+        self.assertEqual(windows[0]["projection_status"], "unknown")
+        self.assertIsNone(windows[0]["projected_exhausted_at"])
+
+    def test_quota_payload_keeps_future_predicted_exhaustion_with_now(self) -> None:
+        """传入 now 但预测时间还没到时，仍然正常展示预计耗尽时间。"""
+
+        summary = _quota_summary(
+            QuotaSnapshot(
+                observed_at=11_000.0,
+                windows=(QuotaWindow("codex", "primary", 60.0, 300.0, 20_000.0),),
+            ),
+            now=12_000.0,
+        )
+        self.assertIsNotNone(summary)
+        windows = summary["windows"]
+        self.assertEqual(windows[0]["projection_status"], "before_reset")
+        self.assertEqual(windows[0]["projected_exhausted_at"], 17_000.0)
+
+    def test_quota_payload_without_now_keeps_past_predicted_exhaustion(self) -> None:
+        """未传 now 时行为不变：仍然按快照自带的时间展示，不主动隐藏。"""
+
+        summary = _quota_summary(
+            QuotaSnapshot(
+                observed_at=11_000.0,
+                windows=(QuotaWindow("codex", "primary", 60.0, 300.0, 20_000.0),),
+            )
+        )
+        self.assertIsNotNone(summary)
+        windows = summary["windows"]
+        self.assertEqual(windows[0]["projection_status"], "before_reset")
+        self.assertEqual(windows[0]["projected_exhausted_at"], 17_000.0)
 
     def test_quota_rows_only_show_present_periods(self) -> None:
         """只渲染上游实际返回的周期：不再有固定占位，三种状态（正常 / 待采集 / 无数据）仍保留。"""

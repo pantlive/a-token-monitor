@@ -693,6 +693,7 @@ EN: dict[str, str] = {
     '凭据已过期或续期失败，显示上次成功读取的额度': 'Credentials expired or refresh failed; showing the last successfully read quota',
     '额度接口限流，退避期间显示上次成功读取的额度': 'Quota API rate limited; showing the last successfully read quota during backoff',
     '额度接口暂不可用，显示上次成功读取的额度': 'Quota API temporarily unavailable; showing the last successfully read quota',
+    'Codex App Server 不可用，显示本地日志中的旧额度，实际用量可能更高': 'Codex App Server unavailable; showing the stale quota from local logs, actual usage may be higher',
     # 中文注释：额度窗口的速度预测（5 小时 / 周）。
     '按此速度，能撑到重置': 'At this rate, it lasts until reset',
     '按此速度，预计 ${eta} 用完': 'At this rate, it runs out around ${eta}',
