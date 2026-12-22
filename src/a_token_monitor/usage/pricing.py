@@ -380,6 +380,8 @@ _MODEL_PRICING: dict[str, ModelPricing] = {
     "claude-mythos-5-1": _claude_pricing(10, 0.25, 50),
     "claude-fable-5": _claude_pricing(10, 1, 50),
     "claude-mythos-5": _claude_pricing(10, 1, 50),
+    # Opus 5.6 / Sonnet 5.6：官方模型总览页 2026-12-22 查阅，缓存读取价为输入价的 5%。
+    "claude-opus-5-6": _claude_pricing(4, 0.2, 20),
     "claude-opus-5-5": _claude_pricing(4, 0.2, 20),
     "claude-opus-5": _claude_pricing(5, 0.5, 25),
     "claude-opus-4-8": _claude_pricing(5, 0.5, 25),
@@ -388,6 +390,7 @@ _MODEL_PRICING: dict[str, ModelPricing] = {
     "claude-opus-4-5": _claude_pricing(5, 0.5, 25),
     "claude-opus-4-1": _claude_pricing(15, 1.5, 75),
     "claude-opus-4": _claude_pricing(15, 1.5, 75),
+    "claude-sonnet-5-6": _claude_pricing(2, 0.1, 10),
     "claude-sonnet-5-5": _claude_pricing(2, 0.1, 10),
     "claude-sonnet-5": _claude_pricing(2, 0.2, 10),
     "claude-sonnet-4-6": _claude_pricing(3, 0.3, 15),
