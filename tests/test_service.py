@@ -627,6 +627,19 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaises(ScanDirsError):
                 config.build_monitor()
 
+    def test_build_monitor_disables_auto_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            config = self._config(root)
+            with patch.dict(os.environ, {"CODEX_HOME": str(root / "missing")}):
+                monitor = config.build_monitor()
+                try:
+                    auto_resume = monitor.config.auto_resume
+                finally:
+                    monitor.close()
+
+        self.assertFalse(auto_resume)
+
     @staticmethod
     def _config(root: Path) -> ServiceConfig:
         """生成覆盖多账号和 Dashboard 的最小有效配置。"""

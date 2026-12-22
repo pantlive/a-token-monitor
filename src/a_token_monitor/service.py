@@ -348,6 +348,7 @@ class ServiceConfig:
             scan_interval=self.scan_interval,
             reconcile_interval=self.reconcile_interval,
             quota_interval=self.quota_interval,
+            auto_resume=False,
             dashboard=self.dashboard,
             dashboard_host=self.dashboard_host,
             dashboard_port=self.dashboard_port,

@@ -341,6 +341,7 @@ EN: dict[str, str] = {
     '· Profile：': ' · Profile: ',
     '· credits：': ' · credits: ',
     '个会话（含最近结束）': 'sessions (incl. recently finished)',
+    '共 ${threadCount} 个线程': '${threadCount} threads',
     '仅统计，不在此处清理': 'Count only, not cleaned up here',
     '只显示指定级别的告警': 'Only show alerts of the given severity',
     '将删行数 / 总行数': 'Rows to delete / total rows',
@@ -687,7 +688,6 @@ EN: dict[str, str] = {
     '需要关注': 'Needs attention',
     '预览失败': 'Preview failed',
     '预计释放': 'Expected to free',
-    '额度受限': 'Quota limited',
     '额度窗口': 'Quota windows',
     # 中文注释：Claude 额度降级时说明旧值原因，英文页面也必须完整翻译。
     '凭据已过期或续期失败，显示上次成功读取的额度': 'Credentials expired or refresh failed; showing the last successfully read quota',

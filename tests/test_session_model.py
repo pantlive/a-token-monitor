@@ -139,7 +139,7 @@ class UnifiedSessionModelTests(unittest.TestCase):
     def test_session_view_never_exposes_raw_resume_errors(self) -> None:
         session = _session(
             last_error="额度中断后不自动恢复，历史会话状态",
-            status=SessionStatus.LIMIT_BLOCKED,
+            status=SessionStatus.ORPHANED,
         )
 
         view = session_view(session, "codex-user")
@@ -150,6 +150,15 @@ class UnifiedSessionModelTests(unittest.TestCase):
             "读取 JSONL 时磁盘满了",
         )
         self.assertIsNone(display_session_error(None))
+
+    def test_from_record_maps_legacy_limit_blocked_to_orphaned(self) -> None:
+        record = _session().to_record()
+        record["status"] = "limit_blocked"
+
+        session = TrackedSession.from_record(record)
+
+        self.assertEqual(session.status, SessionStatus.ORPHANED)
+        self.assertFalse(session.is_active)
 
     def test_session_view_prefers_model_product_override(self) -> None:
         session = _session(product="codex")
@@ -277,6 +286,37 @@ class SessionEnrichmentTests(unittest.TestCase):
         self.assertEqual(reminder["product"], "codex")
         self.assertIn("已进行 2 轮", reminder["message"])
         self.assertEqual(reminder["project"], "/home/dev/proj")
+
+    def test_enrich_skips_reminder_for_inactive_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            aggregator, path = self._aggregator(Path(temporary_directory))
+            view = session_view(
+                _session(
+                    thread_id="codex:thread-1",
+                    session_id="77777777-7777-4777-8777-777777777777",
+                    jsonl_path=str(path),
+                    source="process",
+                    product="codex",
+                    model=None,
+                    status=SessionStatus.ORPHANED,
+                    pids=(),
+                ),
+                "codex-user",
+            )
+
+            views, reminders = enrich_session_views(
+                [view],
+                aggregator,
+                SessionSwitchThresholds(turn_warn=1, context_warn_tokens=1_000_000),
+            )
+
+        self.assertFalse(view["active"])
+        enriched = views[0]
+        self.assertEqual(enriched["tokens"], 1_100_000)
+        self.assertEqual(enriched["context_tokens"], 200_000)
+        self.assertEqual(enriched["turns"], 2)
+        self.assertIsNone(enriched["usage"]["reminder"])
+        self.assertEqual(reminders, [])
 
     def test_enrich_without_aggregator_returns_views_unchanged(self) -> None:
         view = session_view(_session(), "grok-user")

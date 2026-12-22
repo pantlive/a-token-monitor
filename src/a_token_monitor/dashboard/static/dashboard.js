@@ -1,5 +1,5 @@
   const statusNames = {
-    running: '运行中', limit_blocked: '额度受限',
+    running: '运行中',
     waiting_for_approval: '等待批准', discovered: '已发现',
     completed: '已完成', failed: '失败', orphaned: '已结束', unknown: '未知'
   };
@@ -176,7 +176,7 @@
     if (mapped) return mapped;
     return raw.charAt(0).toUpperCase() + raw.slice(1);
   };
-  const statusClass = (status) => ['running', 'limit_blocked', 'waiting_for_approval', 'failed', 'orphaned'].includes(status) ? status : 'other';
+  const statusClass = (status) => ['running', 'waiting_for_approval', 'failed', 'orphaned'].includes(status) ? status : 'other';
   // 额度窗口按周期成行，顺序固定为 QUOTA_PERIOD_ORDER；只渲染上游实际返回的周期，缺的周期不占位。
   // 完全没有额度窗口的订阅只给一行说明。
   const QUOTA_PERIOD_LABELS = { five_hours: '5 小时', day: '日', week: '周', month: '月', other: '其它' };
@@ -326,7 +326,8 @@
     }
     const renderRow = (session) => {
       const active = session.active !== false;
-      const status = escapeHtml(statusNames[session.status] || session.status || '未知');
+      const statusLabel = statusNames[session.status] || session.status || '未知';
+      const status = escapeHtml(statusLabel);
       const cssStatus = active ? statusClass(session.status) : 'other';
       const pids = session.pids && session.pids.length ? session.pids.join(', ') : '无';
       const detail = session.last_error || '—';
@@ -349,9 +350,16 @@
         && focusedSession.path === session.jsonl_path
         && Date.now() < focusedSession.until
       );
+      const threadCount = Number(session.thread_count);
+      const threadNote = threadCount > 1
+        ? `<div class="muted">共 ${threadCount} 个线程</div>`
+        : '';
+      const endedNote = (!active && statusLabel !== '已结束')
+        ? '<div class="cell-sub">已结束</div>'
+        : '';
       return `<tr data-session-path="${escapeHtml(session.jsonl_path)}"${focused ? ' class="session-row-focus"' : ''}>
-        <td><div class="session-id">${escapeHtml(session.session_id || session.thread_id)}</div><div class="muted">${escapeHtml(session.source)}</div></td>
-        <td><span class="pill ${cssStatus}">${status}</span>${active ? '' : '<div class="cell-sub">已结束</div>'}</td>
+        <td><div class="session-id">${escapeHtml(session.session_id || session.thread_id)}</div><div class="muted">${escapeHtml(session.source)}</div>${threadNote}</td>
+        <td><span class="pill ${cssStatus}">${status}</span>${endedNote}</td>
         <td>${escapeHtml(pids)}<div class="muted">${session.process_backed ? '已绑定 JSONL' : '无进程证据'}</div></td>
         <td class="usage-number">${usageCell}</td>
         <td class="cwd">${escapeHtml(session.cwd || '未知')}</td>

@@ -171,6 +171,7 @@ class MultiSessionRegistry:
                 self._ensure_session_columns(connection)
                 self._backfill_recovery_fields(connection)
                 self._ensure_quota_day_baseline_columns(connection)
+                self._migrate_limit_blocked_sessions(connection)
         except (OSError, sqlite3.Error) as error:
             raise RegistryError(f"无法初始化多会话状态库: {error}") from error
 
@@ -220,6 +221,53 @@ class MultiSessionRegistry:
             WHERE high_water_percent IS NULL
             """
         )
+
+    @staticmethod
+    def _pids_json_is_empty(value: Any) -> bool:
+        """判断 pids_json 是否没有有效进程号。"""
+
+        decoded = MultiSessionRegistry._json_value(value)
+        if not isinstance(decoded, (list, tuple)):
+            return True
+        for item in decoded:
+            try:
+                int(item)
+            except (TypeError, ValueError):
+                continue
+            return False
+        return True
+
+    @staticmethod
+    def _migrate_limit_blocked_sessions(connection: sqlite3.Connection) -> None:
+        """把旧的 limit_blocked 行迁成运行中或已结束；重复打开幂等。"""
+
+        rows = connection.execute(
+            """
+            SELECT thread_id, pids_json
+            FROM sessions
+            WHERE status = 'limit_blocked'
+            """
+        ).fetchall()
+        for row in rows:
+            empty_pids = MultiSessionRegistry._pids_json_is_empty(row["pids_json"])
+            connection.execute(
+                """
+                UPDATE sessions
+                SET status = ?, auto_resume = CASE
+                        WHEN ? = 1 THEN 0
+                        ELSE auto_resume
+                    END,
+                    next_attempt_at = NULL
+                WHERE thread_id = ?
+                """,
+                (
+                    SessionStatus.ORPHANED.value
+                    if empty_pids
+                    else SessionStatus.RUNNING.value,
+                    1 if empty_pids else 0,
+                    row["thread_id"],
+                ),
+            )
 
     @staticmethod
     def _backfill_recovery_fields(connection: sqlite3.Connection) -> None:
@@ -601,11 +649,12 @@ class MultiSessionRegistry:
                         if last_error
                         else cancellation_reason
                     )
-                cancelled_status = (
-                    SessionStatus.FAILED.value
-                    if session.last_resume_result == "failed"
-                    else SessionStatus.LIMIT_BLOCKED.value
-                )
+                if session.last_resume_result == "failed":
+                    cancelled_status = SessionStatus.FAILED.value
+                elif session.pids:
+                    cancelled_status = SessionStatus.RUNNING.value
+                else:
+                    cancelled_status = SessionStatus.ORPHANED.value
                 connection.execute(
                     """
                     UPDATE sessions

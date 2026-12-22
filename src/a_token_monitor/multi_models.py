@@ -18,7 +18,6 @@ class SessionStatus(str, Enum):
     DISCOVERED = "discovered"
     RUNNING = "running"
     WAITING_FOR_APPROVAL = "waiting_for_approval"
-    LIMIT_BLOCKED = "limit_blocked"
     QUEUED = "queued"
     RESUMING = "resuming"
     COMPLETED = "completed"
@@ -112,7 +111,6 @@ class TrackedSession:
             SessionStatus.DISCOVERED,
             SessionStatus.RUNNING,
             SessionStatus.WAITING_FOR_APPROVAL,
-            SessionStatus.LIMIT_BLOCKED,
             SessionStatus.QUEUED,
             SessionStatus.RESUMING,
         }
@@ -199,10 +197,14 @@ class TrackedSession:
         raw_confidence = str(
             record.get("confidence", DetectionConfidence.PERSISTED.value)
         )
-        try:
-            status = SessionStatus(raw_status)
-        except ValueError:
-            status = SessionStatus.UNKNOWN
+        # 中文注释：旧库的 limit_blocked 已取消，读取时当作已结束。
+        if raw_status == "limit_blocked":
+            status = SessionStatus.ORPHANED
+        else:
+            try:
+                status = SessionStatus(raw_status)
+            except ValueError:
+                status = SessionStatus.UNKNOWN
         try:
             confidence = DetectionConfidence(raw_confidence)
         except ValueError:

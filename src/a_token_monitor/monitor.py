@@ -650,19 +650,35 @@ class MultiSessionMonitor:
 
         current_time = now if now is not None else time.time()
         for session in self.registry.list_sessions(active_only=True):
-            if not self._session_may_drop_resume(session):
-                # 这个 profile 里可能残留上一次登录的会话；保留原状态，
-                # 等用户切回原账号后再由对应的监控器继续处理。
-                continue
             worker = self._resume_workers.get(session.thread_id)
             worker_alive = worker is not None and worker.thread.is_alive()
             os_live = worker_alive or self._has_os_process(session)
-            quota_blocked = (
-                session.status
-                in {SessionStatus.QUEUED, SessionStatus.LIMIT_BLOCKED}
-                or session.metadata.get("quota_blocked") == "1"
-            )
+            quota_blocked = self._session_is_quota_blocked(session)
+            if not self._session_may_drop_resume(session):
+                # 其他账号的受限残留：无进程时收尾。自动恢复仍开启且
+                # 仍在排队的会话留给对应账号的监控器处理。
+                if (
+                    quota_blocked
+                    and not os_live
+                    and not (
+                        self.config.auto_resume
+                        and session.status == SessionStatus.QUEUED
+                    )
+                ):
+                    self._drop_resume_queue(session, "进程已退出，不自动恢复")
+                continue
             if quota_blocked:
+                if not self.config.auto_resume:
+                    if os_live:
+                        if session.status == SessionStatus.QUEUED:
+                            session.status = SessionStatus.RUNNING
+                            session.next_attempt_at = None
+                            self.registry.upsert_session(session)
+                    else:
+                        self._drop_resume_queue(
+                            session, "进程已退出，不自动恢复"
+                        )
+                    continue
                 if os_live:
                     if self._session_account_matches_config(session):
                         self._queue_for_reset(session, current_time)
@@ -778,7 +794,7 @@ class MultiSessionMonitor:
             or self.registry.is_resume_cancelled(session.thread_id)
         ):
             # 中文注释：独立取消表可抵御 Dashboard 点击与监控 upsert 的并发竞争。
-            session.status = SessionStatus.LIMIT_BLOCKED
+            session.status = SessionStatus.RUNNING
             session.auto_resume = False
             session.next_attempt_at = None
             session.last_resume_result = "cancelled"
@@ -854,10 +870,7 @@ class MultiSessionMonitor:
         """到期前取消用户已经自己退出的恢复队列。"""
 
         for session in self.registry.list_sessions(active_only=True):
-            if session.status not in {
-                SessionStatus.QUEUED,
-                SessionStatus.LIMIT_BLOCKED,
-            }:
+            if not self._session_is_quota_blocked(session):
                 continue
             if not session.auto_resume and session.status != SessionStatus.QUEUED:
                 continue
@@ -872,7 +885,7 @@ class MultiSessionMonitor:
     def _drop_resume_queue(self, session: TrackedSession, reason: str) -> None:
         """取消自动恢复队列，保留额度中断记录。"""
 
-        session.status = SessionStatus.LIMIT_BLOCKED
+        session.status = SessionStatus.ORPHANED
         session.auto_resume = False
         session.next_attempt_at = None
         if not session.last_error:
@@ -1312,7 +1325,6 @@ class MultiSessionMonitor:
                 session.metadata["approval_waiting"] = "1"
                 session.metadata["auto_resume_disabled_reason"] = "approval"
             elif session.status not in {
-                SessionStatus.LIMIT_BLOCKED,
                 SessionStatus.QUEUED,
                 SessionStatus.RESUMING,
             }:
@@ -1500,7 +1512,7 @@ class MultiSessionMonitor:
                 session.last_resume_result = (
                     "cancelled" if user_cancelled else "waiting_for_reset"
                 )
-                session.status = SessionStatus.LIMIT_BLOCKED
+                session.status = SessionStatus.RUNNING
                 # 额度失败意味着这一轮 turn 结束，但根 session 仍可 resume。
                 session.terminal = False
                 if session.metadata.get("auto_resume_disabled_reason") not in {
@@ -1519,7 +1531,6 @@ class MultiSessionMonitor:
         elif session.metadata.get("approval_waiting") == "1":
             session.status = SessionStatus.WAITING_FOR_APPROVAL
         elif session.status not in {
-            SessionStatus.LIMIT_BLOCKED,
             SessionStatus.QUEUED,
             SessionStatus.RESUMING,
         }:
@@ -1587,6 +1598,15 @@ class MultiSessionMonitor:
         """确认会话身份与当前 profile 可用于同一轮自动处理。"""
 
         return session.account_id == self.config.account_id
+
+    @staticmethod
+    def _session_is_quota_blocked(session: TrackedSession) -> bool:
+        """判断会话是否因额度中断而排队或带有额度阻塞标记。"""
+
+        return (
+            session.status == SessionStatus.QUEUED
+            or session.metadata.get("quota_blocked") == "1"
+        )
 
     def _session_may_drop_resume(self, session: TrackedSession) -> bool:
         """取消恢复可以覆盖本 profile 未识别会话，但不能改写其他账号队列。"""

@@ -288,7 +288,6 @@
     .cwd, .event, .error-text { max-width: 340px; overflow-wrap: anywhere; }
     .pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: calc(12px * var(--font-scale, 1)); white-space: nowrap; }
     .pill.running { color: var(--green); background: var(--green-soft-strong); }
-    .pill.limit_blocked { color: var(--yellow); background: var(--yellow-soft-strong); }
     .pill.waiting_for_approval { color: var(--blue); background: var(--blue-soft-strong); }
     .pill.failed, .pill.orphaned { color: var(--red); background: var(--red-soft-strong); }
     .pill.other { color: var(--muted); background: var(--panel-soft); }
@@ -495,7 +494,6 @@
     td { color: var(--muted-strong); font-size: calc(12px * var(--font-scale, 1)); }
     .pill { display: inline-block; padding: 3px 8px; border-radius: 99px; font-size: calc(11px * var(--font-scale, 1)); white-space: nowrap; }
     .pill.running { color: var(--green); background: var(--green-soft); }
-    .pill.limit_blocked { color: var(--yellow); background: var(--yellow-soft); }
     .pill.waiting_for_approval { color: var(--blue); background: var(--blue-soft); }
     .pill.failed, .pill.orphaned, .pill.danger { color: var(--red); background: var(--red-soft); }
     .pill.warn { color: var(--yellow); background: var(--yellow-soft); }

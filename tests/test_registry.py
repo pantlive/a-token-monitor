@@ -122,7 +122,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(result, "cancelled")
         self.assertIsNotNone(cancelled)
         assert cancelled is not None
-        self.assertEqual(cancelled.status, SessionStatus.LIMIT_BLOCKED)
+        self.assertEqual(cancelled.status, SessionStatus.RUNNING)
         self.assertFalse(cancelled.auto_resume)
         self.assertIsNone(cancelled.next_attempt_at)
         self.assertEqual(cancelled.pids, (123,))
@@ -197,6 +197,110 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(cancelled.last_resume_result, "cancelled")
         self.assertFalse(cancelled.auto_resume)
         self.assertIn("退出码为 -15", cancelled.last_error)
+
+    def test_cancel_queued_resume_without_process_marks_orphaned(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            registry = MultiSessionRegistry(Path(temporary_directory) / "state")
+            registry.upsert_session(
+                TrackedSession(
+                    thread_id="thread-cancel-dead",
+                    session_id="session-cancel-dead",
+                    jsonl_path="/tmp/session.jsonl",
+                    cwd="/tmp",
+                    source="cli",
+                    status=SessionStatus.QUEUED,
+                    confidence=DetectionConfidence.PERSISTED,
+                    first_seen_at=10,
+                    last_seen_at=20,
+                    next_attempt_at=200,
+                    auto_resume=True,
+                    quota_blocked_at=100,
+                    last_resume_result="waiting_for_reset",
+                    last_error="Codex 额度限制事件（turn.failed）",
+                    metadata={"quota_blocked": "1"},
+                )
+            )
+
+            result = registry.cancel_queued_resume("thread-cancel-dead", now=110)
+            cancelled = registry.get_session("thread-cancel-dead")
+
+        self.assertEqual(result, "cancelled")
+        self.assertIsNotNone(cancelled)
+        assert cancelled is not None
+        self.assertEqual(cancelled.status, SessionStatus.ORPHANED)
+        self.assertFalse(cancelled.auto_resume)
+        self.assertIsNone(cancelled.next_attempt_at)
+        self.assertEqual(cancelled.last_resume_result, "cancelled")
+        self.assertEqual(cancelled.quota_blocked_at, 100)
+
+    def test_migrates_limit_blocked_rows_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_dir = Path(temporary_directory) / "state"
+            MultiSessionRegistry(state_dir)
+            database_file = state_dir / "monitor.sqlite3"
+            connection = sqlite3.connect(database_file)
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO sessions (
+                        thread_id, session_id, source, status, confidence,
+                        first_seen_at, last_seen_at, pids_json,
+                        process_start_tokens_json, last_offset, last_error,
+                        quota_blocked_at, blocked_limit_ids_json,
+                        next_attempt_at, auto_resume, resume_attempts,
+                        terminal, metadata_json, updated_at
+                    ) VALUES
+                    (
+                        'thread-empty', 'session-empty', 'cli', 'limit_blocked',
+                        'persisted', 10, 20, '[]', '[]', 0, '额度限制事件',
+                        15, '[]', 99, 1, 0, 0, '{}', 20
+                    ),
+                    (
+                        'thread-live', 'session-live', 'cli', 'limit_blocked',
+                        'persisted', 10, 20, '[11]', '[]', 0,
+                        'Codex 额度限制事件（turn.failed）', 15, '[]', 99, 1, 0,
+                        0, '{}', 20
+                    )
+                    """
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            first = MultiSessionRegistry(state_dir)
+            empty = first.get_session("thread-empty")
+            live = first.get_session("thread-live")
+            second = MultiSessionRegistry(state_dir)
+            empty_again = second.get_session("thread-empty")
+            live_again = second.get_session("thread-live")
+            leftover = sqlite3.connect(database_file)
+            try:
+                remaining = leftover.execute(
+                    "SELECT COUNT(*) FROM sessions WHERE status = 'limit_blocked'"
+                ).fetchone()[0]
+            finally:
+                leftover.close()
+
+        self.assertIsNotNone(empty)
+        assert empty is not None
+        self.assertEqual(empty.status, SessionStatus.ORPHANED)
+        self.assertFalse(empty.auto_resume)
+        self.assertIsNone(empty.next_attempt_at)
+        self.assertEqual(empty.last_error, "额度限制事件")
+        self.assertEqual(empty.quota_blocked_at, 15)
+        self.assertIsNotNone(live)
+        assert live is not None
+        self.assertEqual(live.status, SessionStatus.RUNNING)
+        self.assertTrue(live.auto_resume)
+        self.assertIsNone(live.next_attempt_at)
+        self.assertEqual(live.pids, (11,))
+        self.assertEqual(live.last_error, "Codex 额度限制事件（turn.failed）")
+        self.assertEqual(live.quota_blocked_at, 15)
+        self.assertEqual(empty_again.status, empty.status)
+        self.assertEqual(empty_again.auto_resume, empty.auto_resume)
+        self.assertEqual(live_again.status, live.status)
+        self.assertEqual(live_again.pids, live.pids)
+        self.assertEqual(remaining, 0)
 
     def test_migrates_existing_database_before_saving_recovery_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

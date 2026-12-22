@@ -62,6 +62,12 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(i18n.translate("没有条目的文案", "en"), "没有条目的文案")
         self.assertEqual(i18n.translate("工作台", "zh"), "工作台")
 
+    def test_thread_count_copy_translates(self) -> None:
+        source = "共 ${threadCount} 个线程"
+        self.assertEqual(i18n.substitute(source, "zh"), source)
+        self.assertEqual(i18n.substitute(source, "en"), "${threadCount} threads")
+        self.assertNotIn("额度受限", i18n._EN)
+
     def test_substitute_replaces_longest_first(self) -> None:
         with patch_catalog({"额度": "Quota", "额度窗口": "Quota windows"}):
             self.assertEqual(
