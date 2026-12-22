@@ -175,6 +175,8 @@ class CleanupCriteria:
     # 中文注释：按项目（工作目录）筛选；空元组表示全部项目。
     # 与 paths 同时指定时以 paths 为准。
     projects: tuple[str, ...] = ()
+    # 中文注释：按 Agent 产品筛选；空元组表示全部产品，paths 优先于此条件。
+    products: tuple[str, ...] = ()
     # 中文注释：为 True 时忽略保留天数（整项目压缩用），
     # 活动会话和 10 分钟内写入的文件仍然跳过。
     any_age: bool = False
@@ -194,6 +196,11 @@ class CleanupCriteria:
                 raise ValueError("projects 不能包含空项目")
             if len(str(project)) > 1024:
                 raise ValueError("projects 单条不能超过 1024 字符")
+        for product in self.products:
+            if not str(product).strip():
+                raise ValueError("products 不能包含空产品")
+            if len(str(product)) > 128:
+                raise ValueError("products 单条不能超过 128 字符")
 
     def to_dict(self) -> dict[str, Any]:
         """返回 Dashboard / CLI 展示字段。"""
@@ -203,6 +210,7 @@ class CleanupCriteria:
             "min_bytes": self.min_bytes,
             "paths": list(self.paths),
             "projects": list(self.projects),
+            "products": list(self.products),
             "any_age": self.any_age,
         }
 
@@ -494,7 +502,14 @@ class HousekeepingMonitor:
         """
 
         grouped: dict[str, dict[str, Any]] = {}
+        wanted_products = (
+            {str(item).strip() for item in criteria.products}
+            if criteria is not None and criteria.products
+            else None
+        )
         for item in self.sessions():
+            if wanted_products is not None and item.product not in wanted_products:
+                continue
             entry = grouped.get(item.project)
             if entry is None:
                 entry = {
@@ -634,6 +649,11 @@ class HousekeepingMonitor:
             if selected_criteria.projects
             else None
         )
+        wanted_products = (
+            {str(item).strip() for item in selected_criteria.products}
+            if selected_criteria.products
+            else None
+        )
         chosen: list[SessionFile] = []
         skipped_active = 0
         skipped_recent = 0
@@ -641,6 +661,14 @@ class HousekeepingMonitor:
         skipped_project = 0
         for item in candidates:
             if wanted is not None and str(item.path) not in wanted:
+                continue
+            # 中文注释：指定具体会话时以路径为准；否则先排除其他 Agent，
+            # 让活动、过新等跳过计数只反映当前选择范围。
+            if (
+                wanted is None
+                and wanted_products is not None
+                and item.product not in wanted_products
+            ):
                 continue
             if _path_is_protected(item.path, active):
                 skipped_active += 1

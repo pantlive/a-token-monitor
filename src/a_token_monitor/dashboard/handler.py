@@ -1147,6 +1147,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 projects=(
                     (arguments["project"],) if arguments["project"] else ()
                 ),
+                products=(
+                    (arguments["product"],) if arguments["product"] else ()
+                ),
             )
             report = ctx.housekeeping.refresh(force=arguments["refresh"])
             preview = ctx.housekeeping.preview(criteria)
@@ -1158,6 +1161,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     item
                     for item in ctx.housekeeping.sessions()
                     if item.project == arguments["project"]
+                    and (
+                        not arguments["product"]
+                        or item.product == arguments["product"]
+                    )
                 ]
                 rows.sort(
                     key=lambda item: item.size
@@ -2122,6 +2129,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             # 中文注释：项目筛选按字符串原样接收（strip、限长），
             # 具体会话优先于项目筛选。
             project = str(body.get("project") or "").strip()[:512] or None
+            product = str(body.get("product") or "").strip() or None
             # 中文注释：项目卡片的「压缩归档」压缩整个项目的全部非活动会话，
             # 不看保留天数和体积下限；活动会话与过新文件仍由后端跳过。
             all_sessions = bool(body.get("all_sessions")) and bool(project)
@@ -2138,6 +2146,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 # 中文注释：all_sessions 只在给了 project 时才为真。
                 criteria = CleanupCriteria(
                     projects=(project,) if project else (),
+                    products=(product,) if product else (),
                     any_age=True,
                 )
             else:
@@ -2145,6 +2154,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     older_than_days=days,
                     min_bytes=max(0, min_bytes),
                     projects=(project,) if project else (),
+                    products=(product,) if product else (),
                 )
             if action == "archive" and body.get("async") is True:
                 if body.get("confirm") is not True:

@@ -5497,6 +5497,66 @@ class HousekeepingDashboardTests(unittest.TestCase):
         )
         return monitor, aggregator, registry
 
+    def _add_dsh_sessions(
+        self,
+        root: Path,
+        monitor: HousekeepingMonitor,
+    ) -> tuple[Path, Path]:
+        """加入与 Codex 同名的项目及一个 DSH 独有项目。"""
+
+        home = root / ".dsh"
+        sessions: list[Path] = []
+        for name, project in (
+            ("dsh-shared", "/home/dev/alpha"),
+            ("dsh-other", "/home/dev/dsh-only"),
+        ):
+            path = home / "sessions" / "--aHR0cHM--" / name / "messages.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"d" * 2048)
+            cache = (
+                home
+                / "storages"
+                / "session_projcache"
+                / "sessions"
+                / f"{name}.json"
+            )
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(
+                json.dumps(
+                    {
+                        "record": {
+                            "identity": {"cwd": project},
+                            "rows": {
+                                "tokenUsage": {
+                                    "val": {
+                                        "totals": {
+                                            "uncachedInputTokens": 12,
+                                            "outputTokens": 3,
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stamp = time.time() - 100 * 86_400
+            os.utime(path, (stamp, stamp))
+            sessions.append(path)
+        monitor.update_targets(
+            (
+                *monitor.targets,
+                AuditTarget(
+                    label="DeepSeek Harness (dsh)",
+                    product="dsh",
+                    path=home,
+                    sessions_root=home / "sessions",
+                ),
+            )
+        )
+        return sessions[0], sessions[1]
+
     def _server(
         self,
         root: Path,
@@ -5566,6 +5626,11 @@ class HousekeepingDashboardTests(unittest.TestCase):
         )
         self.assertTrue(state["housekeeping"]["available"])
         self.assertTrue(state["housekeeping"]["reminders"])
+        self.assertEqual(state["housekeeping"]["directories"][0]["product"], "codex")
+        self.assertEqual(
+            state["housekeeping"]["directories"][0]["product_label"],
+            "Codex CLI",
+        )
         self.assertEqual(housekeeping["preview"]["count"], 1)
         self.assertEqual(housekeeping["archives"], [])
 
@@ -6020,6 +6085,243 @@ class HousekeepingDashboardTests(unittest.TestCase):
         self.assertEqual(iota_sessions[0]["archive_state"]["reason"], "会话仍在运行")
         self.assertIsNone(plain["project_sessions"])
 
+    def test_product_filters_preview_projects_and_project_sessions(self) -> None:
+        """GET 的预览、项目聚合和项目会话都只包含所选 Agent。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            monitor, aggregator, registry = self._environment(root)
+            self._add_dsh_sessions(root, monitor)
+            server = self._server(root, monitor, aggregator, registry)
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(
+                    f"{base_url}/api/housekeeping?days=30&product=dsh",
+                    timeout=5,
+                ) as response:
+                    filtered = json.load(response)
+                with urlopen(
+                    f"{base_url}/api/housekeeping?days=30&product=dsh"
+                    "&project=/home/dev/alpha",
+                    timeout=5,
+                ) as response:
+                    project = json.load(response)
+                with urlopen(
+                    f"{base_url}/api/housekeeping?days=30&product=not-installed",
+                    timeout=5,
+                ) as response:
+                    unknown = json.load(response)
+            finally:
+                server.close()
+
+        self.assertEqual(filtered["preview"]["count"], 2)
+        self.assertEqual(filtered["preview"]["criteria"]["products"], ["dsh"])
+        self.assertTrue(
+            all(item["product"] == "dsh" for item in filtered["preview"]["files"])
+        )
+        self.assertEqual(
+            {item["project"] for item in filtered["projects"]},
+            {"/home/dev/alpha", "/home/dev/dsh-only"},
+        )
+        self.assertEqual(project["preview"]["count"], 1)
+        self.assertEqual(len(project["project_sessions"]), 1)
+        self.assertEqual(project["project_sessions"][0]["product"], "dsh")
+        self.assertEqual(
+            project["project_sessions"][0]["project"],
+            "/home/dev/alpha",
+        )
+        self.assertEqual(unknown["preview"]["count"], 0)
+        self.assertEqual(unknown["projects"], [])
+
+    def test_archive_same_project_only_archives_selected_product(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            monitor, aggregator, registry = self._environment(root)
+            dsh, dsh_other = self._add_dsh_sessions(root, monitor)
+            codex = (
+                root
+                / ".codex"
+                / "sessions"
+                / "2026"
+                / "06"
+                / "01"
+                / "rollout-2026-06-01T01-00-00-77777777-7777-4777-8777-777777777777.jsonl"
+            )
+            server = self._server(root, monitor, aggregator, registry)
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with self._post(
+                    f"{base_url}/api/housekeeping",
+                    {
+                        "action": "archive",
+                        "days": 30,
+                        "product": "dsh",
+                        "project": "/home/dev/alpha",
+                        "confirm": True,
+                    },
+                ) as response:
+                    archived = json.load(response)
+            finally:
+                server.close()
+            remaining = (codex.exists(), dsh.exists(), dsh_other.exists())
+
+        self.assertEqual(archived["result"]["count"], 1)
+        self.assertEqual(remaining, (True, False, True))
+        self.assertEqual(archived["preview"]["criteria"]["products"], ["dsh"])
+
+    def test_archive_all_project_sessions_respects_selected_product(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            monitor, aggregator, registry = self._environment(root)
+            dsh, dsh_other = self._add_dsh_sessions(root, monitor)
+            codex = (
+                root
+                / ".codex"
+                / "sessions"
+                / "2026"
+                / "06"
+                / "01"
+                / "rollout-2026-06-01T01-00-00-77777777-7777-4777-8777-777777777777.jsonl"
+            )
+            server = self._server(root, monitor, aggregator, registry)
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with self._post(
+                    f"{base_url}/api/housekeeping",
+                    {
+                        "action": "archive",
+                        "product": "codex",
+                        "project": "/home/dev/alpha",
+                        "all_sessions": True,
+                        "confirm": True,
+                    },
+                ) as response:
+                    archived = json.load(response)
+            finally:
+                server.close()
+            remaining = (codex.exists(), dsh.exists(), dsh_other.exists())
+
+        self.assertEqual(archived["result"]["count"], 1)
+        self.assertEqual(remaining, (False, True, True))
+        self.assertEqual(archived["preview"]["criteria"]["products"], ["codex"])
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证 Agent 筛选联动")
+    def test_housekeeping_agent_javascript_filters_and_requests_product(self) -> None:
+        """切换 Agent 清空项目，合计只算所选产品，GET 携带 product。"""
+
+        helpers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const escapeHtml =") : _DASHBOARD_HTML.index(
+                "  const formatRelativeTime ="
+            )
+        ]
+        numbers = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const formatNumber =") : _DASHBOARD_HTML.index(
+                "  const formatTokens ="
+            )
+        ]
+        sizes = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const formatDataSize =") : _DASHBOARD_HTML.index(
+                "  const formatCredits ="
+            )
+        ]
+        housekeeping = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  let housekeepingState = null;") : _DASHBOARD_HTML.index(
+                "  // 包与版本残留："
+            )
+        ]
+        refresh = _DASHBOARD_HTML[
+            _DASHBOARD_HTML.index("  const changeHousekeepingAgent =") : _DASHBOARD_HTML.index(
+                "  const housekeepingNote ="
+            )
+        ]
+        script = (
+            """
+import assert from 'node:assert/strict';
+const elements = {};
+const makeElement = (id) => ({
+  id, value: '', innerHTML: '', textContent: '', disabled: false,
+  classList: {add() {}, remove() {}},
+  querySelectorAll() { return []; }, addEventListener() {}, prepend() {}
+});
+for (const id of [
+  'housekeeping-agent', 'housekeeping-project', 'housekeeping-days',
+  'housekeeping-min-size', 'housekeeping-scan-button', 'housekeeping-stats',
+  'housekeeping-content', 'housekeeping-count', 'housekeeping-dirs-summary',
+  'housekeeping-dirs-body', 'housekeeping-quick', 'housekeeping-actions',
+  'housekeeping-projects'
+]) elements[id] = makeElement(id);
+elements['housekeeping-days'].value = '30';
+elements['housekeeping-min-size'].value = '0';
+globalThis.document = {
+  getElementById(id) { return elements[id] || null; },
+  createElement() { return makeElement('created'); }
+};
+globalThis.window = {confirm() { return true; }};
+let latestState = {housekeeping: {
+  available: true, totals: {bytes: 999, files: 9, session_bytes: 900,
+    session_files: 9, directories: 5},
+  preview: {count: 99}, thresholds: {}, reminders: [],
+  directories: [
+    {product: 'codex', product_label: 'Codex CLI', label: 'Codex one',
+      path: '/codex-one', bytes: 200, files: 2, session_bytes: 180, session_files: 2},
+    {product: 'dsh', product_label: 'DeepSeek Harness', label: 'DSH one',
+      path: '/dsh-one', bytes: 40, files: 1, session_bytes: 40, session_files: 1},
+    {product: 'codex', product_label: 'Codex CLI', label: 'Codex two',
+      path: '/codex-two', bytes: 100, files: 1, session_bytes: 80, session_files: 1},
+    {product: 'dsh', product_label: 'DeepSeek Harness', label: 'DSH two',
+      path: '/dsh-two', bytes: 60, files: 1, session_bytes: 60, session_files: 1}
+  ]
+}};
+const requests = [];
+globalThis.fetch = async (url) => {
+  requests.push(url);
+  return {ok: true, async json() { return {
+    available: true, projects: [], project_sessions: null, archives: [],
+    preview: {count: 2, bytes: 100, criteria: {older_than_days: 30}}
+  }; }};
+};
+const refreshPackages = () => {};
+const refreshFresh = () => {};
+"""
+            + helpers
+            + numbers
+            + sizes
+            + housekeeping
+            + refresh
+            + """
+elements['housekeeping-agent'].value = 'dsh';
+elements['housekeeping-project'].value = '/home/user/shared';
+housekeepingTablePage = 4;
+changeHousekeepingAgent();
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(housekeepingCriteria().product, 'dsh');
+assert.equal(housekeepingCriteria().project, '');
+assert.equal(housekeepingTablePage, 0);
+assert.equal(requests.length, 1);
+assert.match(requests[0], /[?&]product=dsh(?:&|$)/);
+assert.ok(elements['housekeeping-stats'].innerHTML.includes('100 B'),
+  elements['housekeeping-stats'].innerHTML);
+assert.ok(!elements['housekeeping-stats'].innerHTML.includes('999 B'));
+assert.ok(elements['housekeeping-content'].innerHTML.includes('2 个文件'));
+const agentOptions = elements['housekeeping-agent'].innerHTML;
+assert.equal((agentOptions.match(/value=\"codex\"/g) || []).length, 1);
+assert.equal((agentOptions.match(/value=\"dsh\"/g) || []).length, 1);
+assert.ok(agentOptions.indexOf('value=\"codex\"') < agentOptions.indexOf('value=\"dsh\"'));
+renderHousekeepingAgents([]);
+assert.equal(housekeepingCriteria().product, 'dsh');
+assert.equal(elements['housekeeping-agent'].value, 'dsh');
+"""
+        )
+        result = subprocess.run(
+            [shutil.which("node"), "--input-type=module"],
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        self.assertIn("product: criteria.product || undefined", _DASHBOARD_HTML)
+
     def test_page_contains_housekeeping_section(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -6036,6 +6338,7 @@ class HousekeepingDashboardTests(unittest.TestCase):
         self.assertIn('id="housekeeping"', html)
         self.assertIn('href="/disk"', html)
         self.assertIn('id="housekeeping-content"', html)
+        self.assertIn('id="housekeeping-agent"', html)
         self.assertIn('id="housekeeping-project"', html)
         self.assertIn('id="housekeeping-projects"', html)
         self.assertIn('id="housekeeping-archive-button"', html)
