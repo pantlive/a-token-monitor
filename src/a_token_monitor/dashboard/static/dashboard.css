@@ -415,3 +415,23 @@
     .banked-reset-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 12px; }
     .banked-reset-form .field { flex: 1 1 140px; }
     .banked-reset-form .btn { margin-bottom: 1px; }
+
+/* 中文注释：项目目录占用的预览列表；每行一个候选，默认不勾选。 */
+.pu-preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.pu-preview-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pu-preview-item .mono {
+  flex: 1;
+  min-width: 0;
+}

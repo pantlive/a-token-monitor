@@ -62,6 +62,28 @@ per Codex version): the one in use (the `current` link, the version recorded in
 selected and cleaned from the page (with a confirmation and a fresh safety check). Use
 `--no-package-cleanup` to remove that entry point for unattended or network-exposed setups.
 
+#### Project directory usage (manual scan)
+
+Intermediate output from runs often lives outside agent data directories. The
+"Project directory usage" block on the disk page discovers projects from session records and the
+usage index, merges subdirectories into their Git root, and excludes home directories, drive
+roots, agent data directories, and the state directory. A scan runs in the background after you
+start it and can be cancelled; it measures actual disk usage, de-duplicates hard links, does not
+follow symbolic links or cross filesystems, and marks incomplete scans.
+
+Directories are classified as regenerable cache, suspected run output, uncertain, or protected.
+Git-tracked files, `.git`, virtual environments, and secret configuration are never deletable,
+even after marking; `build`, `dist`, and `target` in a non-Git project are uncertain. Before
+deletion you preview the direct children (older than X days or keep the latest N runs, nothing
+selected by default) and confirm; the executor rechecks ownership, symlinks, classification, and
+the directory fingerprint, and skips content written in the last 10 minutes or still open by a
+process on Linux. `/tmp` and `~/.cache` only show their size and are never deleted here.
+
+On WSL, deleting under `/mnt/c` frees the Windows drive directly. Projects on the Linux
+filesystem still need `wsl --shutdown` in Windows PowerShell and virtual-disk compaction with
+Disk Management or `Optimize-VHD` (usually `ext4.vhdx`). Compaction interrupts this tool and
+every WSL process, so the page only shows the steps and never runs them.
+
 ![Disk and sessions: usage per directory, archiving by project and the archivable session list](https://raw.githubusercontent.com/pantlive/a-token-monitor/main/docs/screenshots/disk-en.png)
 
 ### Upload monitoring for agents
@@ -317,7 +339,9 @@ address, redacts common tokens, passwords, and API keys before truncation, and c
 with `--dashboard-host 0.0.0.0` (the switch is then read-only and has no effect). One-shot
 `prompts` and `alerts context` commands still follow the CLI flag only.
 
-Archive, cleanup, and restore operations run serially. Before deleting an original session,
+Archiving and cleanup retain usage statistics and the prompt index until their own retention
+period ends; prompt text stays on this machine, and search results mark a source session that was
+cleaned up or archived. Archive, cleanup, and restore operations run serially. Before deleting an original session,
 its activity and file signature are checked again; files changed or resumed during compression
 are preserved. The archive and manifest are saved before deletion, and restore verifies the
 archive SHA-256 recorded in the manifest; legacy archives without a digest remain restorable.
@@ -650,6 +674,7 @@ Uninstalling the service never deletes monitoring data. Files in the state direc
 | `content-access.json` | Web content-switch setting saved from the settings page |
 | `settings.json` | Web retention overrides and the time zone setting saved from the settings page |
 | `archives/` | Session archives: `sessions-*.tar.gz` (legacy `codex-sessions-*` archives still restore) plus `.manifest.json` |
+| `project-usage.json` | Manual projects and "intermediate output" marks for project directory usage (mode 0600, atomic writes) |
 | `prompts.sqlite3` | Prompt index: past prompts, redacted and truncated to 4 KiB, plus per-session file signatures (created only when content excerpts are enabled; see below) |
 | `redact/` | Redaction: `config.json` rules, `web.json` proxy settings from the settings page, `key` placeholder key, `vault.json` placeholder table, `events.jsonl` / `stats.json` interception log and totals, `backups/` agent config backups |
 
@@ -667,10 +692,11 @@ enabled again.
 
 Besides pages and read-only endpoints, the Dashboard accepts only these write endpoints:
 `POST /api/alerts` (mark alerts read, clear history), `/api/housekeeping` (archive, clean,
-restore), `/api/scan-dirs`, `/api/history`, `/api/timezone` (settings page scan directories,
-history data and time zone), `/api/content-access` (content switch for prompt search and
-alert excerpts), `/api/update` (check for updates now), `/api/packages` (old-version leftover
-cleanup, off by default), `/api/redact` (redaction switches and rules), `/api/subscription-prices`
+restore), `/api/project-usage` (project scan, preview, delete), `/api/scan-dirs`,
+`/api/history`, `/api/timezone` (settings page scan directories, history data and time zone),
+`/api/content-access` (content switch for prompt search and alert excerpts), `/api/update`
+(check for updates now), `/api/packages` (old-version leftover cleanup, allowed by default
+but always requiring selection and confirmation), `/api/redact` (redaction switches and rules), `/api/subscription-prices`
 (plans and monthly fees) and `/api/banked-resets` (banked reset cards).
 All of them require `Content-Type: application/json` and enforce a
 request-body size limit; POST to any other path returns 405. The page has no

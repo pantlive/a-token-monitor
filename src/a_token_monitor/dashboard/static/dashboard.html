@@ -273,7 +273,7 @@ __UPDATE_PANEL__
         <div>
           <div class="eyebrow">Housekeeping</div>
           <h1>磁盘与会话管理</h1>
-          <p class="section-description">统计各 agent 数据目录占用，超阈值提醒；可按最后修改时间归档（tar.gz + manifest，可恢复）或清理会话，支持按项目压缩归档，都会跳过运行中的会话。</p>
+          <p class="section-description">统计各 agent 数据目录占用并提醒；归档或清理旧会话；项目目录可单独扫描并确认删除。</p>
         </div>
         <div class="hero-context"><span class="section-count" id="housekeeping-count">等待扫描</span><button id="housekeeping-scan-button" class="btn primary" type="button">重新扫描</button></div>
       </section>
@@ -296,9 +296,26 @@ __UPDATE_PANEL__
           </div>
           <div id="housekeeping-actions"></div>
           <div id="housekeeping-projects"></div>
+          <div id="project-usage-block" class="package-block">
+            <div class="account-subtitle"><span>项目目录占用</span><span class="muted" id="project-usage-summary">尚未扫描</span></div>
+            <div class="usage-note">扫描会话记录和用量索引里的项目目录，按缓存、疑似运行结果、不确定和受保护分类。这里不会自动勾选或删除：每个目录都要先预览直接子项并确认；Git 跟踪的文件、.git、虚拟环境和密钥配置始终不可删。/tmp 和 ~/.cache 只显示大小。</div>
+            <div class="criteria-row" id="project-usage-criteria">
+              <label class="field">筛选方式<select id="project-usage-mode"><option value="older_than">超过 X 天</option><option value="keep_latest">保留最近 N 次</option></select></label>
+              <label class="field">天数<input id="project-usage-days" type="number" min="1" max="3650" value="30"></label>
+              <label class="field">保留次数<input id="project-usage-keep" type="number" min="1" max="1000" value="5"></label>
+              <div class="toolbar-actions">
+                <button id="project-usage-scan-button" class="btn primary" type="button">扫描项目占用</button>
+                <button id="project-usage-cancel-button" class="btn" type="button" disabled>取消扫描</button>
+                <button id="project-usage-add-button" class="btn" type="button">手动添加项目</button>
+              </div>
+            </div>
+            <div class="usage-note" id="project-usage-wsl" hidden></div>
+            <div id="project-usage-content"><div class="empty-state"><span class="empty-title">还没有扫描项目目录</span><span class="empty-hint">点击「扫描项目占用」后，会列出会话记录里的项目及其中的缓存和运行结果。</span></div></div>
+            <div id="project-usage-preview"></div>
+          </div>
           <div id="packages-block" class="package-block">
             <div class="account-subtitle"><span>包与版本残留</span><span class="muted package-summary" id="packages-summary">等待扫描</span></div>
-            <div class="usage-note">agent 自更新会为每个版本留一份完整副本，这里只统计已声明的 provider 目录。正在使用的版本（current 链接、auto-update-version、同组最新）永不列入，清理默认关闭。</div>
+            <div class="usage-note">agent 自更新会为每个版本留一份完整副本，这里只统计已声明的 provider 目录。正在使用的版本（current 链接、auto-update-version、同组最新）永不列入；清理默认允许，但每次仍需勾选并二次确认。</div>
             <div id="packages-content"><div class="empty-state"><span class="empty-title">正在统计版本残留…</span></div></div>
           </div>
           <details id="housekeeping-dirs" class="hk-details">

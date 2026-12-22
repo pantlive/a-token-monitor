@@ -22,6 +22,7 @@ from ..registry import MultiSessionRegistry
 from ..local_time import local_day_key, local_day_start, to_local
 from ..providers import (
     ProviderHomesInput,
+    home_providers,
     resolve_provider_homes,
     update_provider_homes,
 )
@@ -42,14 +43,17 @@ from .periods import (
 from .pricing import (
     pricing_metadata,
 )
+from .parsing import _canonical_source_rank
 from .records import (
     UsageDelta,
     _CachedFile,
     _UsageSource,
+    _codex_session_id,
     _round_number,
     _text_value,
 )
 from .store import (
+    _UNKNOWN_RETAINED_SOURCE,
     _TransactionResult,
     _UsageIndexStore,
 )
@@ -178,6 +182,12 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         # prune 和 save_file_accounts，避免每轮全表读写。
         self._pruned_paths: frozenset[Path] | None = None
         self._saved_accounts: dict[Path, tuple[Any, ...]] | None = None
+        # 中文注释：源文件已消失、但历史明细仍在保留期内的记录；只有长期运行、
+        # 扫描范围完整的索引器才装载，避免一次性命令把别的 provider 也读进来。
+        self._retained_sources: dict[Path, _UsageSource] = {}
+        self._retained_signature: (
+            tuple[frozenset[Path], tuple[str, ...]] | None
+        ) = None
         self._lock = threading.RLock()
         self._snapshot_lock = threading.Lock()
         self._worker_lock = threading.Lock()
@@ -292,6 +302,10 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             for rollup in self._rollups.values():
                 rollup.bins.clear()
                 rollup.sequence = ()
+            # 中文注释：明细被删后，原来「有明细」的保留来源可能变成空记录；
+            # 作废来源签名，下一轮重新核对并清掉空记录。
+            self._retained_signature = None
+            self._pruned_paths = None
             self._invalidate_display_caches()
 
     def _invalidate_query_caches(self) -> None:
@@ -551,16 +565,21 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             scope = self._scope_key(registries, metadata_by_profile)
         observed_at = time.time() if now is None else float(now)
         sources = self._build_sources(registries, metadata_by_profile)
+        retained = self._refresh_retained_sources(sources, metadata_by_profile)
         self._remove_stale_cache(sources)
-        self._warm_cache(sources)
+        # 中文注释：保留来源只参与统计，不参与索引进度；它们没有可读的磁盘文件。
+        display_sources = dict(sources)
+        display_sources.update(retained)
+        self._warm_cache(display_sources)
         file_deltas: dict[Path, tuple[UsageDelta, ...]] = {}
         # 中文注释：读取时已经 stat 过的签名留给进度统计复用，不再重复 stat。
         signatures: dict[Path, tuple[int, int, int]] = {}
-        effective_sources = dict(sources)
-        ordered_paths = tuple(sorted(sources, key=str))
-        if ordered_paths:
-            start = self._index_cursor % len(ordered_paths)
-            ordered_paths = ordered_paths[start:] + ordered_paths[:start]
+        effective_sources = dict(display_sources)
+        live_paths = tuple(sorted(sources, key=str))
+        if live_paths:
+            start = self._index_cursor % len(live_paths)
+            live_paths = live_paths[start:] + live_paths[:start]
+        ordered_paths = live_paths + tuple(sorted(retained, key=str))
         remaining_budget = self.read_budget_bytes
         next_cursor = self._index_cursor
         read_bytes_this_refresh = 0
@@ -571,6 +590,12 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             with self._index_transaction() as transaction:
                 for path_index, path in enumerate(ordered_paths):
                     cached_file = self._cache.get(path)
+                    if path in retained:
+                        # 中文注释：源文件已消失，直接用索引里的明细；不 stat、
+                        # 不读取、也不推进检查点。
+                        if cached_file is not None:
+                            file_deltas[path] = cached_file.deltas
+                        continue
                     if remaining_budget > 0:
                         per_file_budget = min(
                             remaining_budget,
@@ -588,9 +613,16 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
                             if read_bytes > 0:
                                 next_cursor = self._index_cursor + path_index + 1
                     if cached_file is None:
+                        # 中文注释：目录列举和注册表有缓存，文件刚被归档/清理时
+                        # 来源里仍可能有它。若只是文件消失，沿用内存里的明细，
+                        # 避免统计短暂归零；真正的重启会从保留来源恢复。
+                        previous = self._cache.get(path)
+                        if previous is not None and not path.is_file():
+                            cached_file = previous
+                    if cached_file is None:
                         continue
                     file_deltas[path] = cached_file.deltas
-                    source = sources[path]
+                    source = display_sources[path]
                     if source.project is None and cached_file.project is not None:
                         effective_sources[path] = _UsageSource(
                             profile_name=source.profile_name,
@@ -603,12 +635,14 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
             # 中文注释：读取中途抛错时事务照样提交；提交失败也要作废暂存缓存。
             self._finish_index_transaction(transaction, report=False)
             raise
-        if ordered_paths:
-            self._index_cursor = next_cursor % len(ordered_paths)
+        if live_paths:
+            self._index_cursor = next_cursor % len(live_paths)
         self._finish_index_transaction(transaction)
         # 中文注释：账号身份按文件写进索引，检索才能按账号聚合和筛选；
-        # 这里覆盖本次扫描到的全部来源，不要求这轮真的读过文件。
-        accounts_changed = self._save_file_accounts(effective_sources)
+        # 这里覆盖本次扫描到的活来源，保留来源的账号从索引还原，不能反写。
+        accounts_changed = self._save_file_accounts(
+            {path: effective_sources[path] for path in sources}
+        )
         indexing = self._index_progress(
             tuple(sources),
             read_bytes_this_refresh=read_bytes_this_refresh,
@@ -731,6 +765,8 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
                 )
             kind = window_kind or ("days" if since is not None else "all")
             sources = self._build_sources(registries, metadata_by_profile)
+            # 中文注释：保留来源同样参与习惯分析，否则归档后趋势会突然少一段。
+            sources.update(self._retained_sources)
             conversations: list[_ConversationMetrics] = []
             for path, cached_file in self._cache.items():
                 metrics = _conversation_metrics(
@@ -761,26 +797,120 @@ class UsageAggregator(_UsageQueryMixin, _SourceDiscoveryMixin, _FileReaderMixin)
         with self._lock:
             return self._run_index_once(registries, metadata_by_profile, now)
 
-    def _remove_stale_cache(self, sources: Mapping[Path, _UsageSource]) -> None:
-        """删除已经不在扫描范围内的缓存，避免长期运行无限增长。"""
+    def _retention_roots(
+        self,
+        metadata_by_profile: Mapping[str, Mapping[str, str | None]],
+    ) -> tuple[Path, ...]:
+        """返回当前仍然参与扫描的根目录，用于判断消失的文件是否被移除。"""
 
+        roots: list[Path] = []
+        for metadata in metadata_by_profile.values():
+            codex_home = _text_value(metadata.get("codex_home"))
+            if codex_home:
+                roots.append(Path(codex_home).expanduser() / "sessions")
+        for spec in home_providers():
+            for home in self._homes[spec.key]:
+                roots.append(Path(home).expanduser())
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for root in roots:
+            key = str(root)
+            if key not in seen:
+                seen.add(key)
+                unique.append(root)
+        return tuple(unique)
+
+    def _refresh_retained_sources(
+        self,
+        sources: Mapping[Path, _UsageSource],
+        metadata_by_profile: Mapping[str, Mapping[str, str | None]],
+    ) -> dict[Path, _UsageSource]:
+        """装载文件已消失、但保留期内仍需计入统计的用量来源。
+
+        中文注释：只有扫描范围完整的长期索引器才做保留；来源签名（活文件集合 +
+        扫描根）没变时直接复用上一轮结果，避免每轮全表读取索引。同一 Codex
+        会话 ID 已出现在新路径时丢弃旧记录，防止恢复后重复统计。
+        """
+
+        if self._persistent is None or not self.prune_stale:
+            self._retained_sources = {}
+            self._retained_signature = None
+            return {}
+        roots = self._retention_roots(metadata_by_profile)
+        signature = (frozenset(sources), tuple(str(root) for root in roots))
+        if signature == self._retained_signature:
+            return self._retained_sources
+        try:
+            candidates = self._persistent.missing_with_details(sources, roots)
+        except (OSError, sqlite3.DatabaseError):
+            candidates = ()
+        live_session_ids = {
+            session_id
+            for path in sources
+            if (session_id := _codex_session_id(path)) is not None
+        }
+        kept: list[Path] = []
+        retained_ids: dict[str, Path] = {}
+        for path in sorted(candidates, key=str):
+            session_id = _codex_session_id(path)
+            if session_id is not None:
+                if session_id in live_session_ids:
+                    # 新路径已经接管同一会话，旧记录会被 prune 清掉。
+                    continue
+                previous = retained_ids.get(session_id)
+                if previous is not None and _canonical_source_rank(
+                    previous
+                ) >= _canonical_source_rank(path):
+                    continue
+                if previous is not None:
+                    kept.remove(previous)
+                retained_ids[session_id] = path
+            kept.append(path)
+        accounts = self._persistent.retained_accounts(kept)
+        missing = [path for path in kept if path not in self._cache]
+        if missing:
+            for path, cached in self._persistent.load_many(missing).items():
+                self._cache.setdefault(path, cached)
+        retained: dict[Path, _UsageSource] = {}
+        for path in kept:
+            if path not in self._cache:
+                continue
+            retained[path] = accounts.get(
+                path,
+                _UsageSource(
+                    profile_name=_UNKNOWN_RETAINED_SOURCE,
+                    account_id=None,
+                    codex_home=None,
+                ),
+            )
+        self._retained_sources = retained
+        self._retained_signature = signature
+        return retained
+
+    def _remove_stale_cache(self, sources: Mapping[Path, _UsageSource]) -> None:
+        """删除已经不在扫描范围内的缓存，保留已消失会话的用量明细。"""
+
+        keep = set(sources)
+        keep.update(self._retained_sources)
         for path in tuple(self._rollups):
-            if path not in sources:
+            if path not in keep:
                 del self._rollups[path]
         for path in tuple(self._cache):
-            if path not in sources:
+            if path not in keep:
                 del self._cache[path]
         for path in tuple(self._chat_partial):
-            if path not in sources:
+            if path not in keep:
                 del self._chat_partial[path]
         for path in tuple(self._retry_paths):
-            if path not in sources:
+            if path not in keep:
                 del self._retry_paths[path]
         if self._persistent is not None and self.prune_stale:
-            # 中文注释：prune 要全表读出路径再比对，来源集合没变时没有可删的行，
+            # 中文注释：prune 要全表读出路径再比对，允许集合没变时没有可删的行，
             # 跳过；写入失败时不记录，下一轮重试。
-            current = frozenset(sources)
-            if current != self._pruned_paths and self._persistent.prune(sources):
+            current = frozenset(keep)
+            if current != self._pruned_paths and self._persistent.prune(
+                sources, retain=self._retained_sources
+            ):
                 self._pruned_paths = current
 
     def _save_file_accounts(self, sources: Mapping[Path, _UsageSource]) -> bool:

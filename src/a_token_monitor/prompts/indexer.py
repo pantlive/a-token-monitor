@@ -236,6 +236,11 @@ class PromptIndexer:
                 groups.setdefault(key, []).append(candidate)
         order = sorted(groups)
         seen = set(order)
+        live_sessions = {
+            (key[0], _session_key(key[0], candidate))
+            for key, group in groups.items()
+            for candidate in group
+        }
         changed: list[tuple[tuple[str, str], list[_Candidate]]] = []
         unchanged = 0
         # 中文注释：一次连接分批取回全部签名；查询失败时全部当作有变化。
@@ -308,7 +313,12 @@ class PromptIndexer:
         # 中文注释：只有完整扫描才清理；重试用完的失败路径仍在 seen 里，不会被删。
         if self.prune and complete and not self._stop.is_set():
             try:
-                self._store.prune_absent(seen)
+                self._store.prune_absent(
+                    seen,
+                    roots=_prompt_roots(roots),
+                    cutoff=start if self.lookback_days > 0 else None,
+                    live_sessions=live_sessions,
+                )
             except sqlite3.DatabaseError:
                 _LOGGER.warning("提问索引清理过期路径失败", exc_info=True)
                 complete = False
@@ -420,6 +430,34 @@ class PromptIndexer:
             last_error=type(error).__name__,
             mode=self._store.mode,
         )
+
+
+def _prompt_roots(roots: AlertContextRoots) -> tuple[Path, ...]:
+    """展开提问索引的扫描根，供 prune 判断路径是否仍属于当前范围。"""
+
+    collected: list[Path] = []
+    for value in (
+        roots.codex_sessions,
+        roots.claude_projects,
+        roots.kimi_sessions,
+        roots.commandcode_projects,
+        roots.grok_sessions,
+        roots.dsh_sessions,
+        roots.opencode_dbs,
+        roots.cursor_projects,
+        roots.gemini_homes,
+        roots.qwen_homes,
+        roots.aider_homes,
+    ):
+        collected.extend(Path(path).expanduser() for path in value)
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in collected:
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return tuple(unique)
 
 
 def _signature(size: int, mtime: float) -> tuple[int, int]:

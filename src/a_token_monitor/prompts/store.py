@@ -30,6 +30,8 @@ class PromptRow:
     cwd: str
     ts: float
     text: str
+    # 中文注释：仅用于判断原会话是否还在，不交给网页（避免泄露本机路径）。
+    path: str = ""
 
 
 class PromptStore:
@@ -150,17 +152,77 @@ class PromptStore:
                         (int(cursor.lastrowid), text.casefold()),
                     )
 
-    def prune_absent(self, seen: set[tuple[str, str]]) -> None:
-        """删掉本轮没有再见到的路径。只能在完整扫完之后调用。"""
+    def prune_absent(
+        self,
+        seen: set[tuple[str, str]],
+        *,
+        roots: Sequence[Path] = (),
+        cutoff: float | None = None,
+        live_sessions: set[tuple[str, str]] | None = None,
+    ) -> None:
+        """删掉本轮没有再见到的路径。只能在完整扫完之后调用。
 
+        与用量索引相同的保留规则：原文件确实消失、仍在当前扫描根内、且
+        还有提问的路径保留到 ``cutoff``（lookback_days 到期）为止；同一会话
+        已在别处出现时删除旧路径；文件还在但被排除或去重的记录照常删除。
+        """
+
+        normalized_roots = tuple(Path(root).expanduser() for root in roots)
+        live = live_sessions or set()
         with closing(self._connect()) as connection, connection:
+            latest_by_path = {
+                (str(product), str(path)): float(latest)
+                for product, path, latest in connection.execute(
+                    """
+                    SELECT product, path, MAX(ts)
+                    FROM prompt
+                    GROUP BY product, path
+                    """
+                )
+                if isinstance(latest, (int, float))
+            }
             rows = connection.execute(
-                "SELECT DISTINCT product, path FROM prompt_file_state"
+                """
+                SELECT product, path, session_id
+                FROM prompt_file_state
+                """
             ).fetchall()
-            for product, path in rows:
-                if (str(product), str(path)) in seen:
+            by_path: dict[tuple[str, str], dict[str, object]] = {}
+            sessions_by_path: dict[tuple[str, str], set[str]] = {}
+            for product, path, session_id in rows:
+                key = (str(product), str(path))
+                bucket = by_path.setdefault(key, {"latest": None})
+                latest = latest_by_path.get(key)
+                if latest is not None:
+                    bucket["latest"] = latest
+                sessions_by_path.setdefault(key, set()).add(str(session_id))
+            seen_sessions: set[tuple[str, str]] = set(live)
+            for product, path in seen:
+                for session_id in sessions_by_path.get((product, path), set()):
+                    seen_sessions.add((product, session_id))
+            for key, bucket in by_path.items():
+                if key in seen:
                     continue
-                self._delete_path(connection, str(product), str(path))
+                product, path_text = key
+                path = Path(path_text)
+                sessions = sessions_by_path.get(key, set())
+                # 同一会话已在别处出现：旧路径整条清掉，避免检索到重复记录。
+                if any((product, item) in seen_sessions for item in sessions):
+                    self._delete_path(connection, product, path_text)
+                    continue
+                if not path.exists():
+                    if normalized_roots and not _under_any(path, normalized_roots):
+                        self._delete_path(connection, product, path_text)
+                        continue
+                    stored_latest = bucket.get("latest")
+                    if cutoff is not None and (
+                        not isinstance(stored_latest, (int, float))
+                        or stored_latest < cutoff
+                    ):
+                        self._delete_path(connection, product, path_text)
+                    continue
+                # 文件还在却没被本轮扫到：已排除、去重或格式不再支持。
+                self._delete_path(connection, product, path_text)
 
     def search_rows(
         self,
@@ -208,7 +270,7 @@ class PromptStore:
             found = connection.execute(
                 f"""
                 SELECT prompt.id, prompt.product, prompt.session_id,
-                       prompt.cwd, prompt.ts, prompt.text
+                       prompt.cwd, prompt.ts, prompt.text, prompt.path
                 FROM {source}
                 {where}
                 ORDER BY prompt.ts DESC, prompt.id DESC
@@ -224,6 +286,7 @@ class PromptStore:
                 cwd=str(row[3] or ""),
                 ts=float(row[4]),
                 text=str(row[5] or ""),
+                path=str(row[6] or ""),
             )
             for row in found
         ]
@@ -358,6 +421,18 @@ class PromptStore:
             "DELETE FROM prompt_file_state WHERE product = ? AND path = ?",
             (product, path),
         )
+
+
+def _under_any(path: Path, roots: Sequence[Path]) -> bool:
+    """路径是否位于任一扫描根之下（不解析符号链接）。"""
+
+    for root in roots:
+        try:
+            if path == root or root in path.parents:
+                return True
+        except OSError:  # pragma: no cover - 纯路径比较
+            continue
+    return False
 
 
 def _prepare_text(text: str) -> str:

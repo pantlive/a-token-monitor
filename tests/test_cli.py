@@ -49,7 +49,7 @@ from a_token_monitor.usage import (
 )
 from a_token_monitor.quota import QuotaSnapshot, QuotaWindow
 from a_token_monitor.registry import MultiSessionRegistry
-from a_token_monitor.traffic import TrafficAlert
+from a_token_monitor.traffic import TrafficAlert, format_bytes
 
 
 def _sample_alert(observed_at: float | None = None) -> TrafficAlert:
@@ -1351,6 +1351,42 @@ class CliTests(unittest.TestCase):
         self.assertTrue(still_there)
 
 
+    def test_sessions_clean_reports_actual_deleted_bytes(self) -> None:
+        """--yes 清理后显示实际删除数和实际释放量，而不是计划值。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            session = _write_stale_session(home, 100)
+            expected = session.stat().st_size
+
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                code = main(
+                    [
+                        "--state-dir",
+                        str(root / "state"),
+                        "--codex-home",
+                        str(home),
+                        "sessions",
+                        "--clean",
+                        "--older-than",
+                        "30",
+                        "--yes",
+                    ]
+                )
+            output = buffer.getvalue()
+            removed = not session.exists()
+
+        self.assertEqual(code, 0)
+        self.assertTrue(removed)
+        self.assertIn("实际删除 1 个会话文件", output)
+        self.assertIn("实际释放", output)
+        self.assertIn(format_bytes(expected), output)
+
     def test_sessions_archive_single_session_by_id(self) -> None:
         """--session 支持按会话 ID 或路径单独归档，缺省只预览。"""
 
@@ -1593,7 +1629,7 @@ class CliTests(unittest.TestCase):
                 (home_a, home_b),
                 session_values=(session_id,),
                 message_parts=(
-                    f"会话 ID {session_id} 匹配到 2 个会话文件",
+                    f"会话 ID {session_id} 匹配到 2 个会话",
                     str(first),
                     str(second),
                     "请改用完整 JSONL 路径",
