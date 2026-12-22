@@ -17,6 +17,7 @@ from .accounts import (
 from .alerts import AlertStoreError, TrafficAlertStore
 from .dashboard import DashboardConfig, DashboardServer
 from .health import HealthTracker
+from .project_usage import ProjectUsageManager
 from .housekeeping import (
     AuditTarget,
     DiskThresholds,
@@ -180,6 +181,12 @@ class MultiAccountMonitor:
             ),
             archive_dir=self.state_dir / "archives",
             active_paths=self._active_session_paths,
+            logger=self.logger,
+        )
+        self.project_usage = ProjectUsageManager(
+            self.state_dir,
+            housekeeping=self.housekeeping,
+            usage_index=self.state_dir / "usage-index.sqlite3",
             logger=self.logger,
         )
         self._advice_checked_at = 0.0
@@ -773,6 +780,7 @@ class MultiAccountMonitor:
                         traffic_monitor=self.traffic_monitor,
                         alert_store=self.alert_store,
                         housekeeping=self.housekeeping,
+                        project_usage=self.project_usage,
                         session_thresholds=self.session_thresholds,
                         scan_dirs=self.scan_dirs_controller,
                         health=self.health,

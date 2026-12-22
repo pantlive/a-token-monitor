@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from typing import Any
@@ -91,6 +92,8 @@ def _result(row: PromptRow, keyword: str) -> dict[str, Any]:
         "session_id": row.session_id,
         "cwd": row.cwd,
         "ts": row.ts,
+        # 中文注释：只告诉页面原会话还在不在，不发送本机路径本身。
+        "source_missing": bool(row.path) and not os.path.exists(row.path),
         # 中文注释：text 给 CLI 打原文；HTTP 层发送前会删掉，页面只看 excerpt。
         "text": row.text,
         "excerpt": excerpt,

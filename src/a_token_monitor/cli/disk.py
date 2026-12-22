@@ -215,10 +215,11 @@ def _session_housekeeping(args: argparse.Namespace) -> int:
         return 0
     if result["action"] == "archive":
         sys.stdout.write(
-            f"已归档并删除 {result['deleted']} 个会话文件，"
-            f"原始 {format_bytes(result['bytes'])}，"
+            f"已归档并删除 {result['deleted']} 个会话文件"
+            f"（计划 {result['count']} 个），"
+            f"已删原文件 {format_bytes(result['deleted_bytes'])}，"
             f"归档 {format_bytes(result['archive_bytes'])}，"
-            f"减少磁盘占用 {format_bytes(result['saved_bytes'])}。\n"
+            f"实际减少磁盘占用 {format_bytes(result['saved_bytes'])}。\n"
         )
         sys.stdout.write(
             f"归档文件 {result['archive']}，manifest {result['manifest']}。\n"
@@ -228,11 +229,16 @@ def _session_housekeeping(args: argparse.Namespace) -> int:
         )
     else:
         sys.stdout.write(
-            f"已清理 {result['deleted']} 个会话文件，"
-            f"释放 {format_bytes(result['bytes'])}。\n"
+            f"已清理：实际删除 {result['deleted']} 个会话文件"
+            f"（计划 {result['count']} 个），"
+            f"实际释放 {format_bytes(result['deleted_bytes'])}。\n"
         )
     if result["failed"]:
-        sys.stdout.write(f"{len(result['failed'])} 个文件删除失败。\n")
+        sys.stdout.write(
+            f"{len(result['failed'])} 个文件删除失败，已保留：\n"
+        )
+        for item in result["failed"]:
+            sys.stdout.write(f"  - {item['path']}：{item['error']}\n")
     return 0
 
 
@@ -252,10 +258,12 @@ def _resolve_session_paths(
     if not keys:
         raise HousekeepingError("--session 不能为空")
     sessions = monitor.sessions()
-    by_path = {str(item.path) for item in sessions}
-    by_id: dict[str, list[str]] = {}
+    by_path = {str(item.path): item for item in sessions}
+    by_id: dict[str, set[str]] = {}
+    by_group: dict[str, list[str]] = {}
     for item in sessions:
-        by_id.setdefault(item.session_id, []).append(str(item.path))
+        by_id.setdefault(item.session_id, set()).add(item.session_key)
+        by_group.setdefault(item.session_key, []).append(str(item.path))
     resolved: list[str] = []
     seen: set[str] = set()
     for index, key in enumerate(keys, start=1):
@@ -265,28 +273,29 @@ def _resolve_session_paths(
                 f"第 {index} 个 --session 是空值；这样会扩大清理范围，已拒绝"
             )
         candidate = str(Path(text).expanduser())
-        matches: tuple[str, ...]
         if candidate in by_path:
-            matches = (candidate,)
+            groups = {by_path[candidate].session_key}
         else:
-            matches = tuple(
-                by_id.get(text) or by_id.get(Path(text).stem) or ()
-            )
-        if not matches:
+            groups = by_id.get(text) or by_id.get(Path(text).stem) or set()
+        if not groups:
             raise HousekeepingError(
                 f"找不到会话 {text}；可用 a-token-monitor sessions --all 查看会话 ID"
             )
-        if len(matches) > 1:
-            listed = "、".join(matches)
+        if len(groups) > 1:
+            listed = "、".join(
+                path for group in sorted(groups) for path in by_group.get(group, ())
+            )
             raise HousekeepingError(
-                f"会话 ID {text} 匹配到 {len(matches)} 个会话文件：{listed}。"
+                f"会话 ID {text} 匹配到 {len(groups)} 个会话：{listed}。"
                 "请改用完整 JSONL 路径。"
             )
-        path = matches[0]
-        if path in seen:
-            continue
-        seen.add(path)
-        resolved.append(path)
+        # 中文注释：一个会话由多个文件组成时，选中任一成员即处理整组；
+        # 同组路径去重后一起交给 CleanupCriteria。
+        for path in by_group.get(next(iter(groups)), ()):
+            if path in seen:
+                continue
+            seen.add(path)
+            resolved.append(path)
     return tuple(resolved)
 
 
@@ -300,7 +309,8 @@ def _print_cleanup_preview(preview: dict[str, object], days: int) -> None:
         else f"超过 {days} 天的会话文件"
     )
     sys.stdout.write(
-        f"将处理 {preview['count']} 个{scope}，"
+        f"将处理 {preview['count']} 个{scope}"
+        f"（{preview.get('sessions', preview['count'])} 个会话），"
         f"约 {format_bytes(int(preview['bytes']))}"
         f"（跳过活动会话 {preview['skipped_active']} 个、过新 "
         f"{preview['skipped_recent']} 个、小于下限 {preview['skipped_small']} 个）。\n"

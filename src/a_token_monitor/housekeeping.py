@@ -148,6 +148,15 @@ class SessionFile:
     modified_at: float
     session_id: str
     project: str = _UNKNOWN_PROJECT
+    # 中文注释：同一会话的多个文件（Kimi 的 state/wire、Claude 主会话与
+    # subagents、Command Code 的同名 sidecar）用同一个内部分组键。
+    group_key: str = ""
+
+    @property
+    def session_key(self) -> str:
+        """返回会话分组键；单文件会话退化成自身路径。"""
+
+        return self.group_key or str(self.path)
 
     def to_dict(self) -> dict[str, Any]:
         """转换为 Dashboard / CLI 展示字段。"""
@@ -239,6 +248,18 @@ class CleanupPlan:
 
         return sum(item.size for item in self.files)
 
+    @property
+    def sessions(self) -> int:
+        """返回将处理的会话数（一个会话可能对应多个文件）。"""
+
+        return len({item.session_key for item in self.files})
+
+    @property
+    def session_count(self) -> int:
+        """``sessions`` 的别名，供调用方按「会话数」语义读取。"""
+
+        return self.sessions
+
     def to_dict(self, include_items: bool = True) -> dict[str, Any]:
         """转换为 Dashboard / CLI 展示字段。"""
 
@@ -246,6 +267,8 @@ class CleanupPlan:
             "criteria": self.criteria.to_dict(),
             "cutoff": self.cutoff,
             "count": self.count,
+            "sessions": self.sessions,
+            "session_count": self.sessions,
             "bytes": self.total_bytes,
             "skipped_active": self.skipped_active,
             "skipped_recent": self.skipped_recent,
@@ -507,40 +530,63 @@ class HousekeepingMonitor:
             if criteria is not None and criteria.products
             else None
         )
+        sessions: dict[str, list[SessionFile]] = {}
         for item in self.sessions():
             if wanted_products is not None and item.product not in wanted_products:
                 continue
-            entry = grouped.get(item.project)
+            sessions.setdefault(item.session_key, []).append(item)
+        for members in sessions.values():
+            project = next(
+                (
+                    item.project
+                    for item in members
+                    if item.project and item.project != _UNKNOWN_PROJECT
+                ),
+                members[0].project,
+            )
+            entry = grouped.get(project)
             if entry is None:
                 entry = {
-                    "project": item.project,
+                    "project": project,
                     "files": 0,
                     "bytes": 0,
                     "oldest_at": None,
                     "newest_at": None,
                 }
-                grouped[item.project] = entry
-            entry["files"] += 1
-            entry["bytes"] += item.size
-            entry["oldest_at"] = (
-                item.modified_at
-                if entry["oldest_at"] is None
-                else min(entry["oldest_at"], item.modified_at)
-            )
-            entry["newest_at"] = (
-                item.modified_at
-                if entry["newest_at"] is None
-                else max(entry["newest_at"], item.modified_at)
-            )
+                grouped[project] = entry
+            entry["files"] += len(members)
+            entry["bytes"] += sum(item.size for item in members)
+            for item in members:
+                entry["oldest_at"] = (
+                    item.modified_at
+                    if entry["oldest_at"] is None
+                    else min(entry["oldest_at"], item.modified_at)
+                )
+                entry["newest_at"] = (
+                    item.modified_at
+                    if entry["newest_at"] is None
+                    else max(entry["newest_at"], item.modified_at)
+                )
         if criteria is not None:
             selected: dict[str, dict[str, int]] = {}
+            selected_groups: dict[str, list[SessionFile]] = {}
             for item in self.plan(criteria).files:
-                bucket = selected.get(item.project)
+                selected_groups.setdefault(item.session_key, []).append(item)
+            for members in selected_groups.values():
+                project = next(
+                    (
+                        item.project
+                        for item in members
+                        if item.project and item.project != _UNKNOWN_PROJECT
+                    ),
+                    members[0].project,
+                )
+                bucket = selected.get(project)
                 if bucket is None:
                     bucket = {"files": 0, "bytes": 0}
-                    selected[item.project] = bucket
-                bucket["files"] += 1
-                bucket["bytes"] += item.size
+                    selected[project] = bucket
+                bucket["files"] += len(members)
+                bucket["bytes"] += sum(item.size for item in members)
             for project, entry in grouped.items():
                 bucket = selected.get(project)
                 entry["selected_files"] = bucket["files"] if bucket else 0
@@ -597,33 +643,49 @@ class HousekeepingMonitor:
         observed_at = time.time() if now is None else float(now)
         active = self.active_paths()
         available = {str(item.path): item for item in self.sessions()}
+        groups: dict[str, list[SessionFile]] = {}
+        for item in available.values():
+            groups.setdefault(item.session_key, []).append(item)
+        group_states: dict[str, dict[str, Any]] = {}
+        for group_key, members in groups.items():
+            latest = max(item.modified_at for item in members)
+            if any(_path_is_protected(item.path, active) for item in members):
+                group_states[group_key] = {
+                    "eligible": False,
+                    "reason": "会话仍在运行",
+                }
+                continue
+            if observed_at - latest < _MIN_AGE_SECONDS:
+                group_states[group_key] = {
+                    "eligible": False,
+                    "reason": "最近 10 分钟内仍在写入",
+                }
+                continue
+            group_states[group_key] = {
+                "eligible": True,
+                "reason": None,
+                "size": sum(item.size for item in members),
+                "files": len(members),
+                "session_id": members[0].session_id,
+            }
         states: dict[str, dict[str, Any]] = {}
         for raw in paths:
             if not raw:
                 continue
             key = str(Path(str(raw)).expanduser())
-            item = available.get(key)
-            if item is None:
+            found = available.get(key)
+            if found is None:
                 states[key] = {
                     "eligible": False,
                     "reason": "不在可归档的会话目录内",
                 }
                 continue
-            if _path_is_protected(item.path, active):
-                states[key] = {"eligible": False, "reason": "会话仍在运行"}
-                continue
-            if observed_at - item.modified_at < _MIN_AGE_SECONDS:
-                states[key] = {
-                    "eligible": False,
-                    "reason": "最近 10 分钟内仍在写入",
-                }
-                continue
-            states[key] = {
-                "eligible": True,
-                "reason": None,
-                "size": item.size,
-                "session_id": item.session_id,
-            }
+            state = group_states.get(found.session_key)
+            states[key] = (
+                dict(state)
+                if state is not None
+                else {"eligible": False, "reason": "不在可归档的会话目录内"}
+            )
         return states
 
     def plan(
@@ -659,45 +721,62 @@ class HousekeepingMonitor:
         skipped_recent = 0
         skipped_small = 0
         skipped_project = 0
+        groups: dict[str, list[SessionFile]] = {}
         for item in candidates:
-            if wanted is not None and str(item.path) not in wanted:
-                continue
-            # 中文注释：指定具体会话时以路径为准；否则先排除其他 Agent，
-            # 让活动、过新等跳过计数只反映当前选择范围。
             if (
                 wanted is None
                 and wanted_products is not None
                 and item.product not in wanted_products
             ):
+                # 中文注释：先按 Agent 缩小范围，让活动、过新等跳过计数只
+                # 反映当前选择范围；组内成员属于同一 Agent。
                 continue
-            if _path_is_protected(item.path, active):
-                skipped_active += 1
+            groups.setdefault(item.session_key, []).append(item)
+        ranked: list[tuple[float, str, list[SessionFile]]] = []
+        for group_key, members in groups.items():
+            members.sort(key=lambda item: str(item.path))
+            if wanted is not None and not any(
+                str(item.path) in wanted for item in members
+            ):
                 continue
-            # 中文注释：指定具体会话时不再看项目筛选，只按路径精确匹配。
+            project = next(
+                (
+                    item.project
+                    for item in members
+                    if item.project and item.project != _UNKNOWN_PROJECT
+                ),
+                members[0].project,
+            )
+            # 中文注释：指定具体会话时不再看项目筛选，选中一个成员即整组。
             if (
                 wanted is None
                 and wanted_projects is not None
-                and item.project not in wanted_projects
+                and project not in wanted_projects
             ):
-                skipped_project += 1
+                skipped_project += len(members)
                 continue
-            too_recent = observed_at - item.modified_at < _MIN_AGE_SECONDS
+            if any(_path_is_protected(item.path, active) for item in members):
+                skipped_active += len(members)
+                continue
+            latest = max(item.modified_at for item in members)
+            too_recent = observed_at - latest < _MIN_AGE_SECONDS
             # 中文注释：指定具体会话或整项目压缩时不再看保留天数，
-            # 但过新的文件仍然跳过。
+            # 但过新的会话仍然跳过；组内任一成员过新即整组保留。
             bypass_age = wanted is not None or selected_criteria.any_age
-            if too_recent or (not bypass_age and item.modified_at > cutoff):
-                skipped_recent += 1
+            if too_recent or (not bypass_age and latest > cutoff):
+                skipped_recent += len(members)
                 continue
-            if item.size < selected_criteria.min_bytes:
-                skipped_small += 1
+            total_size = sum(item.size for item in members)
+            if total_size < selected_criteria.min_bytes:
+                skipped_small += len(members)
                 continue
-            chosen.append(item)
-        # 中文注释：按「体积 × 闲置时长」降序——很久没用且占用大的会话排在最前，
-        # 展示与归档执行都用这个顺序。
-        chosen.sort(
-            key=lambda item: item.size * max(0.0, observed_at - item.modified_at),
-            reverse=True,
-        )
+            # 中文注释：默认顺序按「整组体积 × 闲置时长」降序，组内按路径稳定
+            # 排列，避免一个会话的文件散落在结果不同位置。
+            rank = total_size * max(0.0, observed_at - latest)
+            ranked.append((rank, group_key, members))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        for _, _, members in ranked:
+            chosen.extend(members)
         return CleanupPlan(
             criteria=selected_criteria,
             cutoff=cutoff,
@@ -747,6 +826,8 @@ class HousekeepingMonitor:
             return {
                 "action": "archive",
                 "count": 0,
+                "sessions": 0,
+                "session_count": 0,
                 "bytes": 0,
                 "archive_bytes": 0,
                 "deleted_bytes": 0,
@@ -826,6 +907,14 @@ class HousekeepingMonitor:
             total_bytes=plan_bytes,
         )
         self._invalidate_sessions()
+        _remove_empty_session_dirs(
+            deleted,
+            tuple(
+                target.sessions_root
+                for target in self.targets
+                if target.sessions_root is not None
+            ),
+        )
         # 中文注释：实际减少的占用 = 已删掉的原文件 - 新生成的归档；删除失败的仍占磁盘。
         archive_bytes = _safe_size(archive_path)
         deleted_bytes = _deleted_bytes(plan.files, deleted)
@@ -838,6 +927,8 @@ class HousekeepingMonitor:
             "archive": str(archive_path),
             "archive_sha256": archive_digest,
             "count": plan.count,
+            "sessions": plan.sessions,
+            "session_count": plan.sessions,
             "bytes": plan_bytes,
             "archive_bytes": archive_bytes,
             "deleted_bytes": deleted_bytes,
@@ -864,6 +955,8 @@ class HousekeepingMonitor:
         return {
             "action": "archive",
             "count": plan.count,
+            "sessions": plan.sessions,
+            "session_count": plan.sessions,
             "bytes": plan_bytes,
             "archive_bytes": archive_bytes,
             "deleted_bytes": deleted_bytes,
@@ -910,6 +1003,14 @@ class HousekeepingMonitor:
             total_bytes=plan_bytes,
         )
         self._invalidate_sessions()
+        _remove_empty_session_dirs(
+            deleted,
+            tuple(
+                target.sessions_root
+                for target in self.targets
+                if target.sessions_root is not None
+            ),
+        )
         deleted_bytes = _deleted_bytes(plan.files, deleted)
         if plan.count:
             self.logger.info(
@@ -920,6 +1021,8 @@ class HousekeepingMonitor:
         return {
             "action": "clean",
             "count": plan.count,
+            "sessions": plan.sessions,
+            "session_count": plan.sessions,
             "bytes": plan_bytes,
             "archive_bytes": 0,
             "deleted_bytes": deleted_bytes,
@@ -1152,13 +1255,23 @@ class HousekeepingMonitor:
                         confirm=True,
                         progress=update,
                     )
-            except (HousekeepingError, OSError, ValueError) as error:
+            except Exception as error:  # noqa: BLE001 - 任何异常都要结束任务
+                # 中文注释：后台线程不能把意外异常留成永远「进行中」；记录日志、
+                # 置为失败，并保留可展示的错误文字（不包含文件内容）。
+                self.logger.exception("磁盘清理后台任务失败")
                 with self._task_lock:
                     entry = self._tasks.get(task_id)
                     if entry is not None:
                         entry["state"] = "failed"
-                        entry["error"] = str(error)
+                        entry["error"] = str(error) or type(error).__name__
                         entry["finished_at"] = time.time()
+                        entry["progress"] = {
+                            "phase": "failed",
+                            "done": 0,
+                            "total": 0,
+                            "bytes_done": 0,
+                            "total_bytes": 0,
+                        }
                 return
             with self._task_lock:
                 entry = self._tasks.get(task_id)
@@ -1170,16 +1283,20 @@ class HousekeepingMonitor:
                         "phase": "done",
                         "done": result.get("deleted", result.get("count", 0)),
                         "total": result.get("count", 0),
-                        "bytes_done": result.get("bytes", 0),
+                        "bytes_done": result.get(
+                            "deleted_bytes", result.get("bytes", 0)
+                        ),
                         "total_bytes": result.get("bytes", 0),
                     }
 
+        initial = dict(task)
+        initial["progress"] = dict(task["progress"])
         threading.Thread(
             target=run,
             name=f"a-token-monitor-{action}",
             daemon=True,
         ).start()
-        return dict(task)
+        return initial
 
     def task(self, task_id: str) -> dict[str, Any] | None:
         """返回后台任务的最新状态。"""
@@ -1330,9 +1447,62 @@ def scan_session_files(
                 modified_at=stat_result.st_mtime,
                 session_id=_resolve_session_id(target, path),
                 project=_resolve_project(target, path, stat_result, project_cache),
+                group_key=_session_group_key(target, path),
             )
         )
     return tuple(files)
+
+
+def _session_group_key(target: AuditTarget, path: Path) -> str:
+    """返回一个会话文件的内部归组键。
+
+    Kimi / Grok / DSH 按会话目录，Claude 把主会话与 subagents 合并，Command
+    Code 按同名文件组，Cursor 按会话目录；其余（以及不在会话目录里的共享
+    文件）保持单文件，避免把互不相关的文件当成一个会话。
+    """
+
+    root = target.sessions_root
+    if root is None:
+        return str(path)
+    product = target.product
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return str(path)
+    parts = relative.parts
+    if product in {"kimi", "grok", "dsh"}:
+        # 布局：<root>/<项目>/<会话>/...；根上的共享文件不并组。
+        if len(parts) >= 3:
+            return str(root / parts[0] / parts[1])
+        return str(path)
+    if product == "claude":
+        # 布局：<root>/<项目>/<会话>.jsonl 或 <root>/<项目>/<会话>/subagents/...
+        if len(parts) >= 2:
+            session = parts[1]
+            if session.endswith(".jsonl"):
+                session = session[: -len(".jsonl")]
+            return str(root / parts[0] / session)
+        return str(path)
+    if product == "command-code":
+        name = path.name
+        for suffix in (".checkpoints.jsonl", ".meta.json", ".jsonl"):
+            if name.endswith(suffix):
+                stem = name[: -len(suffix)]
+                if stem:
+                    return str(path.with_name(stem))
+        return str(path)
+    if product == "cursor":
+        # 布局：<root>/<项目>/agent-transcripts/<会话>/...；直接放在
+        # agent-transcripts 下的文件各自是一条转录，其他共享文件不并组。
+        if "agent-transcripts" not in parts:
+            return str(path)
+        index = parts.index("agent-transcripts")
+        # 直接放在 agent-transcripts 下的文件各自是一条转录；再下一层
+        # 开始是会话目录，按会话目录归组。
+        if len(parts) <= index + 2:
+            return str(path)
+        return str(root.joinpath(*parts[: index + 2]))
+    return str(path)
 
 
 def _resolve_session_id(target: AuditTarget, path: Path) -> str:
@@ -1622,7 +1792,7 @@ def _rank_children(
 ) -> list[dict[str, Any]]:
     """按占用排序一级子目录，返回展示用列表。"""
 
-    items = [
+    items: list[dict[str, Any]] = [
         {"name": name, "bytes": size}
         for name, size in children.items()
         if size > 0
@@ -1641,10 +1811,11 @@ def _delete_files(
     total_bytes: int | None = None,
     active_ttl: float = _ACTIVE_SNAPSHOT_TTL_SECONDS,
 ) -> tuple[list[str], list[dict[str, str]]]:
-    """删除文件，返回成功路径和失败原因。
+    """按会话整组删除文件，返回成功路径和失败原因。
 
-    中文注释：活动路径按带时效的快照读取，超过 ``active_ttl`` 秒才重新取，
-    避免每个文件都扫一遍注册表和进程；逐文件的签名、大小、mtime 核对不变。
+    中文注释：活动路径按带时效的快照读取，超过 ``active_ttl`` 秒才重新取。
+    每个会话在删除前整组复查：任一成员活动、签名变化或出现新成员，整组保留；
+    删除过程中某个成员失败时，同组剩余成员也保留并报告，避免只处理半个会话。
     """
 
     deleted: list[str] = []
@@ -1655,40 +1826,182 @@ def _delete_files(
     bytes_done = 0
     snapshot: set[str] | None = None
     snapshot_at = 0.0
-    for index, item in enumerate(files, start=1):
+
+    def active_snapshot(force: bool = False) -> set[str] | None:
+        nonlocal snapshot, snapshot_at
+        if active_paths is None:
+            return None
+        now_mono = time.monotonic()
+        if force or snapshot is None or now_mono - snapshot_at >= active_ttl:
+            snapshot = active_paths()
+            snapshot_at = time.monotonic()
+        return snapshot
+
+    groups: dict[str, list[SessionFile]] = {}
+    for item in files:
+        groups.setdefault(item.session_key, []).append(item)
+    done = 0
+    for members in groups.values():
+        members.sort(key=lambda item: str(item.path))
+        reason: str | None = None
         try:
-            # 中文注释：名单读取失败时直接跳过删除，不能把失败当成没有活动会话；
-            # 失败后不缓存，下一个文件会重新读取。
-            if active_paths is not None:
-                now_mono = time.monotonic()
-                if snapshot is None or now_mono - snapshot_at >= active_ttl:
-                    snapshot = None
-                    snapshot = active_paths()
-                    snapshot_at = time.monotonic()
-                if _path_is_protected(item.path, snapshot):
+            # 中文注释：多文件会话在删除前强制重读活动名单；单文件沿用
+            # 带时效的快照，避免每个文件都扫一遍注册表和进程。
+            active = active_snapshot(force=len(members) > 1)
+        except Exception as error:  # noqa: BLE001 - 名单读取失败时保留整组
+            active = None
+            reason = str(error) or "无法读取活动会话名单，已保留整组文件"
+        if reason is not None:
+            pass
+        elif active is not None and any(
+            _path_is_protected(item.path, active) for item in members
+        ):
+            reason = "会话重新开始运行，已保留整组文件"
+        else:
+            try:
+                if signatures is not None and any(
+                    signatures.get(item.path) != _session_file_signature(item.path)
+                    for item in members
+                ):
+                    reason = "会话文件发生变化，已保留整组文件"
+                elif any(
+                    _session_file_signature(item.path)[2] != item.size
+                    or item.path.stat().st_mtime != item.modified_at
+                    for item in members
+                ):
+                    reason = "会话文件发生变化，已保留整组文件"
+                elif _session_group_has_new_files(members):
+                    reason = "会话目录出现新文件，已保留整组文件"
+            except (OSError, HousekeepingError) as error:
+                reason = str(error) or "会话文件发生变化，已保留整组文件"
+        if reason is not None:
+            for item in members:
+                failed.append({"path": str(item.path), "error": reason})
+                done += 1
+                bytes_done += item.size
+                _report_progress(
+                    progress,
+                    phase="delete",
+                    done=done,
+                    total=total_count,
+                    bytes_done=bytes_done,
+                    total_bytes=total_bytes,
+                )
+            continue
+        for index, item in enumerate(members):
+            try:
+                # 中文注释：单文件会话刚刚整组复查过，不再重复读取名单；
+                # 多文件会话在每个成员前复用带时效的快照再查一次。
+                if len(members) > 1:
+                    active = active_snapshot()
+                if active is not None and _path_is_protected(item.path, active):
                     raise HousekeepingError("会话重新开始运行，已保留原文件")
-            signature = _session_file_signature(item.path)
-            expected = signatures.get(item.path) if signatures is not None else None
-            if (
-                (expected is not None and signature != expected)
-                or signature[2] != item.size
-                or item.path.stat().st_mtime != item.modified_at
-            ):
-                raise HousekeepingError("会话文件发生变化，已保留原文件")
-            item.path.unlink()
-            deleted.append(str(item.path))
-        except (OSError, HousekeepingError) as error:
-            failed.append({"path": str(item.path), "error": str(error)})
-        bytes_done += item.size
-        _report_progress(
-            progress,
-            phase="delete",
-            done=index,
-            total=total_count,
-            bytes_done=bytes_done,
-            total_bytes=total_bytes,
-        )
+                signature = _session_file_signature(item.path)
+                expected = signatures.get(item.path) if signatures is not None else None
+                if (
+                    (expected is not None and signature != expected)
+                    or signature[2] != item.size
+                    or item.path.stat().st_mtime != item.modified_at
+                ):
+                    raise HousekeepingError("会话文件发生变化，已保留原文件")
+                item.path.unlink()
+                deleted.append(str(item.path))
+            except (OSError, HousekeepingError) as error:
+                failed.append({"path": str(item.path), "error": str(error)})
+                # 中文注释：同组后面还没删的文件保持原样，整组不再继续删。
+                for remaining in members[index + 1 :]:
+                    failed.append(
+                        {
+                            "path": str(remaining.path),
+                            "error": "同组其他文件删除失败，已保留",
+                        }
+                    )
+                done += len(members) - index
+                bytes_done += sum(item.size for item in members[index:])
+                _report_progress(
+                    progress,
+                    phase="delete",
+                    done=done,
+                    total=total_count,
+                    bytes_done=bytes_done,
+                    total_bytes=total_bytes,
+                )
+                break
+            done += 1
+            bytes_done += item.size
+            _report_progress(
+                progress,
+                phase="delete",
+                done=done,
+                total=total_count,
+                bytes_done=bytes_done,
+                total_bytes=total_bytes,
+            )
     return deleted, failed
+
+
+def _session_group_has_new_files(members: Sequence[SessionFile]) -> bool:
+    """复查一个会话目录里是否出现了计划外的新文件。"""
+
+    if not members:
+        return False
+    group_key = members[0].session_key
+    product = members[0].product
+    expected = {str(item.path) for item in members}
+    group_path = Path(group_key)
+    if group_path.is_dir():
+        suffixes = {".jsonl"} if product in {"claude", "cursor"} else None
+        try:
+            for path in group_path.rglob("*"):
+                if not path.is_file():
+                    continue
+                if suffixes is not None and path.suffix not in suffixes:
+                    continue
+                if str(path) not in expected:
+                    return True
+        except OSError:
+            # 中文注释：读不清就按「有变化」处理，宁可保留。
+            return True
+        return False
+    if product == "command-code":
+        stem = group_path.name
+        try:
+            for path in group_path.parent.glob(f"{stem}*"):
+                if path.is_file() and str(path) not in expected:
+                    return True
+        except OSError:
+            return True
+    return False
+
+
+def _remove_empty_session_dirs(
+    paths: Sequence[str],
+    roots: Sequence[Path],
+) -> None:
+    """只清理会话根以下的空目录，绝不删除会话根本身。"""
+
+    root_texts = {str(root) for root in roots}
+    candidates: set[Path] = set()
+    for raw in paths:
+        parent = Path(raw).parent
+        for root in roots:
+            try:
+                if parent == root or root not in parent.parents:
+                    continue
+            except OSError:  # pragma: no cover - 纯路径比较
+                continue
+            candidates.add(parent)
+            break
+    for parent in sorted(candidates, key=lambda item: len(item.parts), reverse=True):
+        current = parent
+        while str(current) not in root_texts:
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            if not current.parts:
+                break
+            current = current.parent
 
 
 def _deleted_bytes(files: Sequence[SessionFile], deleted: Sequence[str]) -> int:

@@ -416,7 +416,7 @@
     'alert-history': () => refreshAlertHistory(),
     'usage-search': () => refreshUsageSearch(),
     'prompt-search': () => refreshPromptSearch(),
-    housekeeping: () => refreshHousekeeping()
+    housekeeping: () => { refreshHousekeeping(); refreshProjectUsage(); }
   };
   const dashboardPages = window.__dashboardPages || { paths: {}, titles: {}, canonical: {}, aliases: {} };
   const currentPageId = () => document.documentElement.dataset.page || 'overview';
@@ -2331,7 +2331,7 @@
       ? `<div class="usage-note">按项目筛选：另有 ${escapeHtml(formatNumber(preview.skipped_project))} 个文件因属于其他项目被跳过。</div>`
       : '';
     container.innerHTML = `${reminderBanners}
-      <div class="usage-note">按当前条件（${escapeHtml(String(preview.criteria ? preview.criteria.older_than_days : 30))} 天前、非活动）可归档或清理 ${escapeHtml(formatNumber(preview.count || 0))} 个文件，约 ${escapeHtml(formatDataSize(preview.bytes || 0))}；过新跳过 ${escapeHtml(formatNumber(preview.skipped_recent || 0))} 个。</div>
+      <div class="usage-note">按当前条件（${escapeHtml(String(preview.criteria ? preview.criteria.older_than_days : 30))} 天前、非活动）可归档或清理 ${escapeHtml(formatNumber(preview.count || 0))} 个文件（${escapeHtml(formatNumber(preview.sessions || 0))} 个会话），约 ${escapeHtml(formatDataSize(preview.bytes || 0))}；过新跳过 ${escapeHtml(formatNumber(preview.skipped_recent || 0))} 个。</div>
       ${skippedProjectNote}`;
     renderHousekeepingQuick();
   };
@@ -2392,7 +2392,7 @@
     const selectedProject = housekeepingCriteria().project;
     const sessionButtons = (path) => `<button class="btn mini" type="button" data-hk-action="archive" data-hk-session="${escapeHtml(path)}">归档</button> <button class="btn mini danger" type="button" data-hk-action="clean" data-hk-session="${escapeHtml(path)}">清理</button>`;
     let tableTitle = '待处理会话';
-    let tableMeta = `${escapeHtml(formatNumber(preview.count || 0))} 个 · ${escapeHtml(formatDataSize(preview.bytes || 0))}`;
+    let tableMeta = `${escapeHtml(formatNumber(preview.count || 0))} 个文件 · ${escapeHtml(formatNumber(preview.sessions || 0))} 个会话 · ${escapeHtml(formatDataSize(preview.bytes || 0))}`;
     let table = '';
     // 中文注释：两个列表共用一个分页器；默认保持后端「体积 × 闲置时长」降序，
     // 点击表头后在前端按列排序（原始数组不动，取消排序可回到默认顺序）。
@@ -2474,8 +2474,8 @@
         const action = button.dataset.hkAction || 'archive';
         if (!path) return;
         if (action === 'clean') {
-          if (!window.confirm(`确认直接删除这个会话文件？删除不可撤销，建议先归档。\n${path}`)) return;
-        } else if (!window.confirm(`确认把这个会话压缩归档（tar.gz）并删除原文件？可在「磁盘与会话管理」里恢复。\n${path}`)) return;
+          if (!window.confirm(`确认直接删除这个会话文件？删除不可撤销，建议先归档。用量统计和提问索引会保留，提问原文仍在本机。\n${path}`)) return;
+        } else if (!window.confirm(`确认把这个会话压缩归档（tar.gz）并删除原文件？可在「磁盘与会话管理」里恢复。用量统计和提问索引会保留，提问原文仍在本机。\n${path}`)) return;
         manageSession(action, path);
       });
     });
@@ -2542,7 +2542,7 @@
     const toggle = projects.length > 5
       ? `<div class="table-actions"><button id="housekeeping-projects-toggle" class="btn" type="button">${housekeepingProjectsExpanded ? '收起其余项目' : `展开其余 ${escapeHtml(formatNumber(hiddenCount))} 个项目`}</button></div>`
       : '';
-    container.innerHTML = `<div class="account-subtitle"><span>按项目归档</span><span class="muted">${escapeHtml(formatNumber(projects.length))} 个项目</span></div><div class="card-grid compact-grid">${cards}</div>${toggle}`;
+    container.innerHTML = `<div class="account-subtitle"><span>按项目（会话文件）归档</span><span class="muted">${escapeHtml(formatNumber(projects.length))} 个项目</span></div><div class="card-grid compact-grid">${cards}</div>${toggle}`;
     container.querySelectorAll('[data-housekeeping-project]').forEach((button) => {
       button.addEventListener('click', () => {
         const project = button.dataset.housekeepingProject || '';
@@ -2564,6 +2564,309 @@
       renderHousekeepingProjects(projects);
     });
   };
+  // 项目目录占用：手动扫描项目工作目录，分类、预览并确认删除中间结果。
+  let projectUsageState = null;
+  let projectUsageSequence = 0;
+  let projectUsagePolling = false;
+  const projectUsageValue = (id, fallback) => {
+    const element = document.getElementById(id);
+    if (!element) return fallback;
+    const number = Number(String(element.value || '').trim());
+    return Number.isFinite(number) ? number : fallback;
+  };
+  const projectUsageCriteria = () => ({
+    mode: (document.getElementById('project-usage-mode')?.value || 'older_than'),
+    days: Math.max(1, Math.round(projectUsageValue('project-usage-days', 30))),
+    keep: Math.max(1, Math.round(projectUsageValue('project-usage-keep', 5)))
+  });
+  const projectUsageKindLabel = (kind) => ({
+    cache: '可重新生成的缓存',
+    suspected: '疑似运行结果',
+    uncertain: '不确定',
+    protected: '受保护'
+  }[kind] || kind || '');
+  const projectUsageStateText = (state) => {
+    if (!state) return '尚未扫描';
+    if (state.state === 'running') {
+      const total = Number(state.projects_total || 0);
+      return `正在扫描 ${Number(state.projects_done || 0)} / ${total}`;
+    }
+    if (state.state === 'cancelled') return '扫描已取消';
+    if (state.state === 'partial') return '扫描未完成，结果可能不完整';
+    if (state.state === 'done') return '扫描完成';
+    if (state.state === 'failed') return `扫描失败：${state.error || '未知原因'}`;
+    return '尚未扫描';
+  };
+  const projectUsageNote = (text) => {
+    const container = document.getElementById('project-usage-preview');
+    if (!container) return;
+    container.innerHTML = `<div class="alert-banner ${text.includes('失败') ? 'danger' : 'info'} action-result">${escapeHtml(text)}</div>`;
+  };
+  const renderProjectUsagePreview = (preview) => {
+    const container = document.getElementById('project-usage-preview');
+    if (!container) return;
+    if (!preview || !Array.isArray(preview.items) || preview.items.length === 0) {
+      container.innerHTML = '<div class="usage-note">当前筛选条件下没有可删除的子项。</div>';
+      return;
+    }
+    const rows = preview.items.map((item) => `<label class="pu-preview-item">
+      <input type="checkbox" data-pu-item="${escapeHtml(item.path)}" data-pu-size="${Number(item.size || 0)}">
+      <span class="mono truncate" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</span>
+      <span class="muted">${escapeHtml(formatDataSize(item.size || 0))} · ${escapeHtml(formatTime(item.modified_at))}</span>
+    </label>`).join('');
+    const totalBytes = preview.items.reduce((sum, item) => sum + Number(item.size || 0), 0);
+    container.innerHTML = `<div class="account-subtitle"><span>预览：${escapeHtml(preview.path || '')}</span><span class="muted">候选 ${escapeHtml(formatNumber(preview.items.length))} 项 · ${escapeHtml(formatDataSize(totalBytes))}；勾选后才会删除</span></div>
+      ${preview.whole ? '<div class="usage-note">整目录预览：删除后不可撤销。</div>' : '<div class="usage-note">默认不勾选；只删除你勾选的项目。</div>'}
+      <div class="pu-preview-list">${rows}</div>
+      <div class="table-actions"><span class="muted" id="project-usage-selected">已选 0 项 · 0 B</span><button class="btn danger" id="project-usage-delete-button" type="button" disabled>删除已选</button></div>`;
+    const updateSelected = () => {
+      const checked = Array.from(container.querySelectorAll('[data-pu-item]:checked'));
+      const bytes = checked.reduce((sum, item) => sum + Number(item.dataset.puSize || 0), 0);
+      const label = document.getElementById('project-usage-selected');
+      if (label) label.textContent = `已选 ${checked.length} 项 · ${formatDataSize(bytes)}`;
+      const button = document.getElementById('project-usage-delete-button');
+      if (button) button.disabled = checked.length === 0;
+    };
+    container.querySelectorAll('[data-pu-item]').forEach((box) => box.addEventListener('change', updateSelected));
+    document.getElementById('project-usage-delete-button')?.addEventListener('click', async () => {
+      const checked = Array.from(container.querySelectorAll('[data-pu-item]:checked'));
+      if (!checked.length) return;
+      const paths = checked.map((item) => item.dataset.puItem || '');
+      const bytes = checked.reduce((sum, item) => sum + Number(item.dataset.puSize || 0), 0);
+      const detail = paths.slice(0, 8).join('\n');
+      if (!window.confirm(`确认直接删除以下 ${checked.length} 项（${formatDataSize(bytes)}）？\n${detail}${paths.length > 8 ? '\n…' : ''}\n删除不可撤销，受保护内容会被再次拒绝。`)) return;
+      try {
+        const response = await fetch('/api/project-usage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', token: preview.token, items: paths, confirm: true })
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || payload.error || `HTTP ${response.status}`);
+        const failed = (payload.failed || []).length;
+        const skipped = (payload.skipped || []).length;
+        projectUsageNote(`已删除 ${payload.deleted_count || 0} 项，实际释放 ${formatDataSize(payload.freed_bytes || 0)}${failed ? `；${failed} 项失败` : ''}${skipped ? `；${skipped} 项跳过` : ''}。`);
+        container.innerHTML = '';
+        await refreshProjectUsage();
+        startProjectUsageScan([preview.project]);
+      } catch (error) {
+        projectUsageNote(`删除失败：${error.message}`);
+      }
+    });
+  };
+  const previewProjectUsage = async (project, path, whole = false) => {
+    const criteria = projectUsageCriteria();
+    try {
+      const response = await fetch('/api/project-usage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'preview', project, path, whole,
+          mode: criteria.mode, days: criteria.days, keep: criteria.keep
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.message || payload.error || `HTTP ${response.status}`);
+      renderProjectUsagePreview(payload);
+    } catch (error) {
+      projectUsageNote(`预览失败：${error.message}`);
+    }
+  };
+  const startProjectUsageScan = async (projects) => {
+    try {
+      const response = await fetch('/api/project-usage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'scan', projects })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.message || payload.error || `HTTP ${response.status}`);
+      if (projectUsageState && payload.state) projectUsageState.state = payload.state;
+      renderProjectUsage(projectUsageState);
+      await pollProjectUsage();
+    } catch (error) {
+      projectUsageNote(`扫描失败：${error.message}`);
+    }
+  };
+  const pollProjectUsage = async () => {
+    if (projectUsagePolling) return;
+    projectUsagePolling = true;
+    const button = document.getElementById('project-usage-cancel-button');
+    if (button) button.disabled = false;
+    const deadline = Date.now() + 5 * 60 * 1000;
+    try {
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 700));
+        const response = await fetch('/api/project-usage', { cache: 'no-store' });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
+        projectUsageState = payload;
+        renderProjectUsage(payload);
+        if (!payload.state || payload.state.state !== 'running') return;
+      }
+      projectUsageNote('扫描仍在后台执行，可稍后刷新查看。');
+    } catch (error) {
+      projectUsageNote(`扫描状态读取失败：${error.message}`);
+    } finally {
+      projectUsagePolling = false;
+      if (button) button.disabled = true;
+    }
+  };
+  const refreshProjectUsage = async () => {
+    const sequence = ++projectUsageSequence;
+    try {
+      const response = await fetch('/api/project-usage', { cache: 'no-store' });
+      if (sequence !== projectUsageSequence) return;
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
+      projectUsageState = payload;
+      renderProjectUsage(payload);
+    } catch (error) {
+      const container = document.getElementById('project-usage-content');
+      if (container) container.innerHTML = `<div class="empty-state"><span class="empty-title">项目占用读取失败</span><span class="empty-hint">${escapeHtml(error.message)}</span></div>`;
+    }
+  };
+  const markProjectUsage = async (project, path, unmark) => {
+    try {
+      const response = await fetch('/api/project-usage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: unmark ? 'unmark' : 'mark', project, path })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.message || payload.error || `HTTP ${response.status}`);
+      await refreshProjectUsage();
+      projectUsageNote(payload.marked ? '已标记为中间结果；重新扫描后可删除。' : '已取消标记。');
+    } catch (error) {
+      projectUsageNote(`标记失败：${error.message}`);
+    }
+  };
+  const renderProjectUsage = (payload) => {
+    const container = document.getElementById('project-usage-content');
+    const summary = document.getElementById('project-usage-summary');
+    if (!container) return;
+    if (!payload || payload.available === false) {
+      if (summary) summary.textContent = '不可用';
+      container.innerHTML = '<div class="empty-state"><span class="empty-title">该运行模式不支持项目占用扫描</span><span class="empty-hint">请以 daemon 模式运行。</span></div>';
+      return;
+    }
+    const state = payload.state || {};
+    const summaryData = payload.summary || {};
+    const scanButton = document.getElementById('project-usage-scan-button');
+    if (scanButton) scanButton.disabled = payload.writable === false;
+    if (summary) {
+      summary.textContent = `${projectUsageStateText(state)} · 合计 ${formatDataSize(summaryData.bytes || 0)} · 可删除 ${formatDataSize(summaryData.deletable_bytes || 0)}`;
+    }
+    const wsl = payload.wsl || {};
+    const wslNote = document.getElementById('project-usage-wsl');
+    const projects = Array.isArray(payload.projects) ? payload.projects : [];
+    const hasEntries = projects.some((project) => (project.entries || []).length > 0);
+    const hasVirtualDisk = projects.some((project) => (project.entries || []).some((entry) => (entry.location || {}).kind === 'wsl_vhd'));
+    if (wslNote) {
+      if (wsl.is_wsl && hasVirtualDisk) {
+        wslNote.hidden = false;
+        wslNote.innerHTML = `${escapeHtml(wsl.notice || '')}<br>${(wsl.steps || []).map((step, index) => `${index + 1}. ${escapeHtml(step)}`).join('<br>')}`;
+      } else if (wsl.is_wsl && hasEntries) {
+        wslNote.hidden = false;
+        wslNote.textContent = '项目位于 Windows 盘符，删除后对应盘直接释放，不需要压缩 WSL 虚拟磁盘。';
+      } else {
+        wslNote.hidden = true;
+      }
+    }
+    if (state.state === 'running') {
+      container.innerHTML = `<div class="empty-state"><span class="empty-title">正在扫描项目目录…</span><span class="empty-hint">${escapeHtml(projectUsageStateText(state))}。扫描可以随时取消。</span></div>`;
+      return;
+    }
+    if (!projects.length) {
+      container.innerHTML = '<div class="empty-state"><span class="empty-title">还没有发现项目</span><span class="empty-hint">打开过会话或使用用量索引后再扫描，也可以手动添加项目目录。</span></div>';
+      return;
+    }
+    const cards = projects.map((project) => {
+      const entries = Array.isArray(project.entries) ? project.entries : [];
+      const rows = entries.map((entry) => {
+        const location = entry.location || {};
+        const actions = [];
+        if (entry.deletable) {
+          actions.push(`<button class="btn mini warn" type="button" data-pu-whole="${escapeHtml(entry.path)}" data-pu-project="${escapeHtml(project.path)}">预览整目录</button>`);
+          if (entry.is_dir) actions.push(`<button class="btn mini" type="button" data-pu-preview="${escapeHtml(entry.path)}" data-pu-project="${escapeHtml(project.path)}">选择子项</button>`);
+        }
+        if (entry.kind === 'uncertain') {
+          actions.push(`<button class="btn mini" type="button" data-pu-mark="${escapeHtml(entry.path)}" data-pu-project="${escapeHtml(project.path)}">标记为中间结果</button>`);
+        } else if (entry.marked && entry.kind === 'suspected') {
+          actions.push(`<button class="btn mini" type="button" data-pu-unmark="${escapeHtml(entry.path)}" data-pu-project="${escapeHtml(project.path)}">取消标记</button>`);
+        }
+        return `<tr>
+          <td><span class="truncate" title="${escapeHtml(entry.path)}">${escapeHtml(entry.name || '')}</span>${location.note ? `<div class="cell-sub">${escapeHtml(location.note)}</div>` : ''}</td>
+          <td><span class="pill ${entry.deletable ? 'warn' : 'other'}">${escapeHtml(projectUsageKindLabel(entry.kind))}</span></td>
+          <td class="num">${escapeHtml(formatDataSize(entry.bytes || 0))}</td>
+          <td>${escapeHtml(entry.last_modified ? formatTime(entry.last_modified) : '—')}</td>
+          <td><span class="truncate" title="${escapeHtml(entry.reason || '')}">${escapeHtml(entry.reason || '')}</span></td>
+          <td>${actions.join(' ')}</td>
+        </tr>`;
+      }).join('');
+      const status = [];
+      if (project.read_only) status.push('<span class="pill danger">只读</span>');
+      if (project.complete === false) status.push('<span class="pill warn">未扫完</span>');
+      return `<article class="mini-card">
+        <div class="mini-card-head">
+          <div><div class="mini-card-title truncate" title="${escapeHtml(project.path)}">${escapeHtml(project.name || project.path)}</div><div class="mini-card-path">${escapeHtml(project.path)}</div></div>
+          <div>${status.join(' ')}</div>
+        </div>
+        <div class="mini-card-metrics">
+          <div><div class="metric-label">占用</div><div class="metric-value">${escapeHtml(formatDataSize(project.bytes || 0))}</div></div>
+          <div><div class="metric-label">文件</div><div class="metric-value">${escapeHtml(formatNumber(project.files || 0))}</div></div>
+          <div><div class="metric-label">最后修改</div><div class="metric-value" style="font-size:calc(15px * var(--font-scale, 1))">${escapeHtml(project.last_modified ? formatTime(project.last_modified) : '—')}</div></div>
+        </div>
+        ${rows ? `<div class="table-wrap"><table class="tight"><thead><tr><th>目录</th><th>分类</th><th class="num">大小</th><th>最后修改</th><th>说明</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="empty-state"><span class="empty-title">没有可直接处理的子目录</span></div>'}
+      </article>`;
+    }).join('');
+    const extra = Array.isArray(payload.extra) ? payload.extra : [];
+    const extraRows = extra.map((item) => `<tr><td>${escapeHtml(item.label || '')}</td><td><span class="mono truncate">${escapeHtml(item.path || '')}</span></td><td class="num">${escapeHtml(formatDataSize(item.bytes || 0))}</td><td>${escapeHtml(item.complete === false ? '未扫完' : '只显示大小')}</td></tr>`).join('');
+    container.innerHTML = `<div class="card-grid">${cards}</div>
+      ${extra.length ? `<details class="hk-details"><summary>其他位置 · 只显示大小</summary><div class="table-wrap"><table class="tight"><thead><tr><th>位置</th><th>路径</th><th class="num">大小</th><th>说明</th></tr></thead><tbody>${extraRows}</tbody></table></div></details>` : ''}`;
+    container.querySelectorAll('[data-pu-preview]').forEach((button) => {
+      button.addEventListener('click', () => previewProjectUsage(button.dataset.puProject || '', button.dataset.puPreview || '', false));
+    });
+    container.querySelectorAll('[data-pu-whole]').forEach((button) => {
+      button.addEventListener('click', () => previewProjectUsage(button.dataset.puProject || '', button.dataset.puWhole || '', true));
+    });
+    container.querySelectorAll('[data-pu-mark]').forEach((button) => {
+      button.addEventListener('click', () => markProjectUsage(button.dataset.puProject || '', button.dataset.puMark || '', false));
+    });
+    container.querySelectorAll('[data-pu-unmark]').forEach((button) => {
+      button.addEventListener('click', () => markProjectUsage(button.dataset.puProject || '', button.dataset.puUnmark || '', true));
+    });
+  };
+  document.getElementById('project-usage-scan-button')?.addEventListener('click', () => startProjectUsageScan());
+  document.getElementById('project-usage-cancel-button')?.addEventListener('click', async () => {
+    try {
+      await fetch('/api/project-usage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' })
+      });
+      projectUsageNote('已请求取消扫描。');
+    } catch (error) {
+      projectUsageNote(`取消失败：${error.message}`);
+    }
+  });
+  document.getElementById('project-usage-add-button')?.addEventListener('click', async () => {
+    const path = window.prompt('输入项目目录的绝对路径（扫描前会归并到 Git 根）：', '');
+    if (!path) return;
+    try {
+      const response = await fetch('/api/project-usage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'add', path })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.message || payload.error || `HTTP ${response.status}`);
+      projectUsageNote('已添加项目，点击「扫描项目占用」查看大小。');
+      await refreshProjectUsage();
+    } catch (error) {
+      projectUsageNote(`添加失败：${error.message}`);
+    }
+  });
   // 包与版本残留：只统计 agent 自更新留下的多版本副本，标明哪些是旧版本。
   // 清理默认可执行（每次仍需勾选 + 确认）；`--no-package-cleanup` 启动时不提供。
   let packagesBusy = false;
@@ -2725,11 +3028,15 @@
   };
   // 中文注释：归档结果带 saved_bytes 时报告实际减少的占用；清理和旧响应沿用「释放」文案。
   const housekeepingDoneText = (label, result) => {
+    const failed = Array.isArray(result.failed) ? result.failed : [];
+    const failedNote = failed.length
+      ? `；${failed.length} 个文件失败，已保留：${failed.slice(0, 3).map((item) => item.path).join('、')}${failed.length > 3 ? '…' : ''}`
+      : '';
     if (result.action === 'archive' && result.archive && typeof result.saved_bytes === 'number') {
-      const ratio = result.bytes ? Math.round(((result.archive_bytes || 0) / result.bytes) * 100) : 0;
-      return `归档完成：${result.count || 0} 个文件，原始 ${formatDataSize(result.bytes || 0)}，压缩后 ${formatDataSize(result.archive_bytes || 0)}，减少磁盘占用 ${formatDataSize(result.saved_bytes)}（压缩率 ${ratio}%），归档 ${String(result.archive).split('/').pop()}。`;
+      const ratio = result.deleted_bytes ? Math.round(((result.archive_bytes || 0) / result.deleted_bytes) * 100) : 0;
+      return `归档完成：实际删除 ${result.deleted || 0} 个文件（计划 ${result.count || 0} 个），原始 ${formatDataSize(result.deleted_bytes || 0)}，压缩后 ${formatDataSize(result.archive_bytes || 0)}，实际减少磁盘占用 ${formatDataSize(result.saved_bytes)}（压缩率 ${ratio}%），归档 ${String(result.archive).split('/').pop()}${failedNote}。`;
     }
-    return `${label}完成：${result.count || 0} 个文件，释放 ${formatDataSize(result.bytes || 0)}${result.archive ? `，归档 ${String(result.archive).split('/').pop()}` : ''}。`;
+    return `${label}完成：实际删除 ${result.deleted || 0} 个文件（计划 ${result.count || 0} 个），实际释放 ${formatDataSize(result.deleted_bytes || 0)}${result.archive ? `，归档 ${String(result.archive).split('/').pop()}` : ''}${failedNote}。`;
   };
   const pollHousekeepingTask = async (taskId, action, report) => {
     const label = action === 'archive' ? '归档' : '清理';
@@ -2819,12 +3126,12 @@
     const agentNote = housekeepingAgentConfirmNote(criteria.product);
     if (action === 'archive') {
       return (criteria.project
-        ? `确认把项目 ${criteria.project} 下、${criteria.days} 天前、非活动的会话压缩归档（tar.gz）并删除原文件？归档在后台执行，可在本页恢复。`
-        : `确认把 ${criteria.days} 天前、非活动的会话压缩归档（tar.gz）并删除原文件？归档在后台执行，可在本页恢复。`) + agentNote;
+        ? `确认把项目 ${criteria.project} 下、${criteria.days} 天前、非活动的会话压缩归档（tar.gz）并删除原文件？归档在后台执行，可在本页恢复。用量统计和提问索引会保留，提问原文仍在本机。`
+        : `确认把 ${criteria.days} 天前、非活动的会话压缩归档（tar.gz）并删除原文件？归档在后台执行，可在本页恢复。用量统计和提问索引会保留，提问原文仍在本机。`) + agentNote;
     }
     return (criteria.project
-      ? `确认直接删除项目 ${criteria.project} 下、${criteria.days} 天前、非活动的会话文件？删除在后台执行且不可撤销，建议先归档。`
-      : `确认直接删除 ${criteria.days} 天前、非活动的会话文件？删除在后台执行且不可撤销，建议先归档。`) + agentNote;
+      ? `确认直接删除项目 ${criteria.project} 下、${criteria.days} 天前、非活动的会话文件？删除在后台执行且不可撤销，建议先归档。用量统计和提问索引会保留，提问原文仍在本机。`
+      : `确认直接删除 ${criteria.days} 天前、非活动的会话文件？删除在后台执行且不可撤销，建议先归档。用量统计和提问索引会保留，提问原文仍在本机。`) + agentNote;
   };
   const requestHousekeepingArchive = () => {
     const criteria = housekeepingCriteria();
@@ -2834,8 +3141,8 @@
   // 中文注释：项目卡片的一键操作覆盖该项目全部非活动会话，不看保留天数与体积下限。
   const housekeepingProjectAllConfirm = (action, project) => (
     (action === 'archive'
-      ? `确认把项目 ${project} 下的全部非活动会话压缩归档（tar.gz）并删除原文件？不看保留天数与体积下限；活动会话与 10 分钟内写入的文件仍会跳过。归档在后台执行，可在本页恢复。`
-      : `确认直接删除项目 ${project} 下的全部非活动会话文件？不看保留天数与体积下限；活动会话与 10 分钟内写入的文件仍会跳过。删除在后台执行且不可撤销，建议先归档。`)
+      ? `确认把项目 ${project} 下的全部非活动会话压缩归档（tar.gz）并删除原文件？不看保留天数与体积下限；活动会话与 10 分钟内写入的文件仍会跳过。归档在后台执行，可在本页恢复。用量统计和提问索引会保留，提问原文仍在本机。`
+      : `确认直接删除项目 ${project} 下的全部非活动会话文件？不看保留天数与体积下限；活动会话与 10 分钟内写入的文件仍会跳过。删除在后台执行且不可撤销，建议先归档。用量统计和提问索引会保留，提问原文仍在本机。`)
     + housekeepingAgentConfirmNote(housekeepingSelectedProduct)
   );
   // 中文注释：磁盘与会话管理表格里的行级归档/清理，进度提示写回本区域。
@@ -3827,7 +4134,8 @@
       const project = item.cwd || '';
       const session = item.session_id || '';
       const label = item.product_label || item.product || '';
-      return `<article class="prompt-hit"><div class="cell-main">${promptExcerptHtml(item.excerpt, item.highlights)}</div><div class="cell-sub"><span class="chip">${escapeHtml(label)}</span><span class="mono">${escapeHtml(when)}</span><span>${escapeHtml(project)}</span><span class="mono muted">${escapeHtml(session)}</span></div></article>`;
+      const missing = item.source_missing ? '<span class="pill other">原会话已清理或归档</span>' : '';
+      return `<article class="prompt-hit"><div class="cell-main">${promptExcerptHtml(item.excerpt, item.highlights)}</div><div class="cell-sub"><span class="chip">${escapeHtml(label)}</span><span class="mono">${escapeHtml(when)}</span><span>${escapeHtml(project)}</span><span class="mono muted">${escapeHtml(session)}</span>${missing}</div></article>`;
     }).join('');
     const pager = totalPages > 1
       ? `<div class="table-actions"><button class="btn" type="button" data-prompt-page="prev" ${promptSearchPage <= 0 ? 'disabled' : ''}>上一页</button><button class="btn" type="button" data-prompt-page="next" ${promptSearchPage + 1 >= totalPages ? 'disabled' : ''}>下一页</button></div>`

@@ -45,6 +45,10 @@ from .search import (
 #    所以不按 token 值去重，而是清空后按原始文件重建。
 _USAGE_INDEX_VERSION = 7
 
+# 中文注释：原会话文件已消失、但历史明细仍在保留期内时使用的账号显示名。
+_UNKNOWN_RETAINED_SOURCE = "已归档会话"
+
+
 # 中文注释：save() 的结果。saved 表示已写入（事务内还要等外层提交）；conflict 表示
 # 追加所依据的检查点已被别的实例推进或删除，本次什么都没写；failed 表示写入出错。
 SAVE_SAVED = "saved"
@@ -240,8 +244,7 @@ class _UsageIndexStore:
                     "SELECT value FROM usage_meta WHERE key = 'parser_version'"
                 ).fetchone()
                 if version_row is None or version_row[0] != str(_USAGE_INDEX_VERSION):
-                    connection.execute("DELETE FROM usage_delta")
-                    connection.execute("DELETE FROM usage_file_state")
+                    _upgrade_parser_version(connection)
                     connection.execute(
                         """
                         INSERT INTO usage_meta(key, value)
@@ -974,10 +977,110 @@ class _UsageIndexStore:
             return SAVE_FAILED
         return SAVE_SAVED
 
-    def prune(self, paths: Mapping[Path, Any]) -> bool:
-        """删除已经不在当前扫描范围的文件索引；写入失败时返回 False。"""
+    def missing_with_details(
+        self,
+        live_paths: Iterable[Path],
+        roots: Sequence[Path],
+    ) -> tuple[Path, ...]:
+        """返回文件已消失、仍在扫描根内且有明细的索引路径。
+
+        中文注释：归档或清理会话后，源文件不在了，但历史用量仍应计入统计，
+        直到保留期把明细清空。目录列举和注册表都可能短暂继续给出已删除的
+        路径，这里以「文件确实不存在」为准；仍在磁盘上的路径交给调用方按
+        当前来源处理。一次全表读取，调用方按来源签名缓存结果。
+        """
+
+        live = {str(path) for path in live_paths}
+        normalized_roots = tuple(
+            path.expanduser() for path in roots if str(path).strip()
+        )
+        if not normalized_roots:
+            return ()
+        try:
+            with closing(self._connect()) as connection:
+                rows = connection.execute(
+                    """
+                    SELECT state.path,
+                           EXISTS(
+                               SELECT 1 FROM usage_delta AS delta
+                               WHERE delta.path = state.path
+                           )
+                    FROM usage_file_state AS state
+                    """
+                ).fetchall()
+        except (OSError, sqlite3.DatabaseError):
+            return ()
+        retained: list[Path] = []
+        for raw_path, has_details in rows:
+            if not has_details or str(raw_path) in live:
+                continue
+            path = Path(str(raw_path))
+            if path.is_file():
+                continue
+            if not _under_any_root(path, normalized_roots):
+                continue
+            retained.append(path)
+        return tuple(retained)
+
+    def retained_accounts(
+        self,
+        paths: Iterable[Path],
+    ) -> dict[Path, _UsageSource]:
+        """从文件级账号表还原保留来源的账号身份。"""
+
+        wanted = [str(path) for path in paths]
+        if not wanted:
+            return {}
+        result: dict[Path, _UsageSource] = {}
+        try:
+            with closing(self._connect()) as connection:
+                for offset in range(0, len(wanted), 500):
+                    batch = wanted[offset : offset + 500]
+                    placeholders = ", ".join("?" for _ in batch)
+                    rows = connection.execute(
+                        f"""
+                        SELECT path, account_key, account_name, account_id,
+                               profile_name, product
+                        FROM usage_file_account
+                        WHERE path IN ({placeholders})
+                        """,
+                        batch,
+                    ).fetchall()
+                    for row in rows:
+                        path = Path(str(row[0]))
+                        account_id = (
+                            str(row[3]) if isinstance(row[3], str) else None
+                        )
+                        profile_name = (
+                            str(row[4])
+                            if isinstance(row[4], str) and str(row[4]).strip()
+                            else (str(row[2]) if isinstance(row[2], str) else "")
+                        )
+                        product = str(row[5]) if isinstance(row[5], str) else None
+                        result[path] = _UsageSource(
+                            profile_name=profile_name or _UNKNOWN_RETAINED_SOURCE,
+                            account_id=account_id,
+                            codex_home=None,
+                            product=product,
+                        )
+        except (OSError, sqlite3.DatabaseError):
+            return result
+        return result
+
+    def prune(
+        self,
+        paths: Mapping[Path, Any],
+        retain: Iterable[Path] = (),
+    ) -> bool:
+        """删除不在扫描范围、也不属于保留来源的文件索引。
+
+        ``paths`` 是当前仍在扫描的活来源；``retain`` 是文件已消失但历史用量
+        仍需保留的路径。中文注释：只按「不在允许集合」删除，保留来源因此不会
+        被每轮清理掉；文件还在但被去重或排除的记录仍会删除。
+        """
 
         allowed = {str(path) for path in paths}
+        allowed.update(str(path) for path in retain)
         try:
             with self._write_connection() as connection:
                 rows = connection.execute(
@@ -1068,6 +1171,87 @@ def _error_text(error: BaseException) -> str:
 
     text = str(error).strip()
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+def _under_any_root(path: Path, roots: Sequence[Path]) -> bool:
+    """判断路径是否仍位于任一扫描根之下（不解析符号链接）。"""
+
+    for root in roots:
+        try:
+            if path == root or root in path.parents:
+                return True
+        except OSError:  # pragma: no cover - 纯路径比较通常不会失败
+            continue
+    return False
+
+
+def _upgrade_parser_version(connection: sqlite3.Connection) -> None:
+    """解析规则升级：重建还在文件的明细，保留已消失文件的记录。
+
+    中文注释：原文件还在的索引整份重建；原文件已删除的读不回来，保留明细
+    和检查点但作废签名（inode=0、offset=0、complete=0），文件恢复后签名对
+    不上，会从零整份重读，不会重复追加。账号表同样只保留这些路径，避免
+    换号信息被一并清掉。
+    """
+
+    keep: set[str] = set()
+    state_paths: set[str] = set()
+    account_paths: set[str] = set()
+    delta_paths: set[str] = set()
+    try:
+        state_paths = {
+            str(row[0])
+            for row in connection.execute("SELECT path FROM usage_file_state")
+        }
+        account_paths = {
+            str(row[0])
+            for row in connection.execute("SELECT path FROM usage_file_account")
+        }
+        delta_paths = {
+            str(row[0])
+            for row in connection.execute("SELECT DISTINCT path FROM usage_delta")
+        }
+    except sqlite3.DatabaseError:
+        pass
+    for raw_path in state_paths:
+        path = Path(str(raw_path))
+        try:
+            exists = path.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            # 中文注释：原文件已消失，明细读不回来；保留状态和明细，只作废
+            # 签名，让文件恢复后整份重读而不是重复追加。
+            keep.add(str(raw_path))
+    stale_state = [(path,) for path in state_paths if path not in keep]
+    stale_accounts = [(path,) for path in account_paths if path not in keep]
+    stale_deltas = [(path,) for path in delta_paths if path not in keep]
+    if stale_deltas:
+        connection.executemany(
+            "DELETE FROM usage_delta WHERE path = ?",
+            stale_deltas,
+        )
+    if stale_state:
+        connection.executemany(
+            "DELETE FROM usage_file_state WHERE path = ?",
+            stale_state,
+        )
+    if stale_accounts:
+        connection.executemany(
+            "DELETE FROM usage_file_account WHERE path = ?",
+            stale_accounts,
+        )
+    if not keep:
+        return
+    connection.executemany(
+        """
+        UPDATE usage_file_state
+        SET inode = 0, mtime_ns = 0, file_size = 0, next_offset = 0,
+            complete = 0
+        WHERE path = ?
+        """,
+        [(path,) for path in keep],
+    )
 
 
 def _cached_file_from_rows(

@@ -2164,9 +2164,9 @@ class ActiveDirectoryProtectionTests(unittest.TestCase):
 
             plan = monitor.plan(CleanupCriteria(older_than_days=30), now=time.time())
 
-        # 主会话不在目录之下仍可归档；subagents 下的文件被目录条目保护
-        self.assertEqual([str(item.path) for item in plan.files], [str(main)])
-        self.assertEqual(plan.skipped_active, 1)
+        # 整组处理：subagents 仍在运行，主会话与 subagents 一起保留。
+        self.assertEqual(plan.files, ())
+        self.assertEqual(plan.skipped_active, 2)
 
 
 class MultiProviderArchiveTests(unittest.TestCase):

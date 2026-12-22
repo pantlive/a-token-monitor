@@ -16,6 +16,7 @@ from ..alert_context import (
 )
 from ..content_access import ContentAccessController
 from ..discovery import default_session_root
+from ..project_usage import ProjectUsageManager
 from ..prompts import PromptIndexer
 
 from .assets import warm_localized_pages
@@ -121,6 +122,7 @@ class DashboardServer:
         traffic_monitor: TrafficMonitor | None = None,
         alert_store: TrafficAlertStore | None = None,
         housekeeping: HousekeepingMonitor | None = None,
+        project_usage: ProjectUsageManager | None = None,
         session_thresholds: SessionSwitchThresholds | None = None,
         scan_dirs: ScanDirsController | None = None,
         health: HealthTracker | None = None,
@@ -146,6 +148,7 @@ class DashboardServer:
         self.traffic_monitor = traffic_monitor
         self.alert_store = alert_store
         self.housekeeping = housekeeping
+        self.project_usage = project_usage
         self.scan_dirs = scan_dirs
         self.health = health
         self.history = history
@@ -158,6 +161,15 @@ class DashboardServer:
         self.state_dir = (
             Path(state_dir).expanduser() if state_dir is not None else None
         )
+        if self.project_usage is None and self.state_dir is not None:
+            # 中文注释：单账号模式没有独立的 housekeeping 时，项目仍可从用量
+            # 索引和手动列表发现；扫描与删除沿用同一套本机写权限检查。
+            self.project_usage = ProjectUsageManager(
+                self.state_dir,
+                housekeeping=self.housekeeping,
+                usage_index=self.state_dir / "usage-index.sqlite3",
+                logger=self.logger,
+            )
         # 中文注释：非 Codex 额度按面板观察建立每日基线；没有状态目录时保持原行为。
         self.quota_baselines: ProviderQuotaBaselineStore | None = None
         self.quota_cycles: QuotaCycleStore | None = None
@@ -239,6 +251,7 @@ class DashboardServer:
             traffic_monitor=self.traffic_monitor,
             alert_store=self.alert_store,
             housekeeping=self.housekeeping,
+            project_usage=self.project_usage,
             session_thresholds=self.session_thresholds,
             scan_dirs=self.scan_dirs,
             health=self.health,
@@ -338,6 +351,8 @@ class DashboardServer:
             self.prompt_indexer = None
         if indexer is not None:
             indexer.close()
+        if self.project_usage is not None:
+            self.project_usage.cancel()
         self.usage_aggregator.close()
 
     def content_enabled(self) -> bool:

@@ -54,6 +54,24 @@ agent、每个账号目录占了多少空间，超过阈值时提醒（默认单
 可以在页面上勾选后清理（会二次确认，并重新校验一次）。无人值守或把页面开放到局域网时，
 用 `--no-package-cleanup` 关掉这个入口。
 
+#### 项目目录占用（手动扫描）
+
+运行产生的中间结果常常不在 agent 数据目录里。磁盘页的「项目目录占用」会从会话记录和
+用量索引里发现项目，把子目录归并到 Git 根，并排除家目录、盘符根、agent 数据目录和状态
+目录。点击扫描后在后台执行，可随时取消；按实际占盘统计并对硬链接去重，不跟随符号链接、
+不跨文件系统，没扫完会在页面上标明。
+
+目录分为可重新生成的缓存、疑似运行结果、不确定和受保护四类。Git 跟踪的文件、`.git`、
+虚拟环境和密钥配置始终不可删，标记也不能绕过；非 Git 项目的 `build`、`dist`、`target`
+归为不确定。删除前先预览直接子项（按「超过 X 天」或「保留最近 N 次」筛选，默认不勾选），
+确认后才会执行；执行前会重查路径归属、符号链接、分类和目录指纹，并跳过 10 分钟内写入和
+Linux 上仍被进程占用的内容。`/tmp` 和 `~/.cache` 只显示大小，不在此处删除。
+
+WSL 下 `/mnt/c` 等项目删除后直接释放 Windows 盘；Linux 文件系统里的项目删除后，还需要
+在 Windows PowerShell 执行 `wsl --shutdown`，再用磁盘管理或 `Optimize-VHD` 压缩 WSL
+虚拟磁盘（通常是 `ext4.vhdx`）。压缩期间会中断本工具和所有 WSL 程序，所以页面只给出
+步骤，不代为执行。
+
 ![磁盘与会话管理：各目录占用、按项目归档和可归档会话列表](https://raw.githubusercontent.com/pantlive/a-token-monitor/main/docs/screenshots/disk-zh.png)
 
 ### agent 异常上传监控
@@ -276,7 +294,7 @@ GitHub API 限流时设置 `GITHUB_TOKEN` 即可提高限额。
 `--dashboard-host 0.0.0.0`（此时只读且不会生效）。一次性命令 `prompts` 和
 `alerts context` 仍只看命令行参数。
 
-归档、清理和恢复串行执行；删除原会话前再次检查活动状态及文件签名，
+归档和清理会保留用量统计与提问索引，直到各自的保留期结束；提问原文仍在本机，检索结果会标明原会话已清理或归档。归档、清理和恢复串行执行；删除原会话前再次检查活动状态及文件签名，
 压缩期间重新写入或恢复活动的文件会保留。归档和 manifest 在删除前落盘，
 恢复时核对 manifest 中的 SHA-256；没有摘要的旧归档仍可恢复。
 恢复不会覆盖目标路径上已有的文件或活动会话文件，冲突会跳过并在结果中报告。
@@ -555,6 +573,7 @@ dsh 没有能改写内容的 hook，只能走代理：用 `redact upstream set <
 | `content-access.json` | 设置页保存的 Web 内容开关 |
 | `settings.json` | 设置页保存的 Web 保留天数覆盖配置与时区设置 |
 | `archives/` | 会话归档：`sessions-*.tar.gz`（旧命名 `codex-sessions-*` 仍可恢复）及 `.manifest.json` |
+| `project-usage.json` | 项目目录占用的手动项目和「中间结果」标记（权限 0600，原子写入） |
 | `prompts.sqlite3` | 提问索引：脱敏并截断到 4 KiB 的历史提问及各会话文件签名（仅开启内容摘要时生成，见下） |
 | `redact/` | 脱敏：`config.json` 规则、`web.json` 设置页保存的代理设置、`key` 占位符密钥、`vault.json` 占位符对照表、`events.jsonl` / `stats.json` 拦截记录与累计统计、`backups/` 改动前的 agent 配置备份 |
 
@@ -567,9 +586,9 @@ dsh 没有能改写内容的 hook，只能走代理：用 `redact upstream set <
 直接删除 `prompts.sqlite3` 即可；直到再次打开内容摘要前不会重新生成。
 
 Dashboard 除页面和只读接口外，只接受以下写接口：`POST /api/alerts`（告警已读与清理）、
-`/api/housekeeping`（归档、清理与恢复）、`/api/scan-dirs`、`/api/history`、
+`/api/housekeeping`（归档、清理与恢复）、`/api/project-usage`（项目扫描、预览与删除）、`/api/scan-dirs`、`/api/history`、
 `/api/timezone`（设置页的扫描目录、历史数据与时区）、`/api/content-access`（提问检索与
-告警内容摘要开关）、`/api/update`（立即检查更新）、`/api/packages`（旧版本残留清理，默认关闭）、
+告警内容摘要开关）、`/api/update`（立即检查更新）、`/api/packages`（旧版本残留清理，默认允许，每次仍需勾选并确认）、
 `/api/redact`（密钥脱敏开关与规则）、`/api/subscription-prices`（套餐与月费）和
 `/api/banked-resets`（重置卡）。
 它们都要求 `Content-Type: application/json` 并限制请求体大小；其余路径的 POST 返回 405。

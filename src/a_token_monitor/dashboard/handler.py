@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 from dataclasses import dataclass, field
@@ -60,6 +61,7 @@ from ..scan_dirs import PROVIDER_SPECS, ScanDirsController, ScanDirsError
 from ..speed import SpeedTracker
 from ..traffic import TrafficMonitor, empty_traffic_snapshot
 from ..updates import UpdateChecker
+from ..project_usage import ProjectUsageError, ProjectUsageManager
 from ..prompts import PromptIndexer, content_disabled_payload, indexer_unavailable_payload
 from ..usage import (
     SessionSwitchThresholds,
@@ -158,6 +160,7 @@ class _DashboardContext:
     traffic_monitor: TrafficMonitor | None = None
     alert_store: TrafficAlertStore | None = None
     housekeeping: HousekeepingMonitor | None = None
+    project_usage: ProjectUsageManager | None = None
     updates: UpdateChecker | None = None
     # 中文注释：实时速度采样器要跨请求保留，才能对新增字节算增量。
     speed: SpeedTracker = field(default_factory=SpeedTracker)
@@ -639,6 +642,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/usage/search": "_get_usage_search",
         "/api/prompts/search": "_get_prompt_search",
         "/api/housekeeping": "_get_housekeeping",
+        "/api/project-usage": "_get_project_usage",
         "/api/insights": "_get_insights",
         "/api/quota-compare": "_get_quota_compare",
         "/api/subscription-prices": "_get_subscription_prices",
@@ -662,6 +666,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         "/api/usage/search": "_head_usage_search",
         "/api/prompts/search": "_head_prompt_search",
         "/api/housekeeping": "_head_housekeeping",
+        "/api/project-usage": "_head_project_usage",
         "/api/insights": "_head_insights",
         "/api/quota-compare": "_head_quota_compare",
         "/api/subscription-prices": "_head_subscription_prices",
@@ -675,6 +680,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     _POST_ROUTES: ClassVar[dict[str, str]] = {
         "/api/alerts": "_post_alerts",
         "/api/housekeeping": "_post_housekeeping",
+        "/api/project-usage": "_post_project_usage",
         "/api/scan-dirs": "_post_scan_dirs",
         "/api/history": "_post_history",
         "/api/update": "_post_update",
@@ -1204,6 +1210,60 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+
+    def _get_project_usage(self) -> None:
+        """GET /api/project-usage：返回最近一次项目占用扫描（不触发扫描）。"""
+
+        ctx = self.context
+        manager = ctx.project_usage
+        if manager is None:
+            self._send_json(
+                status=200,
+                payload={
+                    "updated_at": time.time(),
+                    "available": False,
+                    "writable": False,
+                    "state": {"state": "idle"},
+                    "projects": [],
+                    "summary": {},
+                    "extra": [],
+                    "wsl": {"is_wsl": False, "steps": []},
+                },
+            )
+            return
+        try:
+            payload = manager.snapshot()
+        except (OSError, ValueError, ProjectUsageError) as error:
+            self._send_json(
+                status=500,
+                payload={"error": "project_usage_failed", "message": str(error)},
+            )
+            return
+        self._send_json(
+            status=200,
+            payload={
+                "updated_at": time.time(),
+                "available": True,
+                "writable": bool(ctx.writes_enabled),
+                **payload,
+            },
+        )
+
+    def _head_project_usage(self) -> None:
+        """HEAD /api/project-usage：只回能力和状态，不扫描磁盘。"""
+
+        ctx = self.context
+        manager = ctx.project_usage
+        self._send_json(
+            status=200,
+            payload={
+                "updated_at": time.time(),
+                "available": manager is not None,
+                "writable": bool(ctx.writes_enabled and manager is not None),
+                "state": manager.state() if manager is not None else {"state": "idle"},
+            },
+            include_body=False,
+        )
 
     def _get_insights(self) -> None:
         """GET /api/insights：返回使用习惯分析。"""
@@ -2087,8 +2147,140 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _write_allowed(self) -> bool:
+        """写接口是否允许执行：仅本机监听，且 Host 必须是本机地址。
+
+        中文注释：``writes_enabled`` 由监听地址决定；再校验 Host 头，防止
+        DNS 重绑定把浏览器请求带到本机服务后执行删除。缺少 Host 的直连
+        （HTTP/1.0 或测试）按本机处理，由监听地址负责第一道限制。
+        """
+
+        if not self.context.writes_enabled:
+            return False
+        host = self.headers.get("Host") if hasattr(self, "headers") else None
+        if not host:
+            return True
+        return _host_is_loopback(str(host))
+
+    def _send_write_forbidden(self) -> None:
+        """返回统一的只读错误。"""
+
+        self._send_json(
+            status=403,
+            payload={
+                "error": "read_only",
+                "message": "写操作只允许在本机地址监听时执行",
+            },
+        )
+
     def _post_housekeeping(self) -> None:
         self._handle_housekeeping_post(self.context.housekeeping)
+
+    def _post_project_usage(self) -> None:
+        """POST /api/project-usage：扫描、取消、添加、标记、预览和删除。"""
+
+        ctx = self.context
+        if not self._write_allowed():
+            self._send_write_forbidden()
+            return
+        manager = ctx.project_usage
+        if manager is None:
+            self._send_json(
+                status=503,
+                payload={"error": "project_usage_unavailable"},
+            )
+            return
+        try:
+            body = self._read_json_body()
+        except AlertStoreError as error:
+            self._send_json(
+                status=400,
+                payload={"error": "invalid_project_usage_action", "message": str(error)},
+            )
+            return
+        action = str(body.get("action") or "").strip()
+        try:
+            if action in {"scan", "refresh"}:
+                raw = body.get("projects", body.get("paths"))
+                paths = (
+                    [str(item) for item in raw if str(item).strip()]
+                    if isinstance(raw, list)
+                    else None
+                )
+                state = manager.start_scan(paths)
+                payload: dict[str, Any] = {"state": state}
+            elif action in {"cancel", "cancel_scan"}:
+                payload = {"state": manager.cancel()}
+            elif action in {"add", "add_project"}:
+                projects = manager.add_project(
+                    str(body.get("path") or body.get("project") or "")
+                )
+                payload = {"projects": projects}
+            elif action == "remove":
+                projects = manager.remove_project(str(body.get("path") or ""))
+                payload = {"projects": projects}
+            elif action in {"mark", "unmark"}:
+                payload = manager.mark(
+                    str(body.get("project") or ""),
+                    str(body.get("path") or ""),
+                    unmark=action == "unmark",
+                )
+            elif action == "preview":
+                raw_filter = body.get("filter")
+                filters = raw_filter if isinstance(raw_filter, dict) else body
+                days = _bounded_int(filters.get("days"), maximum=3650) or 30
+                keep = _bounded_int(filters.get("keep"), maximum=1000) or 5
+                mode = str(filters.get("mode") or "older_than").strip()
+                if mode not in {"older_than", "keep_latest"}:
+                    raise ProjectUsageError("未知的筛选方式")
+                payload = manager.preview(
+                    str(body.get("project") or ""),
+                    str(body.get("path") or ""),
+                    mode=mode,
+                    days=days,
+                    keep=keep,
+                    whole=(
+                        body.get("whole") is True
+                        or filters.get("whole") is True
+                    ),
+                )
+            elif action == "delete":
+                if body.get("confirm") is not True:
+                    raise ProjectUsageError("删除需要显式确认")
+                raw_items = body.get("items")
+                if raw_items is not None and not isinstance(raw_items, list):
+                    raise ProjectUsageError("items 必须是路径数组")
+                items = (
+                    [
+                        str(item.get("path") if isinstance(item, dict) else item)
+                        for item in raw_items
+                    ]
+                    if isinstance(raw_items, list)
+                    else None
+                )
+                payload = manager.delete(
+                    str(body.get("token") or ""),
+                    items=items,
+                    confirm=True,
+                )
+            else:
+                raise ProjectUsageError(f"未知操作: {action or '(空)'}")
+        except (ProjectUsageError, TypeError, ValueError, OSError) as error:
+            self._send_json(
+                status=400,
+                payload={"error": "invalid_project_usage_action", "message": str(error)},
+            )
+            return
+        ctx.invalidate_state_cache()
+        self._send_json(
+            status=200,
+            payload={
+                "ok": True,
+                "action": action,
+                **payload,
+                "updated_at": time.time(),
+            },
+        )
 
     def _post_scan_dirs(self) -> None:
         self._handle_scan_dirs_post(self.context.scan_dirs)
@@ -2112,6 +2304,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         """处理会话归档、清理和恢复请求；必须显式确认。"""
 
+        if not self._write_allowed():
+            self._send_write_forbidden()
+            return
         if monitor is None:
             self._send_json(
                 status=503,
@@ -2120,6 +2315,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self._read_json_body()
+        except AlertStoreError as error:
+            self._send_json(
+                status=400,
+                payload={
+                    "error": "invalid_housekeeping_action",
+                    "message": str(error),
+                },
+            )
+            return
+        try:
             action = str(body.get("action") or "").strip()
             days = _bounded_int(body.get("days"), maximum=3650) or 30
             min_bytes = int(
@@ -2206,7 +2411,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 result = monitor.restore(archive)
             else:
                 raise HousekeepingError(f"未知操作: {action or '(空)'}")
-        except (HousekeepingError, ValueError) as error:
+        except (HousekeepingError, TypeError, ValueError) as error:
             self._send_json(
                 status=400,
                 payload={"error": "invalid_housekeeping_action", "message": str(error)},
@@ -2591,6 +2796,30 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _host_is_loopback(value: str) -> bool:
+    """解析 Host 头，判断是否为本机地址（允许带端口）。"""
+
+    text = value.strip().lower()
+    if not text:
+        return False
+    if text.startswith("["):
+        end = text.find("]")
+        host = text[1:end] if end > 0 else text
+    elif text.count(":") == 1:
+        host = text.split(":", 1)[0]
+    else:
+        host = text
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _make_handler(
     accounts: _AccountSet,
     logger: logging.Logger,
@@ -2601,6 +2830,7 @@ def _make_handler(
     traffic_monitor: TrafficMonitor | None = None,
     alert_store: TrafficAlertStore | None = None,
     housekeeping: HousekeepingMonitor | None = None,
+    project_usage: ProjectUsageManager | None = None,
     session_thresholds: SessionSwitchThresholds | None = None,
     scan_dirs: ScanDirsController | None = None,
     health: HealthTracker | None = None,
@@ -2640,6 +2870,7 @@ def _make_handler(
         traffic_monitor=traffic_monitor,
         alert_store=alert_store,
         housekeeping=housekeeping,
+        project_usage=project_usage,
         updates=updates,
         allow_package_cleanup=allow_package_cleanup,
         thresholds_in_use=session_thresholds or SessionSwitchThresholds(),
