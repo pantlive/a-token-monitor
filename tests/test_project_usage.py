@@ -581,6 +581,236 @@ class ProjectRescanTests(unittest.TestCase):
 
         self.assertEqual([item["name"] for item in snapshot["projects"]], ["first"])
 
+    def _assert_discovery_failure_keeps_previous_results(
+        self, *, partial: bool, attribute: str, transient: bool = False
+    ) -> None:
+        """从扫描入口注入根目录属性故障，覆盖项目发现及收尾阶段。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            manager, first, second = self._two(Path(temporary))
+            before = manager.snapshot()
+            old = {item["path"]: item for item in before["projects"]}
+            _write(second / "node_modules" / "a.js", "x" * 32768)
+            original = getattr(Path, attribute)
+            failed_reads: list[Path] = []
+
+            def read(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+                if path == first and (not transient or not failed_reads):
+                    failed_reads.append(path)
+                    raise PermissionError("模拟项目发现阶段属性读取失败")
+                return original(path, *args, **kwargs)
+
+            # 中文注释：故障从 start_scan 前开始，不能只在 _scan_project 内打桩。
+            with mock.patch.object(Path, attribute, read):
+                manager.start_scan([str(first)] if partial else None)
+                failed = _wait(manager)
+            self.assertTrue(failed_reads)
+            self.assertEqual(failed["state"]["state"], "partial")
+            self.assertFalse(failed["state"]["complete"])
+            projects = {item["path"]: item for item in failed["projects"]}
+            self.assertEqual(
+                projects[str(first)], {**old[str(first)], "outdated": True}
+            )
+            self.assertEqual(
+                [
+                    item
+                    for item in failed["candidates"]
+                    if item["project"] == str(first)
+                ],
+                [
+                    item
+                    for item in before["candidates"]
+                    if item["project"] == str(first)
+                ],
+            )
+            if partial:
+                self.assertEqual(projects[str(second)], old[str(second)])
+            else:
+                self.assertGreater(
+                    projects[str(second)]["bytes"], old[str(second)]["bytes"]
+                )
+            self.assertEqual(
+                failed["summary"]["bytes"],
+                sum(item["bytes"] for item in projects.values()),
+            )
+            # 中文注释：读取恢复后重新扫描空目录，应清掉旧大小、候选及过期标记。
+            shutil.rmtree(first / "node_modules")
+            manager.start_scan([str(first)] if partial else None)
+            recovered = _wait(manager)
+            project = next(
+                item
+                for item in recovered["projects"]
+                if item["path"] == str(first)
+            )
+            self.assertEqual(project["bytes"], 0)
+            self.assertEqual(project["entries"], [])
+            self.assertNotIn("outdated", project)
+            self.assertTrue(recovered["state"]["complete"])
+            self.assertFalse(
+                any(
+                    item["project"] == str(first)
+                    for item in recovered["candidates"]
+                )
+            )
+
+    def test_full_rescan_discovery_failure_keeps_old_snapshot(self) -> None:
+        for attribute in ("lstat", "stat"):
+            with self.subTest(attribute=attribute):
+                self._assert_discovery_failure_keeps_previous_results(
+                    partial=False, attribute=attribute
+                )
+
+    def test_partial_rescan_discovery_failure_keeps_old_snapshot(self) -> None:
+        for attribute in ("lstat", "stat"):
+            with self.subTest(attribute=attribute):
+                self._assert_discovery_failure_keeps_previous_results(
+                    partial=True, attribute=attribute
+                )
+
+    def test_transient_discovery_failure_keeps_old_snapshot(self) -> None:
+        self._assert_discovery_failure_keeps_previous_results(
+            partial=False, attribute="lstat", transient=True
+        )
+
+    def test_full_rescan_drops_confirmed_missing_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            manager, first, second = self._two(Path(temporary))
+            shutil.rmtree(first)
+            manager.start_scan()
+            snapshot = _wait(manager)
+
+        self.assertEqual(
+            [item["path"] for item in snapshot["projects"]], [str(second)]
+        )
+        self.assertTrue(snapshot["state"]["complete"])
+
+    def test_discovery_failure_for_git_subdirectory_keeps_known_root(self) -> None:
+        for target in ("root", "source"):
+            with (
+                self.subTest(target=target),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                base = Path(temporary)
+                root = _git_project(base)
+                _write(root / "node_modules" / "a.js", "x" * 8192)
+                _age(root)
+                source = root / "src"
+                manager = _manager(
+                    base,
+                    housekeeping=ProjectAgentTests._sessions((source, "codex")),
+                )
+                manager.start_scan()
+                before = _wait(manager)
+                original_lstat = Path.lstat
+                failed_path = root if target == "root" else source
+
+                def lstat(path: Path) -> os.stat_result:
+                    if path == failed_path:
+                        raise PermissionError("模拟子目录来源的属性读取失败")
+                    return original_lstat(path)
+
+                with mock.patch.object(Path, "lstat", lstat):
+                    manager.start_scan()
+                    failed = _wait(manager)
+
+                self.assertEqual(
+                    failed["projects"],
+                    [{**before["projects"][0], "outdated": True}],
+                )
+                self.assertEqual(failed["candidates"], before["candidates"])
+                self.assertFalse(failed["state"]["complete"])
+                self.assertEqual(failed["state"]["state"], "partial")
+                manager.start_scan()
+                recovered = _wait(manager)
+                self.assertEqual(recovered["projects"], before["projects"])
+                self.assertTrue(recovered["state"]["complete"])
+
+    def test_attribute_failure_only_during_merge_keeps_old_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            manager, first, _second = self._two(Path(temporary))
+            before = manager.snapshot()
+            old = next(
+                item for item in before["projects"] if item["path"] == str(first)
+            )
+            _write(first / "node_modules" / "a.js", "x" * 32768)
+            original_available = manager._available_projects
+            original_lstat = Path.lstat
+            merging = False
+
+            def available() -> list[dict[str, Any]]:
+                nonlocal merging
+                result = original_available()
+                merging = True
+                return result
+
+            def lstat(path: Path) -> os.stat_result:
+                if merging and path == first:
+                    raise PermissionError("模拟合并阶段的属性读取失败")
+                return original_lstat(path)
+
+            with (
+                mock.patch.object(manager, "_available_projects", available),
+                mock.patch.object(Path, "lstat", lstat),
+            ):
+                manager.start_scan()
+                failed = _wait(manager)
+            project = next(
+                item for item in failed["projects"] if item["path"] == str(first)
+            )
+            self.assertEqual(project, {**old, "outdated": True})
+            self.assertEqual(failed["state"]["state"], "partial")
+            self.assertFalse(failed["state"]["complete"])
+
+    def test_partial_rescan_marks_unreadable_unselected_project(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            manager, first, second = self._two(Path(temporary))
+            old = next(
+                item
+                for item in manager.snapshot()["projects"]
+                if item["path"] == str(first)
+            )
+            original_lstat = Path.lstat
+
+            def lstat(path: Path) -> os.stat_result:
+                if path == first:
+                    raise PermissionError("模拟未选中项目的属性读取失败")
+                return original_lstat(path)
+
+            with mock.patch.object(Path, "lstat", lstat):
+                manager.start_scan([str(second)])
+                failed = _wait(manager)
+            project = next(
+                item for item in failed["projects"] if item["path"] == str(first)
+            )
+            self.assertEqual(project, {**old, "outdated": True})
+            self.assertFalse(failed["state"]["complete"])
+
+    def test_first_scan_discovery_failure_without_old_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "first"
+            _write(root / "node_modules" / "a.js", "x" * 8192)
+            manager = _manager(base)
+            manager.add_project(str(root))
+            original_lstat = Path.lstat
+
+            def lstat(path: Path) -> os.stat_result:
+                if path == root:
+                    raise PermissionError("模拟首次发现的属性读取失败")
+                return original_lstat(path)
+
+            with mock.patch.object(Path, "lstat", lstat):
+                manager.start_scan()
+                failed = _wait(manager)
+            project = failed["projects"][0]
+            self.assertEqual(project["path"], str(root))
+            self.assertEqual(project["bytes"], 0)
+            self.assertEqual(project["entries"], [])
+            self.assertFalse(project["complete"])
+            self.assertNotIn("outdated", project)
+            self.assertEqual(failed["candidates"], [])
+            self.assertEqual(failed["state"]["state"], "partial")
+
     def _assert_read_failures_keep_previous_results(self, partial: bool) -> None:
         """真实遍历在不同层级读取失败时，不能覆盖已有大小和直接、嵌套候选。"""
 
@@ -769,7 +999,11 @@ class ProjectRescanTests(unittest.TestCase):
             self.assertEqual(failed["candidates"], [])
             self.assertEqual(failed["state"]["state"], "partial")
 
-    def test_extra_read_failure_keeps_previous_result(self) -> None:
+    def _assert_extra_read_failure_keeps_previous_result(
+        self, *, attribute_failure: bool
+    ) -> None:
+        """其他位置在发现或遍历阶段读取失败时，都要保留旧快照。"""
+
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             manager, first, _second = self._two(base)
@@ -786,14 +1020,25 @@ class ProjectRescanTests(unittest.TestCase):
                 old = {item["path"]: item for item in before["extra"]}
                 _write(temporary_path / "b.bin", "x" * 32768)
                 original_scandir = os.scandir
+                original_stat = Path.stat
 
                 def scandir(path: Path) -> Any:
-                    if path == cache:
+                    if path == cache and not attribute_failure:
                         raise PermissionError("模拟缓存目录读取失败")
                     return original_scandir(path)
 
-                with mock.patch(
-                    "a_token_monitor.project_usage.os.scandir", scandir
+                def read_stat(
+                    path: Path, *args: Any, **kwargs: Any
+                ) -> os.stat_result:
+                    if path == cache and attribute_failure:
+                        raise PermissionError("模拟缓存目录属性读取失败")
+                    return original_stat(path, *args, **kwargs)
+
+                with (
+                    mock.patch(
+                        "a_token_monitor.project_usage.os.scandir", scandir
+                    ),
+                    mock.patch.object(Path, "stat", read_stat),
                 ):
                     manager.start_scan()
                     failed = _wait(manager)
@@ -815,6 +1060,16 @@ class ProjectRescanTests(unittest.TestCase):
                     all("outdated" not in item for item in recovered["extra"])
                 )
                 self.assertEqual(recovered["state"]["state"], "done")
+
+    def test_extra_read_failure_keeps_previous_result(self) -> None:
+        self._assert_extra_read_failure_keeps_previous_result(
+            attribute_failure=False
+        )
+
+    def test_extra_discovery_attribute_failure_keeps_previous_result(self) -> None:
+        self._assert_extra_read_failure_keeps_previous_result(
+            attribute_failure=True
+        )
 
     def test_cancel_and_failure_keep_previous_results(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

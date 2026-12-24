@@ -140,6 +140,14 @@ _KIND_LABELS = {
 
 
 @dataclass(frozen=True)
+class _ProjectRoot:
+    """规范化的项目根；属性读取失败时保留路径并标记不可读。"""
+
+    path: Path
+    readable: bool
+
+
+@dataclass(frozen=True)
 class _ScanStats:
     """一次目录遍历的统计结果。"""
 
@@ -304,16 +312,18 @@ class ProjectUsageManager:
             resolved = self._normalize_project(value, excluded)
             if resolved is None:
                 continue
-            key = str(resolved)
+            key = str(resolved.path)
             current = entries.get(key)
             if current is None:
                 current = entries[key] = {
                     "path": key,
-                    "name": resolved.name or key,
+                    "name": resolved.path.name or key,
                     "source": source,
                     "sources": [],
                     "agents": [],
                 }
+            if not resolved.readable:
+                current["complete"] = False
             _merge_values(current["sources"], [source])
             _merge_values(current["agents"], [product] if product else [])
         # 中文注释：子目录归并到 Git 根后，再按路径长度去掉已经被父项目
@@ -330,6 +340,8 @@ class ProjectUsageManager:
                 # 中文注释：子项目的占用算在父项目里，归属也要一起并入。
                 _merge_values(parent["sources"], entry["sources"])
                 _merge_values(parent["agents"], entry["agents"])
+                if entry.get("complete") is False:
+                    parent["complete"] = False
                 continue
             kept.append(entry)
         for entry in kept:
@@ -383,8 +395,8 @@ class ProjectUsageManager:
         self,
         value: str,
         excluded: Sequence[Path],
-    ) -> Path | None:
-        """把来源路径规范成可扫描的项目根；不安全或不存在的路径返回 None。"""
+    ) -> _ProjectRoot | None:
+        """规范项目根；确认不存在或不安全时排除，读取失败时保留未完成状态。"""
 
         text = str(value).strip()
         if not text:
@@ -392,12 +404,11 @@ class ProjectUsageManager:
         path = Path(text).expanduser()
         if not path.is_absolute():
             return None
-        try:
-            if path.is_symlink() or not path.is_dir():
-                return None
-            absolute = _absolute_path(path)
-        except OSError:
+        absolute = _absolute_path(path)
+        directory = _directory_status(path)
+        if directory is False:
             return None
+        readable = directory is True
         home = self.home
         try:
             if absolute == home or absolute in home.parents:
@@ -416,7 +427,24 @@ class ProjectUsageManager:
                     return None
             except OSError:
                 continue
-        git_root = self._cached_git_root(absolute)
+        git_root = None
+        if readable:
+            try:
+                git_root = self._cached_git_root(absolute)
+            except OSError:
+                readable = False
+        if not readable:
+            # 中文注释：来源可能是仓库子目录；无法重新解析时沿用已知根，避免
+            # 把旧仓库结果丢掉或把子目录当成一个新项目重复计数。
+            with self._lock:
+                git_root = next(
+                    (
+                        Path(str(item["path"]))
+                        for item in self._snapshot.get("projects", [])
+                        if _is_under(absolute, Path(str(item["path"])))
+                    ),
+                    None,
+                )
         if git_root is not None:
             try:
                 if git_root == home or git_root in home.parents:
@@ -433,7 +461,7 @@ class ProjectUsageManager:
                         return None
             except OSError:
                 return None
-        return git_root or absolute
+        return _ProjectRoot(git_root or absolute, readable)
 
     def _cached_git_root(self, path: Path) -> Path | None:
         """带 TTL 的 Git 根解析，避免页面轮询反复启动 Git。"""
@@ -450,7 +478,7 @@ class ProjectUsageManager:
         return root
 
     def _git_root(self, path: Path) -> Path | None:
-        """返回项目的 Git 根；不是仓库或查询失败时返回 None。"""
+        """返回 Git 根；查询失败返回 None，根目录属性读取失败向上传递。"""
 
         result = _run_git(["rev-parse", "--show-toplevel"], path)
         if result is None or result.returncode != 0:
@@ -459,12 +487,13 @@ class ProjectUsageManager:
         if not text:
             return None
         root = Path(text).expanduser()
-        try:
-            if root.is_symlink() or not root.is_dir():
-                return None
-            return _absolute_path(root)
-        except OSError:
+        directory = _directory_status(root)
+        if directory is False:
             return None
+        if directory is None:
+            # 中文注释：Git 已解析到根目录，属性读取失败不能退回来源子目录。
+            raise OSError("Git 项目根目录属性读取失败")
+        return _absolute_path(root)
 
     # ---------------------------------------------------------------- 扫描
 
@@ -672,15 +701,21 @@ class ProjectUsageManager:
                     _merge_scan_result(old_extra.get(str(item.get("path"))), item)
                     for item in extra
                 ]
+            merged_projects = _merge_projects(
+                previous.get("projects", []),
+                scanned,
+                selected=projects,
+                available=available,
+                partial=partial,
+            )
+            if any(
+                item.get("outdated") or item.get("complete") is False
+                for item in merged_projects
+            ):
+                complete = False
             self._snapshot = {
                 "available": True,
-                "projects": _merge_projects(
-                    previous.get("projects", []),
-                    scanned,
-                    selected=projects,
-                    available=available,
-                    partial=partial,
-                ),
+                "projects": merged_projects,
                 "extra": extra,
                 "wsl": _wsl_info(),
                 "scanned": True,
@@ -728,6 +763,18 @@ class ProjectUsageManager:
         project: Mapping[str, Any],
         started: float,
     ) -> dict[str, Any]:
+        if project.get("complete") is False:
+            # 中文注释：发现阶段已读失败，本轮必须保留旧快照；即使后续属性
+            # 偶然读成功，也不能把这一轮误报为完整扫描。
+            return {
+                **dict(project),
+                "bytes": 0,
+                "files": 0,
+                "last_modified": None,
+                "read_only": True,
+                "complete": False,
+                "entries": [],
+            }
         root = Path(str(project["path"]))
         nested_names = _CACHE_NAMES
         git_marker = root / ".git"
@@ -884,7 +931,10 @@ class ProjectUsageManager:
         seen: set[str] = set()
         for label, path in candidates:
             key = str(path)
-            if key in seen or not path.is_dir():
+            if key in seen:
+                continue
+            directory = _directory_status(path, follow_symlinks=True)
+            if directory is False:
                 continue
             seen.add(key)
             stats = _scan_tree(
@@ -900,7 +950,7 @@ class ProjectUsageManager:
                     "files": stats.files,
                     "deletable": False,
                     "reason": "只显示大小，不在此处删除",
-                    "complete": stats.complete,
+                    "complete": stats.complete and directory is True,
                 }
             )
         return records
@@ -918,11 +968,11 @@ class ProjectUsageManager:
             raise ProjectUsageError("项目路径必须是绝对路径")
         self._root_cache.pop(str(_absolute_path(path)), None)
         resolved = self._normalize_project(str(path), self._excluded_dirs())
-        if resolved is None:
+        if resolved is None or not resolved.readable:
             raise ProjectUsageError("该项目不存在、是符号链接，或位于禁止扫描的目录")
         with self._lock:
-            if str(resolved) not in self._manual:
-                self._manual.append(str(resolved))
+            if str(resolved.path) not in self._manual:
+                self._manual.append(str(resolved.path))
                 self._manual = self._manual[-_MAX_MARK_ENTRIES:]
                 self._write_state()
         return self.projects()
@@ -1720,6 +1770,19 @@ def _absolute_path(path: Path) -> Path:
     return Path(absolute.anchor).joinpath(*parts)
 
 
+def _directory_status(path: Path, *, follow_symlinks: bool = False) -> bool | None:
+    """返回目录是否存在；None 表示属性不可读，不能据此判定目录消失。"""
+
+    try:
+        info = path.stat() if follow_symlinks else path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+    # 中文注释：直接检查属性，避免新版 pathlib 的 is_dir() 吞掉读取异常。
+    return stat.S_ISDIR(info.st_mode)
+
+
 def _is_under(path: Path, root: Path) -> bool:
     try:
         return path == root or root in path.parents
@@ -2039,9 +2102,16 @@ def _merge_projects(
         key = str(item.get("path"))
         merged[key] = _merge_scan_result(old.get(key), item)
     for key in list(merged):
-        if not Path(key).is_dir():
+        directory = _directory_status(Path(key))
+        if directory is False:
             del merged[key]
-        elif key in current:
+            continue
+        if directory is None or current.get(key, {}).get("complete") is False:
+            # 中文注释：收尾时也可能才读失败，包含局部重扫中未选中的项目。
+            merged[key] = _merge_scan_result(
+                old.get(key), {**merged[key], "complete": False}
+            )
+        if key in current:
             for field in ("source", "sources", "agents"):
                 if field in current[key]:
                     merged[key][field] = current[key][field]
