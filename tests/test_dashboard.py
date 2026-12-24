@@ -6519,6 +6519,12 @@ const refreshFresh = () => {};
             + housekeeping
             + refresh
             + """
+let projectRenders = 0;
+elements['project-usage-content'] = {
+  querySelectorAll() { return []; },
+  set innerHTML(value) { projectRenders += 1; }
+};
+projectUsageState = {available: true, scanned: true, state: {state: 'done'}, projects: []};
 elements['housekeeping-agent'].value = 'dsh';
 elements['housekeeping-project'].value = '/home/user/shared';
 housekeepingTablePage = 4;
@@ -6527,6 +6533,7 @@ await new Promise((resolve) => setImmediate(resolve));
 assert.equal(housekeepingCriteria().product, 'dsh');
 assert.equal(housekeepingCriteria().project, '');
 assert.equal(housekeepingTablePage, 0);
+assert.equal(projectRenders, 1);
 assert.equal(requests.length, 1);
 assert.match(requests[0], /[?&]product=dsh(?:&|$)/);
 assert.ok(elements['housekeeping-stats'].innerHTML.includes('100 B'),
@@ -6551,6 +6558,171 @@ assert.equal(elements['housekeeping-agent'].value, 'dsh');
         )
         self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
         self.assertIn("product: criteria.product || undefined", _DASHBOARD_HTML)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证项目目录占用")
+    def test_project_usage_javascript_filters_candidates_and_keeps_result(self) -> None:
+        """Agent 筛选、候选表转义，以及删除结果在局部重扫后仍可见。"""
+
+        def cut(start: str, end: str) -> str:
+            return _DASHBOARD_HTML[
+                _DASHBOARD_HTML.index(start) : _DASHBOARD_HTML.index(end)
+            ]
+
+        script = (
+            """
+import assert from 'node:assert/strict';
+const elements = {};
+const makeElement = (id) => ({
+  id, value: '', innerHTML: '', textContent: '', disabled: false, dataset: {},
+  handlers: {}, checked: [],
+  querySelectorAll(selector) {
+    return selector === '[data-pu-item]:checked' ? this.checked : [];
+  },
+  addEventListener(name, handler) { this.handlers[name] = handler; }
+});
+for (const id of [
+  'housekeeping-count', 'housekeeping-quick', 'housekeeping-agent', 'project-usage-content',
+  'project-usage-summary', 'project-usage-analysis', 'project-usage-preview',
+  'project-usage-scan-note', 'project-usage-delete-button', 'project-usage-selected',
+  'project-usage-cancel-button'
+]) elements[id] = makeElement(id);
+globalThis.document = {getElementById(id) { return elements[id] || null; }};
+globalThis.window = {confirm() { return true; }, setTimeout(run) { setImmediate(run); }};
+let latestState = {housekeeping: {directories: [
+  {product: 'codex', product_label: 'Codex CLI'},
+  {product: 'dsh', product_label: 'DeepSeek Harness'}
+]}};
+const entry = (path, relative, advice, bytes, extra = {}) => ({
+  path, relative_path: relative, name: relative.split('/').pop(), advice, bytes,
+  kind: advice === 'safe' ? 'cache' : 'suspected', deletable: true, covered: false,
+  is_dir: true, nested: relative.includes('/'), reason: 'reason', ...extra
+});
+const shared = {path: '/w/shared', name: 'shared', agents: ['codex', 'dsh'], bytes: 100,
+  safe_bytes: 60, safe_entries: 1, review_bytes: 0, review_entries: 0,
+  entries: [entry('/w/shared/web/node_modules', 'web/node_modules', 'safe', 60),
+    entry('/w/shared/x/hidden', 'x/hidden', 'safe', 5, {covered: true})]};
+const solo = {path: '/w/solo', name: '<img src=x>', agents: ['codex'], bytes: 200,
+  safe_bytes: 0, safe_entries: 0, review_bytes: 90, review_entries: 1,
+  entries: [entry('/w/solo/<b>', '<b>', 'review', 90, {recent: true})]};
+const payload = (state, extra = {}) => ({available: true, writable: true, scanned: true,
+  state: {state, ...extra}, projects: [shared, solo], wsl: {}, extra: [],
+  candidates: [
+    {...solo.entries[0], project: solo.path, project_name: solo.name, agents: solo.agents},
+    {...shared.entries[0], project: shared.path, project_name: shared.name, agents: shared.agents}
+  ]});
+let replies = [];
+const requests = [];
+globalThis.fetch = async (url, options) => {
+  requests.push(options && options.body ? JSON.parse(options.body) : url);
+  const reply = replies.shift() || payload('done');
+  return {ok: !reply.failed, status: 400, async json() { return reply; }};
+};
+"""
+            + cut("  const escapeHtml =", "  const formatRelativeTime =")
+            + cut("  const formatNumber =", "  const formatTokens =")
+            + cut("  const formatDataSize =", "  const formatCredits =")
+            + cut("  let housekeepingState = null;", "  // 包与版本残留：")
+            + """
+const html = (id) => elements[id].innerHTML;
+// 未扫描：快捷区显示「尚未扫描」，没有分析表。
+projectUsageState = {available: true, scanned: false, state: {state: 'idle'}, projects: [shared]};
+renderProjectUsage(projectUsageState);
+assert.ok(html('housekeeping-quick').includes('尚未扫描'));
+assert.equal(html('project-usage-analysis'), '');
+// 全部：两个项目都在，只有 safe 计入可释放合计，未转义内容不出现。
+projectUsageState = payload('done');
+renderProjectUsage(projectUsageState);
+const all = html('project-usage-analysis');
+assert.ok(all.includes('web/node_modules') && all.includes('&lt;b&gt;'), all);
+assert.ok(all.includes('10 分钟内有写入'));
+assert.ok(all.includes('data-pu-whole="/w/shared/web/node_modules"'));
+assert.ok(!all.includes('<img src=x>') && !html('project-usage-content').includes('<img src=x>'));
+assert.ok(elements['housekeeping-count'].textContent.includes('60 B'));
+assert.ok(elements['project-usage-summary'].textContent.includes('300 B'));
+assert.ok(html('project-usage-content').includes('DeepSeek Harness'));
+assert.ok(!html('project-usage-content').includes('x/hidden'));
+// 选中 dsh：只剩共用项目，候选和合计同步变化。
+housekeepingSelectedProduct = 'dsh';
+renderProjectUsage(projectUsageState);
+assert.ok(html('project-usage-analysis').includes('web/node_modules'));
+assert.ok(!html('project-usage-analysis').includes('/w/solo'));
+assert.ok(!html('project-usage-content').includes('/w/solo'));
+assert.ok(elements['project-usage-summary'].textContent.includes('100 B'));
+housekeepingSelectedProduct = 'kimi';
+renderProjectUsage(projectUsageState);
+assert.ok(html('project-usage-content').includes('该 Agent 没有关联的项目'));
+housekeepingSelectedProduct = '';
+// 全量扫描隐藏旧卡片，局部重扫保留。
+renderProjectUsage(payload('running'));
+assert.ok(!html('project-usage-content').includes('/w/solo'));
+renderProjectUsage(payload('running', {partial_scan: true}));
+assert.ok(html('project-usage-content').includes('/w/solo'));
+// 删除：结果提示在刷新、重扫和重扫失败后都还在。
+const settle = async () => { for (let i = 0; i < 40; i += 1) await new Promise((r) => setImmediate(r)); };
+const removeOnce = async (after) => {
+  renderProjectUsagePreview({token: 't', project: '/w/shared', path: '/w/shared/web/node_modules',
+    whole: true, items: [{path: '/w/shared/web/node_modules', size: 60}]});
+  elements['project-usage-preview'].checked = [
+    {dataset: {puItem: '/w/shared/web/node_modules', puSize: '60'}}];
+  requests.length = 0;
+  replies = [{deleted_count: 1, freed_bytes: 60}, payload('done'), ...after];
+  await elements['project-usage-delete-button'].handlers.click();
+  await settle();
+  assert.deepEqual(requests.find((item) => item.action === 'scan').projects, ['/w/shared']);
+  assert.ok(html('project-usage-preview').includes('已删除 1 项'), html('project-usage-preview'));
+  assert.ok(!html('project-usage-preview').includes('data-pu-item'));
+};
+await removeOnce([{state: {state: 'running', partial_scan: true}}, payload('done')]);
+assert.equal(html('project-usage-scan-note'), '');
+await removeOnce([{failed: true, message: 'busy'}]);
+assert.ok(html('project-usage-scan-note').includes('扫描失败：busy'));
+// 首次打开时扫描已在后台执行：继续轮询到结束。
+replies = [payload('running'), payload('done')];
+await refreshProjectUsage();
+await settle();
+assert.equal(projectUsageState.state.state, 'done');
+// 索引里的 Agent 即使已无数据目录，也必须能在筛选框中选到。
+solo.agents.push('kimi');
+renderProjectUsage(projectUsageState);
+assert.ok(html('housekeeping-agent').includes('value="kimi"'));
+solo.agents.pop();
+// 较旧的请求晚解析 JSON 时，不能覆盖已完成的新刷新。
+let releaseOld;
+const oldBody = new Promise((resolve) => { releaseOld = resolve; });
+const normalFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ok: true, json: () => oldBody});
+const oldRefresh = refreshProjectUsage();
+await settle();
+globalThis.fetch = async () => ({ok: true, async json() { return payload('done'); }});
+await refreshProjectUsage();
+releaseOld({...payload('done'), projects: [], candidates: []});
+await oldRefresh;
+assert.equal(projectUsageState.projects.length, 2);
+// 离线刷新保留上次的卡片，恢复网络后可正常重试。
+globalThis.fetch = async () => { throw new Error('offline'); };
+await refreshProjectUsage();
+assert.ok(html('project-usage-content').includes('/w/shared'));
+assert.ok(html('project-usage-scan-note').includes('offline'));
+globalThis.fetch = normalFetch;
+await refreshProjectUsage();
+assert.equal(html('project-usage-scan-note'), '');
+// HTTP 错误不能显示取消成功，随后重试应能恢复。
+replies = [{failed: true, message: 'cancel denied'}];
+await elements['project-usage-cancel-button'].handlers.click();
+assert.ok(html('project-usage-scan-note').includes('取消失败：cancel denied'));
+replies = [{ok: true}];
+await elements['project-usage-cancel-button'].handlers.click();
+assert.ok(html('project-usage-scan-note').includes('已请求取消扫描'));
+"""
+        )
+        result = subprocess.run(
+            [shutil.which("node"), "--input-type=module"],
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
 
     def test_page_contains_housekeeping_section(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

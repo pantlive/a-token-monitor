@@ -15,6 +15,7 @@
     .prompt-hit mark { padding: 0 2px; border-radius: 3px; background: var(--violet-soft); color: inherit; }
     .page-view > .section-block { margin-top: 0; }
     #account-list, #packages-block, #housekeeping-actions, .session-table tr { scroll-margin-top: 88px; }
+    #project-usage-block, #project-usage-preview { scroll-margin-top: 88px; }
     .scope-badge { display: inline-flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted-strong); background: var(--panel); font-size: calc(12px * var(--font-scale, 1)); }
     .scope-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--cyan); }
     .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 13px; margin-bottom: 34px; }
@@ -302,7 +303,7 @@
 
     /* 中文注释：磁盘与会话管理里的「包与版本残留」子块。 */
     .package-block { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
-    /* 中文注释：磁盘与会话管理的顶部快速释放：两类可释放空间并排，窄屏自动换行。 */
+    /* 中文注释：磁盘与会话管理的顶部快速释放：各类可释放空间并排，窄屏自动换行。 */
     .hk-quick { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 14px 0 4px; }
     .hk-quick:empty { display: none; }
     .hk-quick-item { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }

@@ -24,6 +24,7 @@ from a_token_monitor.multi_models import (
 )
 from a_token_monitor.quota import QuotaSnapshot, QuotaWindow
 from a_token_monitor.registry import MultiSessionRegistry
+from a_token_monitor.updates import CACHE_FILENAME, ReleaseCandidate
 
 
 class _FakeAppServer:
@@ -1085,7 +1086,20 @@ class MonitorTests(unittest.TestCase):
             )
             monitor._stop_event.set()
 
-            result = monitor.run()
+            # 中文注释：版本查询使用固定结果，避免真实网络检查在关闭超时后
+            # 继续写缓存，与临时状态目录清理发生竞争。
+            with patch(
+                "a_token_monitor.updates.fetch_latest_release",
+                return_value=ReleaseCandidate(version="1.0.0", source="test"),
+            ) as fetch_release:
+                result = monitor.run()
+
+            fetch_release.assert_called_once()
+            # 中文注释：关闭返回前完成真实缓存写入，再允许清理临时目录。
+            update_cache = json.loads(
+                (root / "state" / CACHE_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(update_cache["latest_version"], "1.0.0")
 
         self.assertEqual(result, 0)
         self.assertEqual(app_server.read_count, 1)

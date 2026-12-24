@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Mapping
 from unittest import mock
 
 from _platform_support import requires_chmod
@@ -186,6 +191,428 @@ class ProjectClassificationTests(unittest.TestCase):
             projects = manager.projects()
 
         self.assertEqual([str(item["path"]) for item in projects], [str(root)])
+
+
+def _wait(manager: ProjectUsageManager) -> dict[str, object]:
+    deadline = time.time() + 20
+    while time.time() < deadline and manager.state()["state"] == "running":
+        time.sleep(0.02)
+    return manager.snapshot()
+
+
+def _age(root: Path, seconds: float = 30 * 86_400) -> None:
+    """把目录树的修改时间整体调旧，避开「10 分钟内有写入」保护。"""
+
+    stamp = time.time() - seconds
+    for current, directories, files in os.walk(root, topdown=False):
+        for name in files + directories:
+            os.utime(Path(current) / name, (stamp, stamp))
+    os.utime(root, (stamp, stamp))
+
+
+def _nested(project: dict[str, object]) -> dict[str, dict[str, object]]:
+    return {
+        item["relative_path"]: item for item in project["entries"] if item["nested"]
+    }
+
+
+class ProjectAgentTests(unittest.TestCase):
+    """项目的 Agent 归属。"""
+
+    @staticmethod
+    def _sessions(*items: tuple[Path, str]) -> SimpleNamespace:
+        return SimpleNamespace(
+            targets=(),
+            sessions=lambda: [
+                SimpleNamespace(project=str(path), product=product)
+                for path, product in items
+            ],
+        )
+
+    def test_agents_are_merged_into_git_root_and_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = _git_project(base)
+            nested = root / "vendor" / "nested"
+            _write(nested / "file.txt")
+            _git(nested, "init", "-q")
+            manager = _manager(
+                base,
+                housekeeping=self._sessions(
+                    (root, "dsh"),
+                    (root / "src", "codex"),
+                    (root, "codex"),
+                    (nested, "commandcode"),
+                ),
+            )
+            manager.add_project(str(nested))
+            projects = manager.projects()
+
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(projects[0]["agents"], ["codex", "command-code", "dsh"])
+        self.assertEqual(sorted(projects[0]["sources"]), ["manual", "session"])
+
+    def test_usage_index_product_and_missing_account_table(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            known, unknown = base / "known", base / "unknown"
+            known.mkdir()
+            unknown.mkdir()
+            index = base / "usage.sqlite3"
+            with closing(sqlite3.connect(index)) as connection:
+                connection.execute("CREATE TABLE usage_delta (path TEXT, project TEXT)")
+                connection.executemany(
+                    "INSERT INTO usage_delta VALUES (?, ?)",
+                    [("a", str(known)), ("b", str(known)), ("c", str(unknown))],
+                )
+                connection.commit()
+            manager = _manager(base, usage_index=index)
+            without_table = {
+                item["name"]: item["agents"] for item in manager.projects()
+            }
+            with closing(sqlite3.connect(index)) as connection:
+                connection.execute(
+                    "CREATE TABLE usage_file_account (path TEXT PRIMARY KEY, product TEXT)"
+                )
+                connection.executemany(
+                    "INSERT INTO usage_file_account VALUES (?, ?)",
+                    [("a", "kimi"), ("b", "claude"), ("c", None)],
+                )
+                connection.commit()
+            with_table = {item["name"]: item["agents"] for item in manager.projects()}
+
+        self.assertEqual(without_table, {"known": [], "unknown": []})
+        self.assertEqual(with_table, {"known": ["claude", "kimi"], "unknown": []})
+
+
+class ProjectNestedTests(unittest.TestCase):
+    """深层目录里的候选：分类、预览、删除和汇总。"""
+
+    def _frontend(self, base: Path) -> Path:
+        root = _git_project(base)
+        _write(root / "frontend" / "app.js")
+        _git(root, "add", "frontend/app.js")
+        _git(root, "commit", "-qm", "frontend")
+        _write(root / "frontend" / "node_modules" / "pkg" / "index.js", "x" * 9000)
+        _write(root / "frontend" / "node_modules" / "pkg" / "dist" / "a.js")
+        return root
+
+    def test_ignored_cache_in_tracked_directory_can_be_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = self._frontend(base)
+            _age(root / "frontend")
+            manager = _manager(base)
+            snapshot = _scan(manager, root)
+            project = snapshot["projects"][0]
+            nested = _nested(project)
+            entry = nested["frontend/node_modules"]
+            preview = manager.preview(str(root), entry["path"], whole=True)
+            result = manager.delete(preview["token"], confirm=True)
+            removed = not Path(entry["path"]).exists()
+            source_kept = (root / "frontend" / "app.js").exists()
+
+        self.assertEqual(list(nested), ["frontend/node_modules"])
+        self.assertEqual(entry["kind"], "cache")
+        self.assertEqual(entry["advice"], "safe")
+        self.assertEqual(_entry(project, "frontend")["kind"], "protected")
+        self.assertEqual(snapshot["summary"]["safe_bytes"], entry["bytes"])
+        self.assertEqual(snapshot["candidates"][0]["path"], entry["path"])
+        self.assertEqual(snapshot["candidates"][0]["project"], str(root))
+        self.assertEqual(result["deleted_count"], 1, result)
+        self.assertTrue(removed)
+        self.assertTrue(source_kept)
+
+    def test_unignored_tracked_and_sensitive_nested_are_not_deletable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = self._frontend(base)
+            _write(root / "frontend" / "logs" / "a.log")
+            _write(root / "src" / "build" / "keep.py")
+            _git(root, "add", "-f", "src/build/keep.py")
+            _write(root / "src" / "build" / "node_modules" / "inner.js")
+            _write(root / "frontend" / "node_modules" / "pkg" / "cert.pem")
+            manager = _manager(base)
+            project = _scan(manager, root)["projects"][0]
+            nested = _nested(project)
+            secret = nested["frontend/node_modules"]
+            with self.assertRaises(ProjectUsageError):
+                manager.preview(str(root), secret["path"], whole=True)
+
+        # 被跟踪的同名源码目录不列出，但不能挡住里面真正的缓存。
+        self.assertEqual(
+            sorted(nested), ["frontend/node_modules", "src/build/node_modules"]
+        )
+        self.assertEqual(secret["kind"], "protected")
+        self.assertIn("密钥", secret["reason"])
+        self.assertEqual(secret["advice"], "keep")
+
+    def test_nested_repository_and_venv_are_not_searched(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = self._frontend(base)
+            sub = root / "vendor" / "sub"
+            _write(sub / "node_modules" / "a.js")
+            _git(sub, "init", "-q")
+            _write(sub / "file.txt")
+            _git(sub, "add", "file.txt")
+            _git(sub, "commit", "-qm", "sub")
+            _git(root, "add", "vendor/sub")
+            _write(root / "tools" / "py" / "pyvenv.cfg")
+            _write(root / "tools" / "py" / "lib" / "node_modules" / "a.js")
+            project = _scan(_manager(base), root)["projects"][0]
+
+        self.assertFalse(project["read_only"])
+        self.assertEqual(list(_nested(project)), ["frontend/node_modules"])
+
+    def test_nested_cache_with_tracked_files_cannot_be_previewed(self) -> None:
+        """缓存同名目录中只要含跟踪文件，就不能提供嵌套删除入口。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = self._frontend(base)
+            cache = root / "frontend" / "node_modules"
+            _git(root, "add", "-f", "frontend/node_modules/pkg/index.js")
+            manager = _manager(base)
+            project = _scan(manager, root)["projects"][0]
+            self.assertNotIn("frontend/node_modules", _nested(project))
+            with self.assertRaises(ProjectUsageError):
+                manager.preview(str(root), str(cache), whole=True)
+
+    def test_non_git_project_lists_only_nested_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = base / "plain"
+            _write(root / "app" / "outputs" / "a.bin")
+            _write(root / "app" / "node_modules" / "a.js")
+            project = _scan(_manager(base), root)["projects"][0]
+
+        self.assertEqual(list(_nested(project)), ["app/node_modules"])
+
+    def test_forged_nested_paths_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = self._frontend(base)
+            other = base / "other"
+            _write(other / "app" / "node_modules" / "a.js")
+            manager = _manager(base)
+            manager.add_project(str(other))
+            _scan(manager, root)
+            for path in (
+                root / "frontend" / "app.js",
+                root / "frontend" / "node_modules" / "pkg",
+                other / "app" / "node_modules",
+                root / "frontend" / "node_modules" / ".." / "app.js",
+            ):
+                with self.subTest(path=path), self.assertRaises(ProjectUsageError):
+                    manager.preview(str(root), str(path), whole=True)
+
+    def test_delete_rechecks_nested_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = self._frontend(base)
+            _age(root / "frontend")
+            manager = _manager(base)
+            entry = _nested(_scan(manager, root)["projects"][0])[
+                "frontend/node_modules"
+            ]
+            preview = manager.preview(str(root), entry["path"], whole=True)
+            _write(root / ".gitignore", "outputs/\n")
+            result = manager.delete(preview["token"], confirm=True)
+            kept = Path(entry["path"]).exists()
+
+        self.assertEqual(result["deleted_count"], 0)
+        self.assertTrue(kept)
+
+    def test_marked_parent_does_not_double_count_nested(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = base / "plain"
+            _write(root / "scratch" / "node_modules" / "a.js", "x" * 9000)
+            _write(root / "scratch" / "note.txt", "x" * 5000)
+            _age(root)
+            manager = _manager(base)
+            before = _scan(manager, root)
+            parent = _entry(before["projects"][0], "scratch")
+            manager.mark(str(root), parent["path"])
+            marked = manager.snapshot()
+            rescanned = _scan(manager, root)
+            manager.mark(str(root), parent["path"], unmark=True)
+            restored = manager.snapshot()
+
+        nested_bytes = _nested(before["projects"][0])["scratch/node_modules"]["bytes"]
+        self.assertEqual(before["summary"]["deletable_bytes"], nested_bytes)
+        for snapshot in (marked, rescanned):
+            self.assertEqual(snapshot["summary"]["deletable_bytes"], parent["bytes"])
+            self.assertEqual(snapshot["summary"]["safe_bytes"], 0)
+            self.assertEqual(len(snapshot["candidates"]), 1)
+        self.assertEqual(restored["summary"]["safe_bytes"], nested_bytes)
+        self.assertEqual(restored["summary"]["review_bytes"], 0)
+
+    def test_recent_cache_needs_review_until_it_ages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = base / "plain"
+            _write(root / "node_modules" / "a.js")
+            manager = _manager(base)
+            recent = _entry(_scan(manager, root)["projects"][0], "node_modules")
+            with mock.patch(
+                "a_token_monitor.project_usage.time.time",
+                return_value=time.time() + 3600,
+            ):
+                later = _entry(manager.snapshot()["projects"][0], "node_modules")
+
+        self.assertEqual((recent["advice"], later["advice"]), ("review", "safe"))
+
+    def test_recent_empty_directory_changes_need_review(self) -> None:
+        """深层空目录的新增或删除也属于近期写入，不能计为安全可释放。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = base / "plain"
+            cache = root / "app" / "node_modules"
+            _write(cache / "pkg" / "a.js")
+            empty = cache / "pkg" / "empty"
+            empty.mkdir()
+            _age(root)
+            os.utime(empty, None)
+            manager = _manager(base)
+            snapshot = _scan(manager, root)
+            entry = _nested(snapshot["projects"][0])["app/node_modules"]
+            preview = manager.preview(str(root), str(cache), whole=True)
+            deleted = manager.delete(preview["token"], confirm=True)
+            kept = cache.exists()
+
+        self.assertTrue(entry["recent"])
+        self.assertEqual(entry["advice"], "review")
+        self.assertEqual(snapshot["summary"]["safe_bytes"], 0)
+        self.assertEqual(deleted["deleted_count"], 0)
+        self.assertIn("10 分钟", deleted["skipped"][0]["reason"])
+        self.assertTrue(kept)
+
+    def test_nested_entries_are_capped_by_size(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            root = base / "plain"
+            for index in range(1, 5):
+                _write(root / "app" / f"m{index}" / "node_modules" / "a", "x" * 9000 * index)
+            with mock.patch("a_token_monitor.project_usage._MAX_NESTED_ENTRIES", 2):
+                project = _scan(_manager(base), root)["projects"][0]
+
+        self.assertEqual(
+            list(_nested(project)), ["app/m4/node_modules", "app/m3/node_modules"]
+        )
+        self.assertTrue(project["nested_truncated"])
+        self.assertEqual(project["nested_total"], 4)
+
+
+class ProjectRescanTests(unittest.TestCase):
+    """局部重扫、取消和失败都不能丢掉其他项目的结果。"""
+
+    def _two(self, base: Path) -> tuple[ProjectUsageManager, Path, Path]:
+        first, second = base / "first", base / "second"
+        for root in (first, second):
+            _write(root / "node_modules" / "a.js", "x" * 9000)
+            _age(root)
+        manager = _manager(base)
+        manager.add_project(str(second))
+        _scan(manager, first)
+        return manager, first, second
+
+    def test_partial_rescan_keeps_other_projects_and_extra(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            manager, first, second = self._two(base)
+            manager._snapshot["extra"] = [{"path": "/example", "bytes": 1}]
+            manager.scan_extra = True
+            kept = manager.preview(
+                str(second), str(second / "node_modules"), whole=True
+            )
+            shutil.rmtree(first / "node_modules")
+            with mock.patch.object(manager, "_extra_locations") as extra:
+                manager.start_scan([str(first)])
+                snapshot = _wait(manager)
+            deleted = manager.delete(kept["token"], confirm=True)
+
+        projects = {item["name"]: item for item in snapshot["projects"]}
+        self.assertEqual(sorted(projects), ["first", "second"])
+        self.assertEqual(projects["first"]["entries"], [])
+        self.assertGreater(projects["second"]["bytes"], 0)
+        self.assertEqual(snapshot["summary"]["bytes"], projects["second"]["bytes"])
+        self.assertEqual(snapshot["extra"], [{"path": "/example", "bytes": 1}])
+        extra.assert_not_called()
+        self.assertEqual(deleted["deleted_count"], 1)
+
+    def test_rescan_requested_during_a_scan_is_queued(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            manager, first, second = self._two(base)
+            original = manager._scan_project
+            order: list[str] = []
+
+            def scan(project: Mapping[str, Any], started: float) -> dict[str, Any]:
+                result = original(project, started)
+                order.append(str(project["name"]))
+                if len(order) == 1:
+                    # 第一轮还没结束时，另一个项目删除后请求重扫。
+                    shutil.rmtree(second / "node_modules")
+                    self.assertEqual(
+                        manager.start_scan([str(second)])["state"], "running"
+                    )
+                return result
+
+            with mock.patch.object(manager, "_scan_project", scan):
+                manager.start_scan([str(first)])
+                snapshot = _wait(manager)
+
+        self.assertEqual(order, ["first", "second"])
+        projects = {item["name"]: item for item in snapshot["projects"]}
+        self.assertEqual(projects["second"]["entries"], [])
+        self.assertGreater(projects["first"]["bytes"], 0)
+        self.assertEqual(snapshot["state"]["state"], "done")
+
+    def test_partial_rescan_drops_missing_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            manager, first, second = self._two(base)
+            shutil.rmtree(second)
+            manager.start_scan([str(first)])
+            snapshot = _wait(manager)
+
+        self.assertEqual([item["name"] for item in snapshot["projects"]], ["first"])
+
+    def test_cancel_and_failure_keep_previous_results(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base = Path(temporary_directory)
+            manager, _first, _second = self._two(base)
+            original = manager._scan_project
+
+            def cancel_midway(
+                project: Mapping[str, Any], started: float
+            ) -> dict[str, Any]:
+                manager.cancel()
+                return original(project, started)
+
+            with mock.patch.object(manager, "_scan_project", cancel_midway):
+                manager.start_scan()
+                cancelled = _wait(manager)
+            with mock.patch.object(
+                manager, "_scan_project", side_effect=OSError("boom")
+            ), self.assertLogs("a_token_monitor.project_usage", "WARNING"):
+                manager.start_scan()
+                failed = _wait(manager)
+            manager.start_scan()
+            recovered = _wait(manager)
+
+        self.assertEqual(cancelled["state"]["state"], "cancelled")
+        for snapshot in (cancelled, failed):
+            self.assertEqual(len(snapshot["projects"]), 2)
+            for project in snapshot["projects"]:
+                self.assertGreater(project["bytes"], 0)
+                self.assertTrue(project["outdated"])
+        for project in recovered["projects"]:
+            self.assertNotIn("outdated", project)
+            self.assertNotIn("error", project)
 
 
 class ProjectPreviewTests(unittest.TestCase):
@@ -574,6 +1001,10 @@ class ProjectUsageApiTests(unittest.TestCase):
                 ) as response:
                     preview = json.load(response)
                 assert preview["candidates"]
+                assert payload["scanned"] is True
+                assert payload["candidates"][0]["path"] == target["path"]
+                assert payload["candidates"][0]["advice"] == "review"
+                assert payload["projects"][0]["agents"] == []
                 with self._post(
                     f"{url}/api/project-usage",
                     {

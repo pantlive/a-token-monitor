@@ -298,7 +298,7 @@ __UPDATE_PANEL__
           <div id="housekeeping-projects"></div>
           <div id="project-usage-block" class="package-block">
             <div class="account-subtitle"><span>项目目录占用</span><span class="muted" id="project-usage-summary">尚未扫描</span></div>
-            <div class="usage-note">扫描会话记录和用量索引里的项目目录，按缓存、疑似运行结果、不确定和受保护分类。这里不会自动勾选或删除：每个目录都要先预览直接子项并确认；Git 跟踪的文件、.git、虚拟环境和密钥配置始终不可删。/tmp 和 ~/.cache 只显示大小。</div>
+            <div class="usage-note">扫描会话记录和用量索引里的项目目录，按缓存、疑似运行结果、不确定和受保护分类。深层目录里的缓存也会列出；选择上方 Agent 可只看它的项目。这里不会自动勾选或删除：每个目录都要先预览并确认；Git 跟踪的文件、.git、虚拟环境和密钥配置始终不可删。/tmp 和 ~/.cache 只显示大小。</div>
             <div class="criteria-row" id="project-usage-criteria">
               <label class="field">筛选方式<select id="project-usage-mode"><option value="older_than">超过 X 天</option><option value="keep_latest">保留最近 N 次</option></select></label>
               <label class="field">天数<input id="project-usage-days" type="number" min="1" max="3650" value="30"></label>
@@ -310,8 +310,10 @@ __UPDATE_PANEL__
               </div>
             </div>
             <div class="usage-note" id="project-usage-wsl" hidden></div>
-            <div id="project-usage-content"><div class="empty-state"><span class="empty-title">还没有扫描项目目录</span><span class="empty-hint">点击「扫描项目占用」后，会列出会话记录里的项目及其中的缓存和运行结果。</span></div></div>
+            <div id="project-usage-scan-note"></div>
+            <div id="project-usage-analysis"></div>
             <div id="project-usage-preview"></div>
+            <div id="project-usage-content"><div class="empty-state"><span class="empty-title">还没有扫描项目目录</span><span class="empty-hint">点击「扫描项目占用」后，会列出会话记录里的项目及其中的缓存和运行结果。</span></div></div>
           </div>
           <div id="packages-block" class="package-block">
             <div class="account-subtitle"><span>包与版本残留</span><span class="muted package-summary" id="packages-summary">等待扫描</span></div>
