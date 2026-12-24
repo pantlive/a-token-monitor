@@ -149,7 +149,7 @@ class _ScanStats:
     complete: bool
     direct: tuple[dict[str, Any], ...]
     sensitive: bool
-    # 中文注释：被取消或超时打断；与「有目录读不了」区分，后者重扫也不会变好。
+    # 中文注释：被取消或超时打断；读取失败、条目数超限也会使 complete 为 False。
     interrupted: bool = False
     nested: tuple[dict[str, Any], ...] = ()
 
@@ -648,6 +648,8 @@ class ProjectUsageManager:
                 if self.scan_extra and not partial and not self._stop.is_set()
                 else []
             )
+            if any(not item.get("complete", True) for item in extra):
+                complete = False
             if self._stop.is_set():
                 complete = False
         except Exception as failure:  # noqa: BLE001 - 后台扫描必须正常结束
@@ -661,6 +663,15 @@ class ProjectUsageManager:
             previous = self._snapshot
             if partial or cancelled:
                 extra = previous.get("extra", [])
+            else:
+                # 中文注释：其他位置与项目共用保留规则，读不了时不能用零覆盖旧大小。
+                old_extra = {
+                    str(item.get("path")): item for item in previous.get("extra", [])
+                }
+                extra = [
+                    _merge_scan_result(old_extra.get(str(item.get("path"))), item)
+                    for item in extra
+                ]
             self._snapshot = {
                 "available": True,
                 "projects": _merge_projects(
@@ -1975,6 +1986,26 @@ def _entry_payload(
     }
 
 
+def _merge_scan_result(
+    previous: Mapping[str, Any] | None,
+    scanned: Mapping[str, Any],
+) -> dict[str, Any]:
+    """扫描未完成时保留同一路径的旧快照，成功后用新结果清除过期状态。"""
+
+    if previous is not None and (
+        not scanned.get("complete", True)
+        or scanned.get("interrupted")
+        or scanned.get("failed")
+    ):
+        # 中文注释：读取失败、超限、取消都不能代表实际大小变小；整份保留以免
+        # 混合两次遍历后，大小、硬链接去重和直接／嵌套候选的统计口径不一致。
+        kept = {**previous, "outdated": True}
+        if scanned.get("error"):
+            kept["error"] = scanned["error"]
+        return kept
+    return dict(scanned)
+
+
 def _merge_projects(
     previous: Sequence[Mapping[str, Any]],
     scanned: Sequence[Mapping[str, Any]],
@@ -1983,7 +2014,7 @@ def _merge_projects(
     available: Sequence[Mapping[str, Any]],
     partial: bool,
 ) -> list[dict[str, Any]]:
-    """把本轮结果并进旧快照，没扫到或被打断的项目保留旧结果。
+    """把本轮结果并进旧快照，没扫到或未完成扫描的项目保留旧结果。
 
     全量扫描只保留仍在项目列表里的旧结果；局部重扫保留其他项目，只移除目录
     已不存在或已被归并到父项目的条目。
@@ -2006,13 +2037,7 @@ def _merge_projects(
                 merged[key] = {**old[key], "outdated": True}
     for item in scanned:
         key = str(item.get("path"))
-        kept = old.get(key)
-        if kept is not None and (item.get("interrupted") or item.get("failed")):
-            merged[key] = {**kept, "outdated": True}
-            if item.get("error"):
-                merged[key]["error"] = item["error"]
-        else:
-            merged[key] = dict(item)
+        merged[key] = _merge_scan_result(old.get(key), item)
     for key in list(merged):
         if not Path(key).is_dir():
             del merged[key]

@@ -6641,6 +6641,19 @@ assert.ok(elements['housekeeping-count'].textContent.includes('60 B'));
 assert.ok(elements['project-usage-summary'].textContent.includes('300 B'));
 assert.ok(html('project-usage-content').includes('DeepSeek Harness'));
 assert.ok(!html('project-usage-content').includes('x/hidden'));
+// 中文注释：读取失败后仍显示旧占用和候选，项目与其他位置都明确标出过期。
+const failedScan = {...payload('partial'),
+  projects: [{...shared, outdated: true}, solo],
+  extra: [{label: '用户缓存', path: '/example/cache', bytes: 8192, complete: true, outdated: true}]
+};
+renderProjectUsage(failedScan);
+const failedContent = html('project-usage-content');
+assert.equal((failedContent.match(/上次扫描结果/g) || []).length, 2);
+assert.ok(failedContent.includes('60 B') && failedContent.includes('8.0 KiB'));
+assert.ok(html('project-usage-analysis').includes('web/node_modules'));
+assert.ok(elements['project-usage-summary'].textContent.includes('300 B'));
+renderProjectUsage(projectUsageState);
+assert.ok(!html('project-usage-content').includes('上次扫描结果'));
 // 选中 dsh：只剩共用项目，候选和合计同步变化。
 housekeepingSelectedProduct = 'dsh';
 renderProjectUsage(projectUsageState);

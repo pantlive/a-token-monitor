@@ -2941,7 +2941,7 @@
       </article>`;
     }).join('');
     const extra = Array.isArray(payload.extra) ? payload.extra : [];
-    const extraRows = extra.map((item) => `<tr><td>${escapeHtml(item.label || '')}</td><td><span class="mono truncate">${escapeHtml(item.path || '')}</span></td><td class="num">${escapeHtml(formatDataSize(item.bytes || 0))}</td><td>${escapeHtml(item.complete === false ? '未扫完' : '只显示大小')}</td></tr>`).join('');
+    const extraRows = extra.map((item) => `<tr><td>${escapeHtml(item.label || '')}</td><td><span class="mono truncate">${escapeHtml(item.path || '')}</span></td><td class="num">${escapeHtml(formatDataSize(item.bytes || 0))}</td><td>${escapeHtml(item.outdated ? '上次扫描结果' : (item.complete === false ? '未扫完' : '只显示大小'))}</td></tr>`).join('');
     container.innerHTML = `<div class="card-grid">${cards}</div>
       ${extra.length ? `<details class="hk-details"><summary>其他位置 · 只显示大小</summary><div class="table-wrap"><table class="tight"><thead><tr><th>位置</th><th>路径</th><th class="num">大小</th><th>说明</th></tr></thead><tbody>${extraRows}</tbody></table></div></details>` : ''}`;
     if (analysis) {

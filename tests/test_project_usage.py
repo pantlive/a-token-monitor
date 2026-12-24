@@ -581,6 +581,241 @@ class ProjectRescanTests(unittest.TestCase):
 
         self.assertEqual([item["name"] for item in snapshot["projects"]], ["first"])
 
+    def _assert_read_failures_keep_previous_results(self, partial: bool) -> None:
+        """真实遍历在不同层级读取失败时，不能覆盖已有大小和直接、嵌套候选。"""
+
+        for failure in (
+            "root_scandir",
+            "nested_scandir",
+            "directory_stat",
+            "file_stat",
+            "root_lstat",
+        ):
+            with (
+                self.subTest(failure=failure),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                base = Path(temporary)
+                manager, first, second = self._two(base)
+                _write(
+                    first / "app" / "node_modules" / "cache.bin", "x" * 8192
+                )
+                _age(first)
+                before = _scan(manager, first)
+                old = {item["path"]: item for item in before["projects"]}
+                self.assertIn("app/node_modules", _nested(old[str(first)]))
+                _write(second / "node_modules" / "a.js", "x" * 32768)
+                original_scan = manager._scan_project
+                original_scandir = os.scandir
+                original_lstat = Path.lstat
+                failed_reads: list[Path] = []
+
+                def scandir(path: Path) -> list[Any]:
+                    # 中文注释：只模拟目标读取失败，其余目录仍然执行实际扫描。
+                    if (
+                        failure == "root_scandir"
+                        and path == first
+                        or failure == "nested_scandir"
+                        and path == first / "app" / "node_modules"
+                    ):
+                        failed_reads.append(path)
+                        raise PermissionError("模拟目录读取失败")
+                    with original_scandir(path) as iterator:
+                        children = list(iterator)
+                    for index, child in enumerate(children):
+                        target = (
+                            first / "node_modules"
+                            if failure == "directory_stat"
+                            else first / "node_modules" / "a.js"
+                        )
+                        if (
+                            failure in {"directory_stat", "file_stat"}
+                            and Path(child.path) == target
+                        ):
+                            failed_reads.append(target)
+                            unreadable = mock.Mock(wraps=child)
+                            unreadable.stat.side_effect = PermissionError(
+                                "模拟属性读取失败"
+                            )
+                            children[index] = unreadable
+                    return children
+
+                def lstat(path: Path) -> os.stat_result:
+                    if path == first:
+                        failed_reads.append(path)
+                        raise PermissionError("模拟根目录属性读取失败")
+                    return original_lstat(path)
+
+                def scan(
+                    project: Mapping[str, Any], started: float
+                ) -> dict[str, Any]:
+                    if project["path"] != str(first):
+                        return original_scan(project, started)
+                    if failure == "root_lstat":
+                        with mock.patch.object(Path, "lstat", lstat):
+                            return original_scan(project, started)
+                    with mock.patch(
+                        "a_token_monitor.project_usage.os.scandir", scandir
+                    ):
+                        return original_scan(project, started)
+
+                with mock.patch.object(manager, "_scan_project", scan):
+                    manager.start_scan([str(first)] if partial else None)
+                    failed = _wait(manager)
+                self.assertTrue(failed_reads)
+                self.assertEqual(failed["state"]["state"], "partial")
+                self.assertFalse(failed["state"]["complete"])
+                projects = {item["path"]: item for item in failed["projects"]}
+                self.assertEqual(
+                    projects[str(first)], {**old[str(first)], "outdated": True}
+                )
+                self.assertNotIn("outdated", projects[str(second)])
+                self.assertEqual(
+                    [
+                        item
+                        for item in failed["candidates"]
+                        if item["project"] == str(first)
+                    ],
+                    [
+                        item
+                        for item in before["candidates"]
+                        if item["project"] == str(first)
+                    ],
+                )
+                if partial:
+                    self.assertEqual(projects[str(second)], old[str(second)])
+                else:
+                    self.assertGreater(
+                        projects[str(second)]["bytes"],
+                        old[str(second)]["bytes"],
+                    )
+                self.assertEqual(
+                    failed["summary"]["bytes"],
+                    sum(item["bytes"] for item in projects.values()),
+                )
+                # 中文注释：读取恢复且目录已清空时，旧大小和候选必须正常消失。
+                shutil.rmtree(first / "node_modules")
+                shutil.rmtree(first / "app")
+                manager.start_scan([str(first)] if partial else None)
+                recovered = _wait(manager)
+                project = next(
+                    item
+                    for item in recovered["projects"]
+                    if item["path"] == str(first)
+                )
+                self.assertEqual(project["bytes"], 0)
+                self.assertEqual(project["entries"], [])
+                self.assertNotIn("outdated", project)
+                self.assertTrue(project["complete"])
+                self.assertFalse(
+                    any(
+                        item["project"] == str(first)
+                        for item in recovered["candidates"]
+                    )
+                )
+
+    def test_full_rescan_read_failures_keep_previous_results(self) -> None:
+        self._assert_read_failures_keep_previous_results(partial=False)
+
+    def test_partial_rescan_read_failures_keep_previous_results(self) -> None:
+        self._assert_read_failures_keep_previous_results(partial=True)
+
+    def test_scan_limit_keeps_previous_results(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            manager, first, _second = self._two(Path(temporary))
+            before = next(
+                item
+                for item in manager.snapshot()["projects"]
+                if item["path"] == str(first)
+            )
+            with mock.patch(
+                "a_token_monitor.project_usage._MAX_SCAN_ENTRIES", 0
+            ):
+                manager.start_scan([str(first)])
+                failed = _wait(manager)
+            project = next(
+                item
+                for item in failed["projects"]
+                if item["path"] == str(first)
+            )
+            self.assertEqual(project, {**before, "outdated": True})
+            self.assertEqual(failed["state"]["state"], "partial")
+
+    def test_first_scan_read_failure_has_no_old_result_to_restore(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first = base / "first"
+            _write(first / "node_modules" / "a.js", "x" * 8192)
+            manager = _manager(base)
+            manager.add_project(str(first))
+            original_scandir = os.scandir
+
+            def scandir(path: Path) -> Any:
+                if path == first:
+                    raise PermissionError("模拟首次读取失败")
+                return original_scandir(path)
+
+            with mock.patch(
+                "a_token_monitor.project_usage.os.scandir", scandir
+            ):
+                manager.start_scan()
+                failed = _wait(manager)
+            project = failed["projects"][0]
+            self.assertFalse(project["complete"])
+            self.assertNotIn("outdated", project)
+            self.assertEqual(project["bytes"], 0)
+            self.assertEqual(failed["candidates"], [])
+            self.assertEqual(failed["state"]["state"], "partial")
+
+    def test_extra_read_failure_keeps_previous_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            manager, first, _second = self._two(base)
+            manager.scan_extra = True
+            cache = manager.home / ".cache"
+            temporary_path = base / "tmp"
+            _write(cache / "a.bin", "x" * 8192)
+            _write(temporary_path / "b.bin", "x" * 8192)
+            with mock.patch(
+                "a_token_monitor.project_usage.tempfile.gettempdir",
+                return_value=str(temporary_path),
+            ):
+                before = _scan(manager, first)
+                old = {item["path"]: item for item in before["extra"]}
+                _write(temporary_path / "b.bin", "x" * 32768)
+                original_scandir = os.scandir
+
+                def scandir(path: Path) -> Any:
+                    if path == cache:
+                        raise PermissionError("模拟缓存目录读取失败")
+                    return original_scandir(path)
+
+                with mock.patch(
+                    "a_token_monitor.project_usage.os.scandir", scandir
+                ):
+                    manager.start_scan()
+                    failed = _wait(manager)
+                extra = {item["path"]: item for item in failed["extra"]}
+                self.assertEqual(
+                    extra[str(cache)], {**old[str(cache)], "outdated": True}
+                )
+                self.assertGreater(
+                    extra[str(temporary_path)]["bytes"],
+                    old[str(temporary_path)]["bytes"],
+                )
+                self.assertEqual(failed["state"]["state"], "partial")
+                manager.start_scan()
+                recovered = _wait(manager)
+                self.assertTrue(
+                    all(item["complete"] for item in recovered["extra"])
+                )
+                self.assertTrue(
+                    all("outdated" not in item for item in recovered["extra"])
+                )
+                self.assertEqual(recovered["state"]["state"], "done")
+
     def test_cancel_and_failure_keep_previous_results(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             base = Path(temporary_directory)
