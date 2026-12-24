@@ -69,15 +69,30 @@ Intermediate output from runs often lives outside agent data directories. The
 usage index, merges subdirectories into their Git root, and excludes home directories, drive
 roots, agent data directories, and the state directory. A scan runs in the background after you
 start it and can be cancelled; it measures actual disk usage, de-duplicates hard links, does not
-follow symbolic links or cross filesystems, and marks incomplete scans.
+follow symbolic links or cross filesystems, and marks incomplete scans. Each project shows the
+agents that worked in it, and the agent selector on the page filters projects and totals; a
+project shared by several agents appears under each of them but is counted once in the overall
+total.
 
 Directories are classified as regenerable cache, suspected run output, uncertain, or protected.
 Git-tracked files, `.git`, virtual environments, and secret configuration are never deletable,
-even after marking; `build`, `dist`, and `target` in a non-Git project are uncertain. Before
+even after marking; `build`, `dist`, and `target` in a non-Git project are uncertain. Deeper
+directories such as `frontend/node_modules` are listed as well: in a Git project they must be
+ignored and contain no tracked files, and only caches are listed in a non-Git project. At most
+the 200 largest per project are kept, and virtual environments and nested repositories are not
+searched.
+
+The "What can be deleted" section above the project cards ranks the largest deletable items
+across projects and splits them into "Safe to clean" (caches) and "Needs review" (run output, and
+caches written in the last 10 minutes or not fully scanned). Only the safe part counts toward the
+reclaimable total at the top of the page. A `node_modules` that contains files such as `.pem` or
+`.env` stays protected, and its card shows the reason. Before
 deletion you preview the direct children (older than X days or keep the latest N runs, nothing
 selected by default) and confirm; the executor rechecks ownership, symlinks, classification, and
 the directory fingerprint, and skips content written in the last 10 minutes or still open by a
 process on Linux. `/tmp` and `~/.cache` only show their size and are never deleted here.
+After deletion, only that project is rescanned; other projects and the deletion result stay
+visible. Cancelled or failed scans retain previous results and label them as outdated.
 
 On WSL, deleting under `/mnt/c` frees the Windows drive directly. Projects on the Linux
 filesystem still need `wsl --shutdown` in Windows PowerShell and virtual-disk compaction with

@@ -20,10 +20,11 @@ import tempfile
 import threading
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .providers import PROVIDER_SPECS
 from .traffic import format_bytes
 
 
@@ -42,6 +43,9 @@ _RECENT_WRITE_SECONDS = 600.0
 _MAX_PREVIEW_ITEMS = 2000
 _MAX_MARK_ENTRIES = 5000
 _MAX_FINGERPRINT_ENTRIES = 50_000
+# 中文注释：嵌套候选每个项目最多保留的条数，以及跨项目「可删除分析」的条数。
+_MAX_NESTED_ENTRIES = 200
+_MAX_CANDIDATES = 50
 
 _STATE_VERSION = 1
 _STATE_FILE = "project-usage.json"
@@ -125,12 +129,22 @@ _SECRET_FILE_NAMES = frozenset(
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
 _VENV_NAMES = frozenset({"venv", ".venv", "env", ".env", "virtualenv"})
 
+_MARKED_REASON = "已标记为中间结果"
+
 _KIND_LABELS = {
     "cache": "可重新生成的缓存",
     "suspected": "疑似运行结果",
     "uncertain": "不确定",
     "protected": "受保护",
 }
+
+
+@dataclass(frozen=True)
+class _ProjectRoot:
+    """规范化的项目根；属性读取失败时保留路径并标记不可读。"""
+
+    path: Path
+    readable: bool
 
 
 @dataclass(frozen=True)
@@ -143,6 +157,9 @@ class _ScanStats:
     complete: bool
     direct: tuple[dict[str, Any], ...]
     sensitive: bool
+    # 中文注释：被取消或超时打断；读取失败、条目数超限也会使 complete 为 False。
+    interrupted: bool = False
+    nested: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -208,6 +225,8 @@ class ProjectUsageManager:
             "projects_done": 0,
             "current": None,
         }
+        # 中文注释：扫描期间又请求重扫的项目，当前这轮结束后接着扫。
+        self._pending: set[str] = set()
         self._tokens: dict[str, dict[str, Any]] = {}
         # 中文注释：Git 根解析要开子进程；项目发现会被页面轮询，按路径缓存
         # 5 分钟，扫描/手动添加时仍按最新目录复核。
@@ -273,62 +292,91 @@ class ProjectUsageManager:
     def projects(self) -> list[dict[str, Any]]:
         """返回去重、归并到 Git 根的项目列表。"""
 
-        raw: list[tuple[str, str]] = []
+        raw: list[tuple[str, str, str]] = []
         if self.housekeeping is not None:
             try:
                 for item in self.housekeeping.sessions():
                     project = str(getattr(item, "project", "") or "").strip()
                     if project and project != "未知项目":
-                        raw.append((project, "session"))
+                        product = _product_id(getattr(item, "product", None))
+                        raw.append((project, "session", product))
             except (OSError, ValueError):
                 pass
-        for project in self._usage_projects():
-            raw.append((project, "usage"))
+        for project, product in self._usage_projects():
+            raw.append((project, "usage", product))
         for project in self._manual:
-            raw.append((project, "manual"))
+            raw.append((project, "manual", ""))
         excluded = self._excluded_dirs()
         entries: dict[str, dict[str, Any]] = {}
-        for value, source in raw:
+        for value, source, product in dict.fromkeys(raw):
             resolved = self._normalize_project(value, excluded)
             if resolved is None:
                 continue
-            key = str(resolved)
+            key = str(resolved.path)
             current = entries.get(key)
             if current is None:
-                entries[key] = {
+                current = entries[key] = {
                     "path": key,
-                    "name": resolved.name or key,
+                    "name": resolved.path.name or key,
                     "source": source,
-                    "sources": [source],
+                    "sources": [],
+                    "agents": [],
                 }
-            elif source not in current["sources"]:
-                current["sources"].append(source)
+            if not resolved.readable:
+                current["complete"] = False
+            _merge_values(current["sources"], [source])
+            _merge_values(current["agents"], [product] if product else [])
         # 中文注释：子目录归并到 Git 根后，再按路径长度去掉已经被父项目
         # 覆盖的嵌套项目，避免同一个仓库重复统计。
         ordered = sorted(entries.values(), key=lambda item: str(item["path"]))
         kept: list[dict[str, Any]] = []
         for entry in ordered:
             path = Path(str(entry["path"]))
-            if any(_is_under(path, Path(str(parent["path"]))) for parent in kept):
+            parent = next(
+                (item for item in kept if _is_under(path, Path(str(item["path"])))),
+                None,
+            )
+            if parent is not None:
+                # 中文注释：子项目的占用算在父项目里，归属也要一起并入。
+                _merge_values(parent["sources"], entry["sources"])
+                _merge_values(parent["agents"], entry["agents"])
+                if entry.get("complete") is False:
+                    parent["complete"] = False
                 continue
             kept.append(entry)
+        for entry in kept:
+            entry["agents"].sort()
         return kept
 
-    def _usage_projects(self) -> list[str]:
-        """从用量索引读取项目路径；索引不可用时返回空列表。"""
+    def _usage_projects(self) -> list[tuple[str, str]]:
+        """从用量索引读取（项目路径, 产品标识）；索引不可用时返回空列表。
+
+        产品来自按文件落盘的账号表；旧索引没有这张表时只返回项目，产品留空。
+        """
 
         if self.usage_index is None or not self.usage_index.is_file():
             return []
         try:
             uri = self.usage_index.resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as connection:
-                rows = connection.execute(
-                    "SELECT DISTINCT project FROM usage_delta "
-                    "WHERE project IS NOT NULL AND project <> '' LIMIT 2000"
-                ).fetchall()
+                try:
+                    rows = connection.execute(
+                        "SELECT DISTINCT d.project, a.product FROM ("
+                        "SELECT DISTINCT project, path FROM usage_delta "
+                        "WHERE project IS NOT NULL AND project <> '') AS d "
+                        "LEFT JOIN usage_file_account AS a ON a.path = d.path "
+                        "LIMIT 5000"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = connection.execute(
+                        "SELECT DISTINCT project, NULL FROM usage_delta "
+                        "WHERE project IS NOT NULL AND project <> '' LIMIT 2000"
+                    ).fetchall()
         except (OSError, sqlite3.DatabaseError):
             return []
-        return [str(row[0]) for row in rows if isinstance(row[0], str)]
+        return [
+            (row[0], _product_id(row[1])) for row in rows if isinstance(row[0], str)
+        ]
 
     def _excluded_dirs(self) -> tuple[Path, ...]:
         """Agent 数据目录、状态目录和归档目录都不允许当项目扫描/删除。"""
@@ -347,8 +395,8 @@ class ProjectUsageManager:
         self,
         value: str,
         excluded: Sequence[Path],
-    ) -> Path | None:
-        """把来源路径规范成可扫描的项目根；不安全或不存在的路径返回 None。"""
+    ) -> _ProjectRoot | None:
+        """规范项目根；确认不存在或不安全时排除，读取失败时保留未完成状态。"""
 
         text = str(value).strip()
         if not text:
@@ -356,12 +404,11 @@ class ProjectUsageManager:
         path = Path(text).expanduser()
         if not path.is_absolute():
             return None
-        try:
-            if path.is_symlink() or not path.is_dir():
-                return None
-            absolute = Path(os.path.abspath(path))
-        except OSError:
+        absolute = _absolute_path(path)
+        directory = _directory_status(path)
+        if directory is False:
             return None
+        readable = directory is True
         home = self.home
         try:
             if absolute == home or absolute in home.parents:
@@ -372,7 +419,7 @@ class ProjectUsageManager:
             return None
         for blocked in excluded:
             try:
-                blocked_path = Path(os.path.abspath(Path(blocked).expanduser()))
+                blocked_path = _absolute_path(Path(blocked).expanduser())
                 if absolute == blocked_path or _is_under(absolute, blocked_path):
                     return None
                 if _is_under(blocked_path, absolute):
@@ -380,7 +427,24 @@ class ProjectUsageManager:
                     return None
             except OSError:
                 continue
-        git_root = self._cached_git_root(absolute)
+        git_root = None
+        if readable:
+            try:
+                git_root = self._cached_git_root(absolute)
+            except OSError:
+                readable = False
+        if not readable:
+            # 中文注释：来源可能是仓库子目录；无法重新解析时沿用已知根，避免
+            # 把旧仓库结果丢掉或把子目录当成一个新项目重复计数。
+            with self._lock:
+                git_root = next(
+                    (
+                        Path(str(item["path"]))
+                        for item in self._snapshot.get("projects", [])
+                        if _is_under(absolute, Path(str(item["path"])))
+                    ),
+                    None,
+                )
         if git_root is not None:
             try:
                 if git_root == home or git_root in home.parents:
@@ -388,7 +452,7 @@ class ProjectUsageManager:
                 if git_root == Path(git_root.anchor):
                     return None
                 for blocked in excluded:
-                    blocked_path = Path(os.path.abspath(Path(blocked).expanduser()))
+                    blocked_path = _absolute_path(Path(blocked).expanduser())
                     if git_root == blocked_path or _is_under(
                         git_root, blocked_path
                     ):
@@ -397,7 +461,7 @@ class ProjectUsageManager:
                         return None
             except OSError:
                 return None
-        return git_root or absolute
+        return _ProjectRoot(git_root or absolute, readable)
 
     def _cached_git_root(self, path: Path) -> Path | None:
         """带 TTL 的 Git 根解析，避免页面轮询反复启动 Git。"""
@@ -414,7 +478,7 @@ class ProjectUsageManager:
         return root
 
     def _git_root(self, path: Path) -> Path | None:
-        """返回项目的 Git 根；不是仓库或查询失败时返回 None。"""
+        """返回 Git 根；查询失败返回 None，根目录属性读取失败向上传递。"""
 
         result = _run_git(["rev-parse", "--show-toplevel"], path)
         if result is None or result.returncode != 0:
@@ -423,12 +487,13 @@ class ProjectUsageManager:
         if not text:
             return None
         root = Path(text).expanduser()
-        try:
-            if root.is_symlink() or not root.is_dir():
-                return None
-            return Path(os.path.abspath(root))
-        except OSError:
+        directory = _directory_status(root)
+        if directory is False:
             return None
+        if directory is None:
+            # 中文注释：Git 已解析到根目录，属性读取失败不能退回来源子目录。
+            raise OSError("Git 项目根目录属性读取失败")
+        return _absolute_path(root)
 
     # ---------------------------------------------------------------- 扫描
 
@@ -443,6 +508,8 @@ class ProjectUsageManager:
 
         with self._lock:
             if self._snapshot:
+                # 中文注释：「10 分钟内有写入」会随时间失效，读取时重新判断。
+                self._refresh_analysis_locked()
                 return self._copy_snapshot()
             projects = self.projects()
             return {
@@ -456,6 +523,7 @@ class ProjectUsageManager:
                         "last_modified": None,
                         "read_only": False,
                         "entries": [],
+                        **_empty_advice(),
                     }
                     for entry in projects
                 ],
@@ -463,9 +531,10 @@ class ProjectUsageManager:
                     "bytes": 0,
                     "files": 0,
                     "projects": len(projects),
-                    "deletable_bytes": 0,
-                    "deletable_entries": 0,
+                    **_empty_advice(),
                 },
+                "candidates": [],
+                "scanned": False,
                 "extra": [],
                 "wsl": _wsl_info(),
                 "stale": True,
@@ -478,10 +547,13 @@ class ProjectUsageManager:
             {**project, "entries": [dict(item) for item in project.get("entries", [])]}
             for project in self._snapshot.get("projects", [])
         ]
+        payload["candidates"] = [
+            dict(item) for item in self._snapshot.get("candidates", [])
+        ]
         return payload
 
     def start_scan(self, paths: Sequence[str] | None = None) -> dict[str, Any]:
-        """启动一次后台扫描；已有扫描在跑时直接返回当前状态。"""
+        """启动一次后台扫描；已有扫描在跑时把指定项目排到后面，不另起线程。"""
 
         with self._scan_lock:
             if (
@@ -489,26 +561,26 @@ class ProjectUsageManager:
                 and self._thread.is_alive()
                 and self._state.get("state") == "running"
             ):
-                return self.state()
+                with self._lock:
+                    if paths and self._state.get("state") == "running":
+                        self._pending.update(
+                            str(Path(str(item)).expanduser()) for item in paths
+                        )
+                        return self.state()
+                if not paths:
+                    return self.state()
+                # 中文注释：刚好在两次检查之间结束，等线程退出后重新开始。
+                self._thread.join()
             self._stop.clear()
             self._root_cache.clear()
             projects = self._select_projects(paths)
             with self._lock:
-                self._state = {
-                    "state": "running",
-                    "complete": False,
-                    "cancelable": True,
-                    "started_at": time.time(),
-                    "finished_at": None,
-                    "error": None,
-                    "projects_total": len(projects),
-                    "projects_done": 0,
-                    "current": None,
-                }
+                self._pending.clear()
+                self._state = _running_state(len(projects), bool(paths))
                 initial = dict(self._state)
             self._thread = threading.Thread(
                 target=self._run_scan,
-                args=(projects,),
+                args=(projects, bool(paths)),
                 name="a-token-monitor-project-usage",
                 daemon=True,
             )
@@ -544,7 +616,27 @@ class ProjectUsageManager:
             raise ProjectUsageError("指定的项目不在已发现的项目里")
         return selected
 
-    def _run_scan(self, projects: Sequence[Mapping[str, Any]]) -> None:
+    def _run_scan(
+        self,
+        projects: Sequence[Mapping[str, Any]],
+        partial: bool = False,
+    ) -> None:
+        """后台扫描，直到没有排队的项目。"""
+
+        waiting = self._scan_round(projects, partial)
+        while waiting:
+            waiting = self._scan_round(waiting, True)
+
+    def _scan_round(
+        self,
+        projects: Sequence[Mapping[str, Any]],
+        partial: bool,
+    ) -> list[dict[str, Any]]:
+        """扫描一轮并返回排队等待重扫的项目。
+
+        ``partial`` 表示只重扫指定项目，其余结果原样保留。
+        """
+
         started = time.monotonic()
         scanned: list[dict[str, Any]] = []
         complete = True
@@ -572,13 +664,21 @@ class ProjectUsageManager:
                             "files": 0,
                             "last_modified": None,
                             "read_only": True,
+                            "complete": False,
+                            "failed": True,
                             "error": str(failure),
                             "entries": [],
                         }
                     )
                 with self._lock:
                     self._state["projects_done"] = index + 1
-            extra = self._extra_locations() if self.scan_extra else []
+            extra = (
+                self._extra_locations()
+                if self.scan_extra and not partial and not self._stop.is_set()
+                else []
+            )
+            if any(not item.get("complete", True) for item in extra):
+                complete = False
             if self._stop.is_set():
                 complete = False
         except Exception as failure:  # noqa: BLE001 - 后台扫描必须正常结束
@@ -586,18 +686,42 @@ class ProjectUsageManager:
             complete = False
             error = f"{type(failure).__name__}: {failure}"
             extra = []
-        summary = _summarize(scanned)
-        snapshot = {
-            "available": True,
-            "projects": scanned,
-            "summary": summary,
-            "extra": extra,
-            "wsl": _wsl_info(),
-            "stale": False,
-        }
+        available = self._available_projects()
         with self._lock:
-            self._snapshot = snapshot
             cancelled = self._stop.is_set()
+            previous = self._snapshot
+            if partial or cancelled:
+                extra = previous.get("extra", [])
+            else:
+                # 中文注释：其他位置与项目共用保留规则，读不了时不能用零覆盖旧大小。
+                old_extra = {
+                    str(item.get("path")): item for item in previous.get("extra", [])
+                }
+                extra = [
+                    _merge_scan_result(old_extra.get(str(item.get("path"))), item)
+                    for item in extra
+                ]
+            merged_projects = _merge_projects(
+                previous.get("projects", []),
+                scanned,
+                selected=projects,
+                available=available,
+                partial=partial,
+            )
+            if any(
+                item.get("outdated") or item.get("complete") is False
+                for item in merged_projects
+            ):
+                complete = False
+            self._snapshot = {
+                "available": True,
+                "projects": merged_projects,
+                "extra": extra,
+                "wsl": _wsl_info(),
+                "scanned": True,
+                "stale": False,
+            }
+            self._refresh_analysis_locked()
             self._state = {
                 "state": "cancelled" if cancelled else ("done" if complete else "partial"),
                 "complete": bool(complete and not cancelled),
@@ -608,16 +732,60 @@ class ProjectUsageManager:
                 "projects_total": len(projects),
                 "projects_done": len(scanned),
                 "current": None,
+                "partial_scan": partial,
             }
-            self._tokens.clear()
+            # 中文注释：局部重扫只作废被重扫项目的预览，其他项目的结果没有变。
+            rescanned = {str(item.get("path")) for item in projects}
+            for token, record in list(self._tokens.items()):
+                if not partial or record.get("project") in rescanned:
+                    self._tokens.pop(token, None)
+            waiting = [
+                item
+                for item in available
+                if not cancelled and str(item.get("path")) in self._pending
+            ]
+            self._pending.clear()
+            if waiting:
+                self._state = _running_state(len(waiting), True)
+            return waiting
+
+    def _available_projects(self) -> list[dict[str, Any]]:
+        """扫描收尾时的项目列表；读取失败不影响已扫描的结果。"""
+
+        try:
+            return self.projects()
+        except (OSError, ValueError):
+            self.logger.warning("项目列表读取失败", exc_info=True)
+            return []
 
     def _scan_project(
         self,
         project: Mapping[str, Any],
         started: float,
     ) -> dict[str, Any]:
+        if project.get("complete") is False:
+            # 中文注释：发现阶段已读失败，本轮必须保留旧快照；即使后续属性
+            # 偶然读成功，也不能把这一轮误报为完整扫描。
+            return {
+                **dict(project),
+                "bytes": 0,
+                "files": 0,
+                "last_modified": None,
+                "read_only": True,
+                "complete": False,
+                "entries": [],
+            }
         root = Path(str(project["path"]))
-        stats = _scan_tree(root, deadline=started + _MAX_SCAN_SECONDS, stop=self._stop)
+        nested_names = _CACHE_NAMES
+        git_marker = root / ".git"
+        if git_marker.exists() or git_marker.is_symlink():
+            nested_names = _CACHE_NAMES | _RESULT_NAMES
+        stats = _scan_tree(
+            root,
+            deadline=started + _MAX_SCAN_SECONDS,
+            stop=self._stop,
+            nested_names=nested_names,
+        )
         git = _git_info(
             root,
             [Path(str(child["path"])) for child in stats.direct],
@@ -648,31 +816,26 @@ class ProjectUsageManager:
             )
             marked = str(path) in marks
             if kind == "uncertain" and marked and not read_only:
-                kind, reason = "suspected", "已标记为中间结果"
+                kind, reason = "suspected", _MARKED_REASON
             if read_only:
                 kind = "protected"
                 reason = "Git 查询失败，整个仓库只读"
             deletable = kind in {"cache", "suspected"} and not read_only
             entries.append(
-                {
-                    "path": str(path),
-                    "name": path.name,
-                    "kind": kind,
-                    "kind_label": _KIND_LABELS[kind],
-                    "deletable": deletable,
-                    "reason": reason,
-                    "tracked": tracked,
-                    "ignored": ignored,
-                    "bytes": int(child["bytes"]),
-                    "size": int(child["bytes"]),
-                    "files": int(child["files"]),
-                    "last_modified": float(child["last_modified"] or 0.0) or None,
-                    "modified_at": float(child["last_modified"] or 0.0) or None,
-                    "is_dir": bool(child["is_dir"]),
-                    "marked": marked,
-                    "location": _location(path),
-                }
+                _entry_payload(
+                    child,
+                    relative=relative,
+                    kind=kind,
+                    reason=reason,
+                    deletable=deletable,
+                    tracked=tracked,
+                    ignored=ignored,
+                    marked=marked,
+                    nested=False,
+                )
             )
+        nested, nested_total = self._nested_entries(root, stats.nested, entries, git)
+        entries.extend(nested)
         entries.sort(key=lambda item: (-int(item["bytes"]), str(item["name"])))
         return {
             **dict(project),
@@ -682,12 +845,80 @@ class ProjectUsageManager:
             "modified_at": stats.last_modified or None,
             "read_only": read_only,
             "complete": stats.complete,
+            "interrupted": stats.interrupted,
+            "nested_total": nested_total,
+            "nested_truncated": nested_total > len(nested),
             "git": {
                 "ok": git.ok,
                 "root": str(git.root) if git.root is not None else None,
             },
             "entries": entries,
         }
+
+    def _nested_entries(
+        self,
+        root: Path,
+        found: Sequence[Mapping[str, Any]],
+        direct: Sequence[Mapping[str, Any]],
+        git: _GitInfo,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """把遍历时收集的嵌套候选分类成条目，返回（保留的条目, 总数）。
+
+        父条目本身可删时不再列内部候选；靠标记才可删的父条目例外，取消标记后
+        内部候选还要能恢复，由 ``covered`` 标出避免重复计数。
+        """
+
+        if not git.ok or not found:
+            return [], 0
+        covered = {
+            str(entry["name"])
+            for entry in direct
+            if entry["deletable"] and entry["reason"] != _MARKED_REASON
+        }
+        candidates = [
+            item
+            for item in found
+            if Path(str(item["path"])).relative_to(root).parts[0] not in covered
+        ]
+        if git.root is not None:
+            ignored = _ignored_paths(
+                root, [Path(str(item["path"])) for item in candidates]
+            )
+            if ignored is None:
+                # 中文注释：忽略状态查不到时放弃嵌套候选，不影响直接子项。
+                return [], 0
+            git = replace(git, ignored=git.ignored | ignored)
+        entries: list[dict[str, Any]] = []
+        deletable_paths: set[str] = set()
+        # 中文注释：父目录先于子目录处理，可删的外层候选会盖住内层候选。
+        for item in sorted(candidates, key=lambda value: len(str(value["path"]))):
+            path = Path(str(item["path"]))
+            relative = path.relative_to(root).as_posix()
+            if _has_ancestor(relative, deletable_paths):
+                continue
+            if _nested_blocked(root, path, git) is not None:
+                continue
+            kind, reason = _classify_nested(
+                root, path, sensitive=bool(item["sensitive"]), git=git
+            )
+            deletable = kind in {"cache", "suspected"}
+            if deletable:
+                deletable_paths.add(relative)
+            entries.append(
+                _entry_payload(
+                    item,
+                    relative=relative,
+                    kind=kind,
+                    reason=reason,
+                    deletable=deletable,
+                    tracked=False,
+                    ignored=relative in git.ignored,
+                    marked=False,
+                    nested=True,
+                )
+            )
+        entries.sort(key=lambda item: (-int(item["bytes"]), str(item["path"])))
+        return entries[:_MAX_NESTED_ENTRIES], len(entries)
 
     def _extra_locations(self) -> list[dict[str, Any]]:
         """``/tmp`` 和 ``~/.cache`` 只展示大小，不提供删除。"""
@@ -700,7 +931,10 @@ class ProjectUsageManager:
         seen: set[str] = set()
         for label, path in candidates:
             key = str(path)
-            if key in seen or not path.is_dir():
+            if key in seen:
+                continue
+            directory = _directory_status(path, follow_symlinks=True)
+            if directory is False:
                 continue
             seen.add(key)
             stats = _scan_tree(
@@ -716,7 +950,7 @@ class ProjectUsageManager:
                     "files": stats.files,
                     "deletable": False,
                     "reason": "只显示大小，不在此处删除",
-                    "complete": stats.complete,
+                    "complete": stats.complete and directory is True,
                 }
             )
         return records
@@ -732,13 +966,13 @@ class ProjectUsageManager:
         path = Path(text).expanduser()
         if not path.is_absolute():
             raise ProjectUsageError("项目路径必须是绝对路径")
-        self._root_cache.pop(str(Path(os.path.abspath(path))), None)
+        self._root_cache.pop(str(_absolute_path(path)), None)
         resolved = self._normalize_project(str(path), self._excluded_dirs())
-        if resolved is None:
+        if resolved is None or not resolved.readable:
             raise ProjectUsageError("该项目不存在、是符号链接，或位于禁止扫描的目录")
         with self._lock:
-            if str(resolved) not in self._manual:
-                self._manual.append(str(resolved))
+            if str(resolved.path) not in self._manual:
+                self._manual.append(str(resolved.path))
                 self._manual = self._manual[-_MAX_MARK_ENTRIES:]
                 self._write_state()
         return self.projects()
@@ -765,17 +999,19 @@ class ProjectUsageManager:
                 if (
                     entry is not None
                     and entry.get("kind") == "suspected"
-                    and entry.get("reason") == "已标记为中间结果"
+                    and entry.get("reason") == _MARKED_REASON
                 ):
                     entry["kind"] = "uncertain"
                     entry["kind_label"] = _KIND_LABELS["uncertain"]
                     entry["deletable"] = False
                     entry["reason"] = "未确认用途"
-                self._refresh_summary_locked()
+                self._refresh_analysis_locked()
             return {"ok": True, "path": str(target), "marked": False, "entry": entry}
         entry = self._entry_for(target)
         if entry is None:
             raise ProjectUsageError("请先扫描项目，再标记目录")
+        if entry.get("nested"):
+            raise ProjectUsageError("嵌套目录不需要标记")
         if entry["kind"] == "protected":
             raise ProjectUsageError("受保护的内容不能标记为可删除")
         with self._lock:
@@ -789,8 +1025,8 @@ class ProjectUsageManager:
                 entry["kind"] = "suspected"
                 entry["kind_label"] = _KIND_LABELS["suspected"]
                 entry["deletable"] = True
-                entry["reason"] = "已标记为中间结果"
-            self._refresh_summary_locked()
+                entry["reason"] = _MARKED_REASON
+            self._refresh_analysis_locked()
         return {"ok": True, "path": str(target), "marked": True, "entry": entry}
 
     # ---------------------------------------------------------------- 预览
@@ -860,6 +1096,7 @@ class ProjectUsageManager:
                 "project": str(root),
                 "path": str(target),
                 "parent_kind": str(entry.get("kind") or ""),
+                "nested": bool(entry.get("nested")),
                 "whole": bool(whole),
                 "items": {str(item.path): item for item in candidates},
                 "created_at": time.time(),
@@ -903,6 +1140,7 @@ class ProjectUsageManager:
         parent = Path(str(record["path"]))
         parent_kind = str(record.get("parent_kind") or "")
         whole = bool(record.get("whole"))
+        nested = bool(record.get("nested"))
         allowed: Mapping[str, _PreviewItem] = record["items"]
         git = _git_info(root, [parent])
         known_projects = {str(item.get("path")) for item in self.projects()}
@@ -915,14 +1153,21 @@ class ProjectUsageManager:
                     deadline=time.monotonic() + 30.0,
                     stop=threading.Event(),
                 )
-                parent_kind_now, _ = _classify(
-                    root,
-                    parent,
-                    is_dir=True,
-                    sensitive=parent_stats.sensitive
-                    or _is_sensitive_name(parent.name),
-                    git=git,
+                parent_sensitive = parent_stats.sensitive or _is_sensitive_name(
+                    parent.name
                 )
+                if nested:
+                    parent_kind_now, _ = _classify_nested(
+                        root, parent, sensitive=parent_sensitive, git=git
+                    )
+                else:
+                    parent_kind_now, _ = _classify(
+                        root,
+                        parent,
+                        is_dir=True,
+                        sensitive=parent_sensitive,
+                        git=git,
+                    )
                 if (
                     parent_kind_now == "uncertain"
                     and parent_kind == "suspected"
@@ -1081,23 +1326,44 @@ class ProjectUsageManager:
     def _direct_child(self, root: Path, path: str) -> Path:
         target = Path(str(path)).expanduser()
         try:
-            target = Path(os.path.abspath(target))
+            target = _absolute_path(target)
         except OSError as error:
             raise ProjectUsageError("路径不可用") from error
-        if target == root or target.parent != root:
-            raise ProjectUsageError("只能处理项目根目录下的直接子项")
+        if target == root or (
+            target.parent != root and not self._is_nested_entry(root, target)
+        ):
+            raise ProjectUsageError(
+                "只能处理项目根目录下的直接子项或扫描列出的嵌套目录"
+            )
+        if _has_symlink_component(root, target):
+            raise ProjectUsageError("路径包含符号链接")
         return target
+
+    def _is_nested_entry(self, root: Path, target: Path) -> bool:
+        """目标是否是当前快照里该项目的嵌套条目；请求里的路径不可信。"""
+
+        with self._lock:
+            return any(
+                entry.get("nested") and str(entry.get("path")) == str(target)
+                for project in self._snapshot.get("projects", [])
+                if str(project.get("path")) == str(root)
+                for entry in project.get("entries", [])
+            )
 
     def _entry_for(self, path: Path) -> dict[str, Any] | None:
         with self._lock:
             return self._entry_locked(path)
 
-    def _refresh_summary_locked(self) -> None:
-        """重新计算标记变化后的汇总，不触发新的扫描。"""
+    def _refresh_analysis_locked(self) -> None:
+        """重新计算建议、汇总和跨项目候选，不触发新的扫描。"""
 
         projects = self._snapshot.get("projects")
         if isinstance(projects, list):
+            now = time.time()
+            for project in projects:
+                _advise_project(project, now)
             self._snapshot["summary"] = _summarize(projects)
+            self._snapshot["candidates"] = _candidates(projects)
 
     def _entry_locked(self, path: Path) -> dict[str, Any] | None:
         for project in self._snapshot.get("projects", []):
@@ -1110,8 +1376,19 @@ class ProjectUsageManager:
 # ------------------------------------------------------------------ 扫描实现
 
 
-def _scan_tree(root: Path, *, deadline: float, stop: threading.Event) -> _ScanStats:
-    """不跟随符号链接、不跨文件系统地统计实际占盘，并对硬链接去重。"""
+def _scan_tree(
+    root: Path,
+    *,
+    deadline: float,
+    stop: threading.Event,
+    nested_names: frozenset[str] = frozenset(),
+) -> _ScanStats:
+    """不跟随符号链接、不跨文件系统地统计实际占盘，并对硬链接去重。
+
+    ``nested_names`` 非空时顺带收集深度不小于 2 的同名目录，避免二次遍历。
+    缓存目录内部不再收集；结果目录可能只是同名源码目录，内部继续收集，由
+    调用方分类后再决定保留哪一层。
+    """
 
     try:
         root_info = root.lstat()
@@ -1128,21 +1405,48 @@ def _scan_tree(root: Path, *, deadline: float, stop: threading.Event) -> _ScanSt
     entries_seen = 0
     complete = True
     sensitive = False
-    stack: list[tuple[Path, str | None]] = [(root, None)]
+    interrupted = False
+    nested: list[dict[str, Any]] = []
+    # 中文注释：每项为（目录, 所属直接子项, 所在的嵌套候选链, 是否继续收集候选）。
+    stack: list[tuple[Path, str | None, tuple[dict[str, Any], ...], bool]] = [
+        (root, None, (), bool(nested_names))
+    ]
+
+    def mark_incomplete(top: str | None, chain: tuple[dict[str, Any], ...]) -> None:
+        if top is not None:
+            direct[top]["complete"] = False
+        for record in chain:
+            record["complete"] = False
+
     while stack:
         if stop.is_set() or time.monotonic() > deadline:
             complete = False
+            interrupted = True
+            for _, pending_top, pending_chain, _ in stack:
+                mark_incomplete(pending_top, pending_chain)
             break
-        current, top = stack.pop()
+        current, top, chain, collect = stack.pop()
         try:
             children = list(os.scandir(current))
         except OSError:
             complete = False
+            mark_incomplete(top, chain)
             continue
+        if collect and top is not None:
+            names = {child.name.lower() for child in children}
+            if ".git" in names or "pyvenv.cfg" in names:
+                # 中文注释：子仓库和虚拟环境内部不收集候选；子仓库里的路径传给
+                # 外层仓库的 check-ignore 会直接报错。
+                collect = False
+                if chain and chain[-1]["path"] == str(current):
+                    chain[-1]["boundary"] = True
         for child in children:
             entries_seen += 1
             if entries_seen > _MAX_SCAN_ENTRIES:
                 complete = False
+                mark_incomplete(top, chain)
+                for _, pending_top, pending_chain, _ in stack:
+                    mark_incomplete(pending_top, pending_chain)
                 stack.clear()
                 break
             try:
@@ -1151,6 +1455,7 @@ def _scan_tree(root: Path, *, deadline: float, stop: threading.Event) -> _ScanSt
                 info = child.stat(follow_symlinks=False)
             except OSError:
                 complete = False
+                mark_incomplete(top, chain)
                 continue
             name = child.name
             key = top or name
@@ -1166,15 +1471,46 @@ def _scan_tree(root: Path, *, deadline: float, stop: threading.Event) -> _ScanSt
                         float(info.st_mtime) if top is None else 0.0
                     ),
                     "sensitive": False,
+                    "complete": True,
                 }
                 direct[key] = bucket
             if _is_sensitive_name(name):
                 bucket["sensitive"] = True
                 sensitive = True
+                for record in chain:
+                    record["sensitive"] = True
+            # 中文注释：目录项的新增和删除可能只更新目录时间，空目录也算近期写入。
+            last_modified = max(last_modified, float(info.st_mtime))
+            for record in (bucket, *chain):
+                record["last_modified"] = max(
+                    float(record["last_modified"]), float(info.st_mtime)
+                )
             if stat.S_ISDIR(info.st_mode):
                 if info.st_dev != device:
                     continue
-                stack.append((Path(child.path), key))
+                lowered = name.lower()
+                child_chain = chain
+                child_collect = (
+                    collect
+                    and lowered != ".git"
+                    and lowered not in _VENV_NAMES
+                    and lowered not in _CACHE_NAMES
+                )
+                if collect and top is not None and lowered in nested_names:
+                    record = {
+                        "path": child.path,
+                        "name": name,
+                        "is_dir": True,
+                        "bytes": 0,
+                        "files": 0,
+                        "last_modified": float(info.st_mtime),
+                        "sensitive": False,
+                        "complete": True,
+                        "boundary": False,
+                    }
+                    nested.append(record)
+                    child_chain = (*chain, record)
+                stack.append((Path(child.path), key, child_chain, child_collect))
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
@@ -1187,11 +1523,12 @@ def _scan_tree(root: Path, *, deadline: float, stop: threading.Event) -> _ScanSt
                     seen_inodes.add(inode)
             total += actual
             files += 1
-            bucket["bytes"] += actual
-            bucket["files"] += 1
-            bucket["last_modified"] = max(
-                float(bucket["last_modified"]), float(info.st_mtime)
-            )
+            for record in (bucket, *chain):
+                record["bytes"] += actual
+                record["files"] += 1
+                record["last_modified"] = max(
+                    float(record["last_modified"]), float(info.st_mtime)
+                )
             last_modified = max(last_modified, float(info.st_mtime))
     return _ScanStats(
         bytes=total,
@@ -1200,6 +1537,8 @@ def _scan_tree(root: Path, *, deadline: float, stop: threading.Event) -> _ScanSt
         complete=complete,
         direct=tuple(direct.values()),
         sensitive=sensitive,
+        interrupted=interrupted,
+        nested=tuple(item for item in nested if not item["boundary"]),
     )
 
 
@@ -1240,14 +1579,7 @@ def _git_info(root: Path, candidates: Sequence[Path] = ()) -> _GitInfo:
         # 中文注释：裸仓库或无法确认工作树时不做删除，按只读处理。
         return _GitInfo(False, None, frozenset(), frozenset(), frozenset())
     tracked_result = _run_git(["ls-files", "-z"], root)
-    ignore_input = b"".join(
-        _relative_bytes(root, path) + b"\x00" for path in candidates
-    )
-    ignore_result = _run_git(
-        ["check-ignore", "-z", "--stdin"],
-        root,
-        stdin=ignore_input,
-    )
+    ignored = _ignored_paths(root, candidates)
     if tracked_result is None or tracked_result.returncode != 0:
         return _GitInfo(False, None, frozenset(), frozenset(), frozenset())
     tracked_files: set[str] = set()
@@ -1260,12 +1592,7 @@ def _git_info(root: Path, candidates: Sequence[Path] = ()) -> _GitInfo:
         parts = text.split("/")
         for index in range(1, len(parts)):
             tracked_dirs.add("/".join(parts[:index]))
-    ignored: set[str] = set()
-    if ignore_result is not None and ignore_result.returncode in {0, 1}:
-        for raw in ignore_result.stdout.split(b"\x00"):
-            if raw:
-                ignored.add(raw.decode("utf-8", errors="replace").replace("\\", "/"))
-    elif ignore_result is not None:
+    if ignored is None:
         # check-ignore 自身失败（超时、版本差异）时不确定忽略状态，宁可只读。
         return _GitInfo(False, None, frozenset(), frozenset(), frozenset())
     return _GitInfo(
@@ -1273,8 +1600,70 @@ def _git_info(root: Path, candidates: Sequence[Path] = ()) -> _GitInfo:
         root,
         frozenset(tracked_files),
         frozenset(tracked_dirs),
-        frozenset(ignored),
+        ignored,
     )
+
+
+def _ignored_paths(root: Path, candidates: Sequence[Path]) -> frozenset[str] | None:
+    """返回被 Git 忽略的相对路径集合；查询失败返回 None。"""
+
+    if not candidates:
+        return frozenset()
+    result = _run_git(
+        ["check-ignore", "-z", "--stdin"],
+        root,
+        stdin=b"".join(_relative_bytes(root, path) + b"\x00" for path in candidates),
+    )
+    if result is None or result.returncode not in {0, 1}:
+        return None
+    return frozenset(
+        raw.decode("utf-8", errors="replace").replace("\\", "/")
+        for raw in result.stdout.split(b"\x00")
+        if raw
+    )
+
+
+def _nested_blocked(root: Path, path: Path, git: _GitInfo) -> str | None:
+    """嵌套目录不能当候选的原因；可以当候选时返回 None。"""
+
+    relative = path.relative_to(root).as_posix()
+    name = path.name.lower()
+    if not git.ok:
+        return "Git 查询失败，整个仓库只读"
+    if relative in git.tracked_files or relative in git.tracked_dirs:
+        return "目录包含 Git 跟踪的文件"
+    if name not in _CACHE_NAMES and (git.root is None or name not in _RESULT_NAMES):
+        return "未确认用途"
+    if git.root is not None and relative not in git.ignored:
+        return "嵌套目录未被 Git 忽略"
+    current = path
+    while current != root:
+        if any(
+            marker.exists() or marker.is_symlink()
+            for marker in (current / ".git", current / "pyvenv.cfg")
+        ):
+            return "位于虚拟环境或子仓库内"
+        current = current.parent
+    return None
+
+
+def _classify_nested(
+    root: Path,
+    path: Path,
+    *,
+    sensitive: bool,
+    git: _GitInfo,
+) -> tuple[str, str]:
+    """分类一个嵌套目录；扫描和删除前复查共用同一套规则。"""
+
+    blocked = _nested_blocked(root, path, git)
+    if blocked is not None:
+        return "protected", blocked
+    if sensitive:
+        return "protected", "包含虚拟环境或密钥配置"
+    if path.name.lower() in _CACHE_NAMES:
+        return "cache", "可重新生成的缓存"
+    return "suspected", "疑似运行产生的中间结果"
 
 
 def _classify(
@@ -1365,6 +1754,33 @@ def _run_git(
         )
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _absolute_path(path: Path) -> Path:
+    """用 Path 规范绝对路径中的 ``..``，保留符号链接以便后续拒绝。"""
+
+    absolute = path.absolute()
+    parts: list[str] = []
+    for part in absolute.parts[1:]:
+        if part == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(part)
+    return Path(absolute.anchor).joinpath(*parts)
+
+
+def _directory_status(path: Path, *, follow_symlinks: bool = False) -> bool | None:
+    """返回目录是否存在；None 表示属性不可读，不能据此判定目录消失。"""
+
+    try:
+        info = path.stat() if follow_symlinks else path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+    # 中文注释：直接检查属性，避免新版 pathlib 的 is_dir() 吞掉读取异常。
+    return stat.S_ISDIR(info.st_mode)
 
 
 def _is_under(path: Path, root: Path) -> bool:
@@ -1563,30 +1979,233 @@ def _open_files() -> set[str]:
     return opened
 
 
+def _running_state(total: int, partial: bool) -> dict[str, Any]:
+    """扫描开始时的状态；局部重扫时页面继续显示其他项目的结果。"""
+
+    return {
+        "state": "running",
+        "complete": False,
+        "cancelable": True,
+        "started_at": time.time(),
+        "finished_at": None,
+        "error": None,
+        "projects_total": total,
+        "projects_done": 0,
+        "current": None,
+        "partial_scan": partial,
+    }
+
+
+def _product_id(value: Any) -> str:
+    """把来源里的产品标识对齐到 ``ProviderSpec.product_id``；空值返回空串。"""
+
+    text = str(value or "").strip()
+    return _PRODUCT_IDS.get(text, text)
+
+
+_PRODUCT_IDS = {spec.key: spec.product_id for spec in PROVIDER_SPECS.values()}
+
+
+def _merge_values(target: list[str], values: Sequence[str]) -> None:
+    target.extend(value for value in values if value not in target)
+
+
+def _entry_payload(
+    item: Mapping[str, Any],
+    *,
+    relative: str,
+    kind: str,
+    reason: str | None,
+    deletable: bool,
+    tracked: bool,
+    ignored: bool,
+    marked: bool,
+    nested: bool,
+) -> dict[str, Any]:
+    """把一条遍历结果转成快照条目。"""
+
+    path = Path(str(item["path"]))
+    last_modified = float(item["last_modified"] or 0.0) or None
+    return {
+        "path": str(path),
+        "name": path.name,
+        "relative_path": relative,
+        "nested": nested,
+        "kind": kind,
+        "kind_label": _KIND_LABELS[kind],
+        "deletable": deletable,
+        "reason": reason,
+        "tracked": tracked,
+        "ignored": ignored,
+        "bytes": int(item["bytes"]),
+        "size": int(item["bytes"]),
+        "files": int(item["files"]),
+        "last_modified": last_modified,
+        "modified_at": last_modified,
+        "is_dir": bool(item["is_dir"]),
+        "complete": bool(item.get("complete", True)),
+        "marked": marked,
+        "location": _location(path),
+    }
+
+
+def _merge_scan_result(
+    previous: Mapping[str, Any] | None,
+    scanned: Mapping[str, Any],
+) -> dict[str, Any]:
+    """扫描未完成时保留同一路径的旧快照，成功后用新结果清除过期状态。"""
+
+    if previous is not None and (
+        not scanned.get("complete", True)
+        or scanned.get("interrupted")
+        or scanned.get("failed")
+    ):
+        # 中文注释：读取失败、超限、取消都不能代表实际大小变小；整份保留以免
+        # 混合两次遍历后，大小、硬链接去重和直接／嵌套候选的统计口径不一致。
+        kept = {**previous, "outdated": True}
+        if scanned.get("error"):
+            kept["error"] = scanned["error"]
+        return kept
+    return dict(scanned)
+
+
+def _merge_projects(
+    previous: Sequence[Mapping[str, Any]],
+    scanned: Sequence[Mapping[str, Any]],
+    *,
+    selected: Sequence[Mapping[str, Any]],
+    available: Sequence[Mapping[str, Any]],
+    partial: bool,
+) -> list[dict[str, Any]]:
+    """把本轮结果并进旧快照，没扫到或未完成扫描的项目保留旧结果。
+
+    全量扫描只保留仍在项目列表里的旧结果；局部重扫保留其他项目，只移除目录
+    已不存在或已被归并到父项目的条目。
+    """
+
+    old = {str(item.get("path")): item for item in previous}
+    current = {str(item.get("path")): item for item in available}
+    merged: dict[str, dict[str, Any]] = {}
+    if partial:
+        for key, item in old.items():
+            if key not in current and any(
+                _is_under(Path(key), Path(parent)) for parent in current
+            ):
+                continue
+            merged[key] = dict(item)
+    else:
+        for item in selected:
+            key = str(item.get("path"))
+            if key in old:
+                merged[key] = {**old[key], "outdated": True}
+    for item in scanned:
+        key = str(item.get("path"))
+        merged[key] = _merge_scan_result(old.get(key), item)
+    for key in list(merged):
+        directory = _directory_status(Path(key))
+        if directory is False:
+            del merged[key]
+            continue
+        if directory is None or current.get(key, {}).get("complete") is False:
+            # 中文注释：收尾时也可能才读失败，包含局部重扫中未选中的项目。
+            merged[key] = _merge_scan_result(
+                old.get(key), {**merged[key], "complete": False}
+            )
+        if key in current:
+            for field in ("source", "sources", "agents"):
+                if field in current[key]:
+                    merged[key][field] = current[key][field]
+    return [merged[key] for key in sorted(merged)]
+
+
+def _has_ancestor(relative: str, paths: set[str]) -> bool:
+    """相对路径是否位于集合里某个目录之内（不含自身）。"""
+
+    parts = relative.split("/")
+    return any("/".join(parts[:index]) in paths for index in range(1, len(parts)))
+
+
+def _advise(entry: Mapping[str, Any]) -> str:
+    """给出处理建议：safe 可安全清理、review 需确认、keep 保留。"""
+
+    if not entry.get("deletable"):
+        return "keep"
+    if entry.get("kind") != "cache" or not entry.get("complete", True):
+        return "review"
+    return "review" if entry.get("recent") else "safe"
+
+
+def _empty_advice() -> dict[str, int]:
+    return {
+        "deletable_bytes": 0,
+        "deletable_entries": 0,
+        "safe_bytes": 0,
+        "safe_entries": 0,
+        "review_bytes": 0,
+        "review_entries": 0,
+    }
+
+
+def _advise_project(project: dict[str, Any], now: float) -> None:
+    """更新一个项目各条目的建议和分档合计；被父条目盖住的不重复计入。"""
+
+    entries = project.get("entries", [])
+    deletable = {
+        str(entry.get("relative_path")) for entry in entries if entry.get("deletable")
+    }
+    totals = _empty_advice()
+    for entry in entries:
+        modified = float(entry.get("last_modified") or 0.0)
+        entry["recent"] = bool(modified and now - modified < _RECENT_WRITE_SECONDS)
+        entry["advice"] = _advise(entry)
+        entry["covered"] = bool(entry.get("nested")) and _has_ancestor(
+            str(entry.get("relative_path")), deletable
+        )
+        if entry["advice"] == "keep" or entry["covered"]:
+            continue
+        size = int(entry.get("bytes") or 0)
+        for group in ("deletable", str(entry["advice"])):
+            totals[f"{group}_bytes"] += size
+            totals[f"{group}_entries"] += 1
+    project.update(totals)
+
+
+def _candidates(projects: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """跨项目的可删除条目，按体积降序取前若干条。"""
+
+    found = [
+        {
+            **entry,
+            "project": project.get("path"),
+            "project_name": project.get("name"),
+            "agents": list(project.get("agents") or []),
+        }
+        for project in projects
+        for entry in project.get("entries", [])
+        if entry.get("deletable") and not entry.get("covered")
+    ]
+    found.sort(key=lambda item: (-int(item.get("bytes") or 0), str(item["path"])))
+    return found[:_MAX_CANDIDATES]
+
+
 def _summarize(projects: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    total = 0
-    files = 0
-    deletable = 0
-    deletable_entries = 0
-    incomplete = 0
+    """汇总各项目；分档合计由 ``_advise_project`` 事先算好。"""
+
+    totals = _empty_advice()
     for project in projects:
-        total += int(project.get("bytes") or 0)
-        files += int(project.get("files") or 0)
-        if not project.get("complete", True):
-            incomplete += 1
-        for entry in project.get("entries", []):
-            if entry.get("deletable"):
-                deletable += int(entry.get("bytes") or 0)
-                deletable_entries += 1
+        for key in totals:
+            totals[key] += int(project.get(key) or 0)
+    total = sum(int(project.get("bytes") or 0) for project in projects)
     return {
         "bytes": total,
-        "files": files,
+        "files": sum(int(project.get("files") or 0) for project in projects),
         "projects": len(projects),
-        "deletable_bytes": deletable,
-        "deletable_entries": deletable_entries,
-        "incomplete_projects": incomplete,
+        **totals,
+        "incomplete_projects": sum(
+            1 for project in projects if not project.get("complete", True)
+        ),
         "size_text": format_bytes(total),
-        "deletable_text": format_bytes(deletable),
+        "deletable_text": format_bytes(totals["deletable_bytes"]),
     }
 
 
