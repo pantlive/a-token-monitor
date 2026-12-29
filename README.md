@@ -56,6 +56,34 @@ manifest and can be restored, and running sessions or files touched in the last
 10 minutes are always skipped. `a-token-monitor disk` gives the same report in the
 terminal.
 
+#### Migration bundles (move to another computer)
+
+The disk page has a separate "Migration bundles" block: "Bundle all projects" packs the
+processable sessions of every project into `bundle-<timestamp>.tar.gz` in the archive
+directory without deleting or modifying any original file. Active sessions and files written
+in the last 10 minutes are skipped, and the result reports the skipped counts. Each bundle
+contains `manifest.json` (format version, target Agent directories, and relative path, size,
+mtime, SHA-256, project and session ID for every file), `index.md` (a readable index grouped
+by project and Agent with session ID, time, size and in-bundle path, but no conversation
+text), and the session files themselves; DSH also carries its `session_projcache` snapshot.
+OpenCode's whole-library database and project source directories are not included. Bundles
+contain full conversations, so keep them safe.
+
+To migrate, copy the bundle into the new machine's archive directory (or pass any local path
+to the CLI) and click "Extract to this machine". Files are mapped by product to the local
+Agent directories; when several targets share a product, targets are matched by label first,
+and anything still ambiguous is reported as unmapped instead of guessed. Existing and active
+files are skipped without overwriting, writes stay inside each target home (symlink escapes
+are rejected), and the `cwd` recorded inside sessions is not rewritten. The whole bundle is
+validated before anything is written (format version, safe member paths, no links or
+duplicate members, no undeclared data members, SHA-256); an invalid bundle writes nothing.
+If the new machine has no matching Agent target, skipped files are summarised per Agent.
+When project paths differ between machines, sessions remain viewable and countable, but the
+agent's own "resume session" is not guaranteed to work. The same operations are available on
+the command line with `sessions --export-all` / `--import-bundle FILE`: preview by default,
+add `--yes` to execute, both support `--json`, and they are mutually exclusive with the
+archive, clean and restore options.
+
 The same page also lists the old copies that agent self-updates leave behind (about 430 MiB
 per Codex version): the one in use (the `current` link, the version recorded in
 `auto-update-version`, or the newest in its group) is never listed, and the rest can be
@@ -235,6 +263,10 @@ a-token-monitor disk --days 30
 a-token-monitor sessions --archive --older-than 30
 a-token-monitor sessions --archive --older-than 30 --yes
 a-token-monitor sessions --restore ~/.a-token-monitor/archives/sessions-<timestamp>.tar.gz
+
+# Migration bundles: pack all projects (originals kept) and extract on another machine
+a-token-monitor sessions --export-all --yes
+a-token-monitor sessions --import-bundle ~/.a-token-monitor/archives/bundle-<timestamp>.tar.gz --yes
 
 # Keep monitoring several accounts and start the web Dashboard
 a-token-monitor \
@@ -688,7 +720,7 @@ Uninstalling the service never deletes monitoring data. Files in the state direc
 | `scan-dirs.json` | Web scan-directory overrides saved from the settings page |
 | `content-access.json` | Web content-switch setting saved from the settings page |
 | `settings.json` | Web retention overrides and the time zone setting saved from the settings page |
-| `archives/` | Session archives: `sessions-*.tar.gz` (legacy `codex-sessions-*` archives still restore) plus `.manifest.json` |
+| `archives/` | Session archives: `sessions-*.tar.gz` (legacy `codex-sessions-*` archives still restore) plus `.manifest.json`; migration bundles: `bundle-*.tar.gz` (originals kept) |
 | `project-usage.json` | Manual projects and "intermediate output" marks for project directory usage (mode 0600, atomic writes) |
 | `prompts.sqlite3` | Prompt index: past prompts, redacted and truncated to 4 KiB, plus per-session file signatures (created only when content excerpts are enabled; see below) |
 | `redact/` | Redaction: `config.json` rules, `web.json` proxy settings from the settings page, `key` placeholder key, `vault.json` placeholder table, `events.jsonl` / `stats.json` interception log and totals, `backups/` agent config backups |
@@ -707,7 +739,7 @@ enabled again.
 
 Besides pages and read-only endpoints, the Dashboard accepts only these write endpoints:
 `POST /api/alerts` (mark alerts read, clear history), `/api/housekeeping` (archive, clean,
-restore), `/api/project-usage` (project scan, preview, delete), `/api/scan-dirs`,
+restore, export/import migration bundles), `/api/project-usage` (project scan, preview, delete), `/api/scan-dirs`,
 `/api/history`, `/api/timezone` (settings page scan directories, history data and time zone),
 `/api/content-access` (content switch for prompt search and alert excerpts), `/api/update`
 (check for updates now), `/api/packages` (old-version leftover cleanup, allowed by default

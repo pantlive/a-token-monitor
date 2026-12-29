@@ -37,7 +37,13 @@ from .disk import (
 def _show_sessions(args: argparse.Namespace) -> int:
     """发现并列出活动会话，或执行会话归档/清理/恢复。"""
 
-    if args.restore is not None or args.archive or args.clean:
+    if (
+        args.restore is not None
+        or args.archive
+        or args.clean
+        or getattr(args, "export_all", False)
+        or getattr(args, "import_bundle", None) is not None
+    ):
         return _session_housekeeping(args)
     accounts = _accounts(args)
     effective_dirs = _effective_scan_dirs(args)

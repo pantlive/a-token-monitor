@@ -49,6 +49,26 @@ agent、每个账号目录占了多少空间，超过阈值时提醒（默认单
 逐个处理：归档是带 SHA-256 manifest 的 `tar.gz`，随时能恢复；正在运行的会话和
 10 分钟内改动过的文件一律跳过。终端里用 `a-token-monitor disk` 能看到同样的报告。
 
+#### 迁移包（换电脑与知识库）
+
+磁盘页有一个独立的「迁移包」区块：「一键打包所有项目」把所有项目中可处理的会话打包成
+归档目录里的 `bundle-<时间戳>.tar.gz`，全程不删除、不修改任何原文件。活动会话和 10 分钟内
+写入的文件会跳过，结果里会报告跳过数量。每个包里有 `manifest.json`（格式版本、各目标
+Agent 目录，以及每个文件的相对路径、大小、mtime、SHA-256、项目和会话 ID）、`index.md`
+（按项目和 Agent 分组的可读索引，列出会话 ID、时间、大小和包内路径，不含对话正文）和
+会话文件本身；DSH 还会附带 `session_projcache` 快照。OpenCode 的整库数据库和项目源码
+目录不在包内。迁移包里有完整对话，请妥善保管。
+
+迁移时把包复制到新电脑的归档目录（或命令行直接传任意本地路径），再点「解压到本机」。
+文件按产品映射到本机各 Agent 目录；同一产品有多个目标时先按 label 匹配，仍不唯一就报为
+未映射，不猜测。已有文件和活动中的文件一律跳过、不覆盖；写入以各自目标 home 为根，
+拒绝符号链接逃逸；会话里的 `cwd` 不会被改写。解压前会先完整校验迁移包（格式版本、
+成员路径、不允许链接和重复成员、不允许 manifest 未声明的数据成员、SHA-256），损坏或
+不安全的包不会写入任何文件。本机没有对应 Agent 目标时，跳过数量按 Agent 汇总。新旧
+电脑的项目路径不同时，会话仍可查看和统计，但 agent 自带的「继续会话」不保证可用。
+命令行同样支持 `sessions --export-all` / `--import-bundle FILE`：默认只预览，加 `--yes`
+执行，均支持 `--json`，并与归档、清理、恢复选项互斥。
+
 同一个页面还会列出 agent 自更新留下的旧版本副本（Codex 每个版本约 430 MiB）：正在使用
 的那份（`current` 链接、`auto-update-version` 记录、同组里版本最高）永不列入；其余旧版本
 可以在页面上勾选后清理（会二次确认，并重新校验一次）。无人值守或把页面开放到局域网时，
@@ -203,6 +223,10 @@ a-token-monitor disk --days 30
 a-token-monitor sessions --archive --older-than 30
 a-token-monitor sessions --archive --older-than 30 --yes
 a-token-monitor sessions --restore ~/.a-token-monitor/archives/sessions-<时间戳>.tar.gz
+
+# 迁移包：一键打包所有项目（保留原文件），换电脑后解压
+a-token-monitor sessions --export-all --yes
+a-token-monitor sessions --import-bundle ~/.a-token-monitor/archives/bundle-<timestamp>.tar.gz --yes
 
 # 持续监控多个账号并启动网页 Dashboard
 a-token-monitor \
@@ -583,7 +607,7 @@ dsh 没有能改写内容的 hook，只能走代理：用 `redact upstream set <
 | `scan-dirs.json` | 设置页保存的 Web 扫描目录覆盖配置 |
 | `content-access.json` | 设置页保存的 Web 内容开关 |
 | `settings.json` | 设置页保存的 Web 保留天数覆盖配置与时区设置 |
-| `archives/` | 会话归档：`sessions-*.tar.gz`（旧命名 `codex-sessions-*` 仍可恢复）及 `.manifest.json` |
+| `archives/` | 会话归档：`sessions-*.tar.gz`（旧命名 `codex-sessions-*` 仍可恢复）及 `.manifest.json`；迁移包：`bundle-*.tar.gz`（保留原文件） |
 | `project-usage.json` | 项目目录占用的手动项目和「中间结果」标记（权限 0600，原子写入） |
 | `prompts.sqlite3` | 提问索引：脱敏并截断到 4 KiB 的历史提问及各会话文件签名（仅开启内容摘要时生成，见下） |
 | `redact/` | 脱敏：`config.json` 规则、`web.json` 设置页保存的代理设置、`key` 占位符密钥、`vault.json` 占位符对照表、`events.jsonl` / `stats.json` 拦截记录与累计统计、`backups/` 改动前的 agent 配置备份 |
@@ -597,7 +621,7 @@ dsh 没有能改写内容的 hook，只能走代理：用 `redact upstream set <
 直接删除 `prompts.sqlite3` 即可；直到再次打开内容摘要前不会重新生成。
 
 Dashboard 除页面和只读接口外，只接受以下写接口：`POST /api/alerts`（告警已读与清理）、
-`/api/housekeeping`（归档、清理与恢复）、`/api/project-usage`（项目扫描、预览与删除）、`/api/scan-dirs`、`/api/history`、
+`/api/housekeeping`（归档、清理、恢复与迁移包打包/解压）、`/api/project-usage`（项目扫描、预览与删除）、`/api/scan-dirs`、`/api/history`、
 `/api/timezone`（设置页的扫描目录、历史数据与时区）、`/api/content-access`（提问检索与
 告警内容摘要开关）、`/api/update`（立即检查更新）、`/api/packages`（旧版本残留清理，默认允许，每次仍需勾选并确认）、
 `/api/redact`（密钥脱敏开关与规则）、`/api/subscription-prices`（套餐与月费）和

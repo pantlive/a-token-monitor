@@ -1098,6 +1098,16 @@ class HousekeepingMonitor:
         manifest = _read_manifest(
             source.with_name(source.name + _MANIFEST_SUFFIX)
         )
+        # 中文注释：迁移包与旧归档不同，恢复入口不能直接解包回原绝对路径。
+        from .session_bundle import BUNDLE_FORMAT, BUNDLE_PREFIX
+
+        if source.name.startswith(BUNDLE_PREFIX) or (
+            manifest is not None and manifest.get("format") == BUNDLE_FORMAT
+        ):
+            raise HousekeepingError(
+                "这是迁移包，不能按旧归档恢复；请使用迁移包解压"
+                "（sessions --import-bundle 或页面「解压到本机」）"
+            )
         if manifest is not None and manifest.get("archive_sha256"):
             if _sha256(source) != manifest["archive_sha256"]:
                 raise HousekeepingError("归档摘要校验失败；未恢复任何文件")
@@ -1195,6 +1205,61 @@ class HousekeepingMonitor:
             "manifest": manifest if manifest is not None else None,
         }
 
+    # ------------------------------------------------------- 迁移包
+
+    def export_bundle(
+        self,
+        *,
+        now: float | None = None,
+        confirm: bool = False,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """把所有项目的可处理会话打包成迁移包，不删除也不修改原文件。"""
+
+        from .session_bundle import export_bundle
+
+        return export_bundle(
+            self,
+            now=now,
+            confirm=confirm,
+            progress=progress,
+        )
+
+    def import_bundle(
+        self,
+        bundle_path: Path | str,
+        *,
+        confirm: bool = False,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """把迁移包解压到本机对应 agent 目录，不覆盖已有文件。"""
+
+        from .session_bundle import import_bundle
+
+        return import_bundle(
+            self,
+            bundle_path,
+            confirm=confirm,
+            progress=progress,
+        )
+
+    def preview_import_bundle(
+        self,
+        bundle_path: Path | str,
+    ) -> dict[str, Any]:
+        """校验迁移包并预览将写入的位置，不写入任何文件。"""
+
+        from .session_bundle import preview_import_bundle
+
+        return preview_import_bundle(self, bundle_path)
+
+    def bundles(self) -> tuple[dict[str, Any], ...]:
+        """列出归档目录里已有的迁移包摘要。"""
+
+        from .session_bundle import list_bundles
+
+        return list_bundles(self)
+
     # ------------------------------------------------------- 后台任务
 
     def start_task(
@@ -1204,18 +1269,25 @@ class HousekeepingMonitor:
         *,
         now: float | None = None,
         usage: Mapping[str, SessionUsage] | None = None,
+        bundle: Path | str | None = None,
     ) -> dict[str, Any]:
-        """在后台线程执行归档或清理，立即返回可轮询的任务信息。"""
+        """在后台线程执行归档、清理、打包或解压，立即返回可轮询的任务信息。"""
 
-        if action not in {"archive", "clean"}:
+        if action not in {"archive", "clean", "export", "import"}:
             raise HousekeepingError(f"未知操作: {action}")
-        selected = criteria or CleanupCriteria()
+        if action == "import" and bundle is None:
+            raise HousekeepingError("缺少迁移包路径")
+        if action == "export":
+            selected = CleanupCriteria(any_age=True)
+        else:
+            selected = criteria or CleanupCriteria()
         task_id = uuid.uuid4().hex[:12]
         task: dict[str, Any] = {
             "id": task_id,
             "action": action,
             "state": "running",
             "criteria": selected.to_dict(),
+            "bundle": str(bundle) if bundle is not None else None,
             "started_at": time.time() if now is None else float(now),
             "finished_at": None,
             "progress": {
@@ -1248,10 +1320,23 @@ class HousekeepingMonitor:
                         usage=usage,
                         progress=update,
                     )
-                else:
+                elif action == "clean":
                     result = self.clean(
                         selected,
                         now=task["started_at"],
+                        confirm=True,
+                        progress=update,
+                    )
+                elif action == "export":
+                    result = self.export_bundle(
+                        now=task["started_at"],
+                        confirm=True,
+                        progress=update,
+                    )
+                else:
+                    assert bundle is not None
+                    result = self.import_bundle(
+                        bundle,
                         confirm=True,
                         progress=update,
                     )
@@ -1279,14 +1364,32 @@ class HousekeepingMonitor:
                     entry["state"] = "done"
                     entry["result"] = result
                     entry["finished_at"] = time.time()
+                    if action == "export":
+                        done = result.get("exported", result.get("count", 0))
+                        total = result.get("count", done)
+                        bytes_done = result.get("bytes", 0)
+                        total_bytes = bytes_done
+                    elif action == "import":
+                        done = result.get(
+                            "imported",
+                            result.get("restored", 0),
+                        )
+                        total = result.get("total", result.get("count", 0))
+                        bytes_done = result.get("imported_bytes", 0)
+                        total_bytes = result.get("bytes", 0)
+                    else:
+                        done = result.get("deleted", result.get("count", 0))
+                        total = result.get("count", 0)
+                        bytes_done = result.get(
+                            "deleted_bytes", result.get("bytes", 0)
+                        )
+                        total_bytes = result.get("bytes", 0)
                     entry["progress"] = {
                         "phase": "done",
-                        "done": result.get("deleted", result.get("count", 0)),
-                        "total": result.get("count", 0),
-                        "bytes_done": result.get(
-                            "deleted_bytes", result.get("bytes", 0)
-                        ),
-                        "total_bytes": result.get("bytes", 0),
+                        "done": done,
+                        "total": total,
+                        "bytes_done": bytes_done,
+                        "total_bytes": total_bytes,
                     }
 
         initial = dict(task)

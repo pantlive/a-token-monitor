@@ -294,6 +294,14 @@ __UPDATE_PANEL__
               <button id="housekeeping-clean-button" class="btn danger" type="button">直接清理</button>
             </div>
           </div>
+          <div id="housekeeping-bundles" class="package-block">
+            <div class="account-subtitle"><span>迁移包</span><span class="muted" id="housekeeping-bundle-summary">还没有迁移包</span></div>
+            <div class="usage-note">一键把所有项目中可处理的会话打包成 tar.gz 迁移包，原文件会保留、不会被删除或修改。包内有完整对话正文，请妥善保管；换电脑时把包复制到新机的归档目录后再点「解压到本机」，会按 Agent 映射到本机目录，不覆盖已有文件和活动会话，也不改写会话里的工作目录。迁移包不包含 OpenCode（整库数据库）和项目源码目录；新旧电脑的项目路径不同时，会话可以查看和统计，但 agent 自带的「继续会话」不保证可用。</div>
+            <div class="toolbar-actions">
+              <button id="housekeeping-export-all-button" class="btn warn" type="button">一键打包所有项目</button>
+            </div>
+            <div id="housekeeping-bundles-list"><div class="empty-state"><span class="empty-title">还没有迁移包</span><span class="empty-hint">点击「一键打包所有项目」生成迁移包，原文件会保留。</span></div></div>
+          </div>
           <div id="housekeeping-actions"></div>
           <div id="housekeeping-projects"></div>
           <div id="project-usage-block" class="package-block">

@@ -1131,6 +1131,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "projects": [],
                     "project_sessions": None,
                     "archives": [],
+                    "bundles": [],
                 },
             )
             return
@@ -1144,6 +1145,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "available": True,
                         "task": ctx.housekeeping.task(arguments["task"]),
                         "tasks": list(ctx.housekeeping.tasks()),
+                        "bundles": list(ctx.housekeeping.bundles()),
                     },
                 )
                 return
@@ -1206,6 +1208,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 "projects": list(ctx.housekeeping.projects(criteria)),
                 "project_sessions": project_sessions,
                 "archives": list(ctx.housekeeping.restores()),
+                "bundles": list(ctx.housekeeping.bundles()),
                 "tasks": list(ctx.housekeeping.tasks()),
             },
         )
@@ -2361,6 +2364,48 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     projects=(project,) if project else (),
                     products=(product,) if product else (),
                 )
+            if action == "export_all":
+                if body.get("confirm") is not True:
+                    raise HousekeepingError("打包需要确认")
+                task = monitor.start_task("export")
+                self.context.invalidate_state_cache()
+                self._send_json(
+                    status=200,
+                    payload={
+                        "ok": True,
+                        "action": action,
+                        "task": task,
+                        "report": monitor.latest(),
+                        "preview": monitor.preview(criteria),
+                        "archives": list(monitor.restores()),
+                        "bundles": list(monitor.bundles()),
+                    },
+                )
+                return
+            if action == "import_bundle":
+                if body.get("confirm") is not True:
+                    raise HousekeepingError("解压迁移包需要确认")
+                bundle_name = str(
+                    body.get("bundle") or body.get("archive") or ""
+                )
+                bundle_path = _archive_path_for(monitor, bundle_name)
+                if not bundle_path.name.startswith("bundle-"):
+                    raise HousekeepingError("迁移包文件名必须以 bundle- 开头")
+                task = monitor.start_task("import", bundle=bundle_path)
+                self.context.invalidate_state_cache()
+                self._send_json(
+                    status=200,
+                    payload={
+                        "ok": True,
+                        "action": action,
+                        "task": task,
+                        "report": monitor.latest(),
+                        "preview": monitor.preview(criteria),
+                        "archives": list(monitor.restores()),
+                        "bundles": list(monitor.bundles()),
+                    },
+                )
+                return
             if action == "archive" and body.get("async") is True:
                 if body.get("confirm") is not True:
                     raise HousekeepingError("归档需要确认")
@@ -2375,6 +2420,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "report": monitor.latest(),
                         "preview": monitor.preview(criteria),
                         "archives": list(monitor.restores()),
+                        "bundles": list(monitor.bundles()),
                     },
                 )
                 return
@@ -2392,6 +2438,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "report": monitor.latest(),
                         "preview": monitor.preview(criteria),
                         "archives": list(monitor.restores()),
+                        "bundles": list(monitor.bundles()),
                     },
                 )
                 return
@@ -2429,6 +2476,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 "preview": monitor.preview(criteria),
                 "projects": list(monitor.projects(criteria)),
                 "archives": list(monitor.restores()),
+                "bundles": list(monitor.bundles()),
             },
         )
 

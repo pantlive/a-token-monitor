@@ -138,9 +138,13 @@ def _show_disk(args: argparse.Namespace) -> int:
 
 
 def _session_housekeeping(args: argparse.Namespace) -> int:
-    """执行会话归档、清理或恢复，并保证默认只预览。"""
+    """执行会话归档、清理、恢复、迁移包打包或解压，并保证默认只预览。"""
 
     monitor = _housekeeping_monitor(args)
+    if getattr(args, "export_all", False):
+        return _export_all_bundle(args, monitor)
+    if getattr(args, "import_bundle", None) is not None:
+        return _import_bundle_command(args, monitor)
     if args.restore is not None:
         result = monitor.restore(args.restore, destination=args.to)
         if args.json:
@@ -239,7 +243,113 @@ def _session_housekeeping(args: argparse.Namespace) -> int:
         )
         for item in result["failed"]:
             sys.stdout.write(f"  - {item['path']}：{item['error']}\n")
-    return 0
+    return 1 if result.get("failed") else 0
+
+
+def _export_all_bundle(
+    args: argparse.Namespace,
+    monitor: HousekeepingMonitor,
+) -> int:
+    """默认预览全部项目打包；带 --yes 才生成迁移包。"""
+
+    if not args.yes:
+        preview = monitor.preview(CleanupCriteria(any_age=True))
+        if args.json:
+            sys.stdout.write(f"{_dump_json(preview)}\n")
+            return 0
+        sys.stdout.write(
+            f"将打包全部项目的可处理会话：{preview['count']} 个文件"
+            f"（{preview['sessions']} 个会话），约 "
+            f"{format_bytes(int(preview['bytes']))}"
+            f"（跳过活动 {preview['skipped_active']} 个、"
+            f"10 分钟内写入 {preview['skipped_recent']} 个）。\n"
+        )
+        sys.stdout.write(
+            "原文件会保留；包内包含完整对话，请妥善保管。\n"
+        )
+        sys.stdout.write(
+            "以上只是预览；确认后重新执行并加上 --yes 才会生成迁移包。\n"
+        )
+        return 0
+    result = monitor.export_bundle(confirm=True)
+    if args.json:
+        sys.stdout.write(f"{_dump_json(result)}\n")
+        return 1 if result.get("failed") else 0
+    if result["bundle"]:
+        sys.stdout.write(
+            f"已生成迁移包 {result['bundle']}："
+            f"{result['sessions']} 个会话 / {result['count']} 个文件，"
+            f"原始 {format_bytes(int(result['bytes']))}，"
+            f"包大小 {format_bytes(int(result['archive_bytes']))}"
+            f"（跳过活动 {result['skipped_active']} 个、过新 "
+            f"{result['skipped_recent']} 个、打包期间变化 "
+            f"{result['skipped_changed']} 个）。原文件未删除。\n"
+        )
+    else:
+        sys.stdout.write(
+            "没有可打包的会话文件，未生成迁移包"
+            f"（跳过活动 {result['skipped_active']} 个、过新 "
+            f"{result['skipped_recent']} 个、打包期间变化 "
+            f"{result['skipped_changed']} 个）。\n"
+        )
+    for item in result.get("failed") or []:
+        sys.stdout.write(f"  - {item['path']}：{item['error']}\n")
+    return 1 if result.get("failed") else 0
+
+
+def _import_bundle_command(
+    args: argparse.Namespace,
+    monitor: HousekeepingMonitor,
+) -> int:
+    """默认预览迁移包将写入的位置；带 --yes 才解压到本机目录。"""
+
+    bundle = Path(args.import_bundle).expanduser()
+    if not args.yes:
+        preview = monitor.preview_import_bundle(bundle)
+        if args.json:
+            sys.stdout.write(f"{_dump_json(preview)}\n")
+            return 0
+        sys.stdout.write(
+            f"迁移包预览：共 {preview['total']} 个文件"
+            f"（{preview['sessions']} 个会话），约 "
+            f"{format_bytes(int(preview['bytes']))}；可导入 "
+            f"{preview['importable']} 个，已存在 "
+            f"{preview['skipped_existing']} 个，活动中 "
+            f"{preview['skipped_active']} 个，未映射 "
+            f"{preview['skipped_unmapped']} 个。\n"
+        )
+        _print_unmapped_bundles(preview.get("unmapped") or [])
+        sys.stdout.write(
+            "以上只是预览；确认后重新执行并加上 --yes 才会解压到本机各 Agent 目录。\n"
+        )
+        return 0
+    result = monitor.import_bundle(bundle, confirm=True)
+    if args.json:
+        sys.stdout.write(f"{_dump_json(result)}\n")
+        return 1 if result.get("failed") else 0
+    sys.stdout.write(
+        f"已解压迁移包 {Path(result['bundle']).name}：成功 "
+        f"{result['imported']} 个文件"
+        f"（{format_bytes(int(result['imported_bytes']))}），已存在 "
+        f"{result['skipped_existing']} 个，活动中 "
+        f"{result['skipped_active']} 个，未映射 "
+        f"{result['skipped_unmapped']} 个，失败 "
+        f"{len(result['failed'])} 个。\n"
+    )
+    _print_unmapped_bundles(result.get("unmapped") or [])
+    for item in result.get("failed") or []:
+        sys.stdout.write(f"  - {item['path']}：{item['error']}\n")
+    return 1 if result.get("failed") else 0
+
+
+def _print_unmapped_bundles(items: Sequence[dict[str, Any]]) -> None:
+    for item in items:
+        labels = "、".join(item.get("labels") or []) or str(item.get("product") or "")
+        sys.stdout.write(
+            f"  未映射 {labels}（{item.get('product', '')}）："
+            f"{item.get('files', 0)} 个文件 / {item.get('sessions', 0)} 个会话"
+            f"（{item.get('reason', '')}）\n"
+        )
 
 
 def _resolve_session_paths(
