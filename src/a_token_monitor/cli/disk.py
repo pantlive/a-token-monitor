@@ -243,7 +243,7 @@ def _session_housekeeping(args: argparse.Namespace) -> int:
         )
         for item in result["failed"]:
             sys.stdout.write(f"  - {item['path']}：{item['error']}\n")
-    return 1 if result.get("failed") else 0
+    return 0
 
 
 def _export_all_bundle(

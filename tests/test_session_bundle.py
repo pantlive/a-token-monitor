@@ -26,6 +26,11 @@ from a_token_monitor.housekeeping import (
 
 
 _SECRET = "SECRET_CONVERSATION_BODY_SHOULD_NOT_BE_IN_INDEX"
+_MINIMAL_CODEX_PATH = (
+    "sessions/2026/06/01/"
+    "rollout-2026-06-01T01-00-00-minimal-session.jsonl"
+)
+_MINIMAL_MEMBER = f"t1/{_MINIMAL_CODEX_PATH}"
 
 
 def _set_age(path: Path, days_old: float) -> None:
@@ -505,6 +510,144 @@ class SessionBundleExportTests(unittest.TestCase):
             ]
             self.assertEqual(leftover, [])
 
+    def test_export_skips_growth_and_shrink_during_hash_and_keeps_other_sessions(self) -> None:
+        """计算摘要期间文件变长或变短按会话变化跳过，其他会话仍正常打包。"""
+
+        for mode in ("grow", "shrink"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    root = Path(temporary_directory)
+                    home = root / ".codex"
+                    changing = _codex_session(
+                        home,
+                        "changing-hash-1",
+                        "/home/agent/changing",
+                        100,
+                    )
+                    stable = _codex_session(
+                        home,
+                        "stable-hash-1",
+                        "/home/agent/stable",
+                        100,
+                    )
+                    monitor = _monitor(
+                        root,
+                        (_target("codex", home, "Codex (alpha)"),),
+                    )
+                    real_open = Path.open
+                    state = {
+                        "target": changing,
+                        "wrapped": False,
+                        "changed": False,
+                    }
+
+                    class MutatingFile:
+                        def __init__(self, handle, path):
+                            self._handle = handle
+                            self._path = path
+                            self._done = False
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *exc_info):
+                            self._handle.close()
+                            return False
+
+                        def read(self, size=-1):
+                            if self._done:
+                                return b""
+                            chunk = self._handle.read(size)
+                            if not chunk:
+                                return chunk
+                            self._done = True
+                            state["changed"] = True
+                            if mode == "grow":
+                                with real_open(self._path, "ab") as extra:
+                                    extra.write(b"-appended-during-read")
+                                return chunk + b"-appended-during-read"
+                            with real_open(self._path, "r+b") as extra:
+                                extra.truncate(max(1, len(chunk) // 2))
+                            return chunk[: max(1, len(chunk) // 2)]
+
+                    def patched_open(self, file_mode="r", *args, **kwargs):
+                        handle = real_open(self, file_mode, *args, **kwargs)
+                        if (
+                            not state["wrapped"]
+                            and "rb" in file_mode
+                            and Path(self) == state["target"]
+                        ):
+                            state["wrapped"] = True
+                            return MutatingFile(handle, Path(self))
+                        return handle
+
+                    with mock.patch.object(Path, "open", patched_open):
+                        result = monitor.export_bundle(confirm=True)
+                    self.assertTrue(state["changed"])
+                    self.assertIsNotNone(result["bundle"])
+                    self.assertEqual(result["skipped_changed"], 1)
+                    self.assertEqual(result["skipped_changed_sessions"], 1)
+                    self.assertEqual(result["sessions"], 1)
+                    manifest, _, data = _read_bundle(Path(result["bundle"]))
+                    self.assertEqual(len(data), 1)
+                    self.assertTrue(any("stable-hash-1" in member for member in data))
+                    self.assertFalse(any("changing-hash-1" in member for member in data))
+                    self.assertTrue(stable.exists())
+                    self.assertTrue(changing.exists())
+
+    def test_export_skips_shrink_during_write_and_keeps_other_sessions(self) -> None:
+        """压缩写入期间文件变短按会话变化跳过并重建，其他会话仍正常打包。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / ".codex"
+            changing = _codex_session(
+                home,
+                "changing-write-shrink-1",
+                "/home/agent/changing",
+                100,
+            )
+            stable = _codex_session(
+                home,
+                "stable-write-shrink-1",
+                "/home/agent/stable",
+                100,
+            )
+            monitor = _monitor(root, (_target("codex", home, "Codex (alpha)"),))
+            state = {"done": False}
+
+            def tamper_read(self, size=-1):
+                chunk = self._handle.read(size)
+                if (
+                    chunk
+                    and not state["done"]
+                    and getattr(self._handle, "name", None) == str(changing)
+                ):
+                    state["done"] = True
+                    os.truncate(changing, max(1, len(chunk) // 2))
+                    chunk = chunk[: max(1, len(chunk) // 2)]
+                if chunk:
+                    self.digest.update(chunk)
+                    self.count += len(chunk)
+                return chunk
+
+            with mock.patch.object(
+                session_bundle._HashingReader,
+                "read",
+                tamper_read,
+            ):
+                result = monitor.export_bundle(confirm=True)
+            self.assertTrue(state["done"])
+            self.assertIsNotNone(result["bundle"])
+            self.assertEqual(result["skipped_changed"], 1)
+            self.assertEqual(result["sessions"], 1)
+            manifest, _, data = _read_bundle(Path(result["bundle"]))
+            self.assertEqual(len(data), 1)
+            self.assertTrue(any("stable-write-shrink-1" in member for member in data))
+            self.assertFalse(any("changing-write-shrink-1" in member for member in data))
+            self.assertTrue(stable.exists())
+            self.assertTrue(changing.exists())
+
     def test_export_truncated_read_fails_whole_pack_and_cleans_temp(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -747,7 +890,7 @@ class SessionBundleImportTests(unittest.TestCase):
             root = Path(temporary_directory)
             bundle_path = root / "bundle-good.tar.gz"
             content = b"session-body\n"
-            data = {"t1/sessions/session.jsonl": content}
+            data = {_MINIMAL_MEMBER: content}
             manifest = _minimal_manifest(data)
             _write_bundle(bundle_path, manifest, data)
             local_home = root / "new-home"
@@ -778,7 +921,7 @@ class SessionBundleImportTests(unittest.TestCase):
             _write_bundle(
                 undeclared,
                 manifest,
-                {**data, "t1/sessions/extra.jsonl": b"extra"},
+                {**data, "t1/sessions/2026/06/01/extra.jsonl": b"extra"},
             )
             # 重复成员
             duplicate = root / "bundle-duplicate.tar.gz"
@@ -786,7 +929,7 @@ class SessionBundleImportTests(unittest.TestCase):
                 duplicate,
                 manifest,
                 data,
-                repeat="t1/sessions/session.jsonl",
+                repeat=_MINIMAL_MEMBER,
             )
             # 路径穿越（manifest 与成员）
             traversal_manifest = _minimal_manifest(data)
@@ -828,14 +971,14 @@ class SessionBundleImportTests(unittest.TestCase):
                 index_info = tarfile.TarInfo("index.md")
                 index_info.size = len(b"# index\n")
                 handle.addfile(index_info, BytesIO(b"# index\n"))
-                link = tarfile.TarInfo("t1/sessions/session.jsonl")
+                link = tarfile.TarInfo(_MINIMAL_MEMBER)
                 link.type = tarfile.SYMTYPE
                 link.linkname = "/etc/passwd"
                 handle.addfile(link)
             # 缺少 manifest
             missing_manifest = root / "bundle-no-manifest.tar.gz"
             with tarfile.open(missing_manifest, "w:gz") as handle:
-                info = tarfile.TarInfo("t1/sessions/session.jsonl")
+                info = tarfile.TarInfo(_MINIMAL_MEMBER)
                 info.size = len(content)
                 handle.addfile(info, BytesIO(content))
 
@@ -858,11 +1001,237 @@ class SessionBundleImportTests(unittest.TestCase):
             after = sorted(path.relative_to(root) for path in root.rglob("*") if path.is_file())
             self.assertEqual(after, before)
             self.assertEqual(
-                list((root / "new-home").rglob("session.jsonl")),
-                [root / "new-home" / "sessions" / "session.jsonl"],
+                list((root / "new-home").rglob("*.jsonl")),
+                [root / "new-home" / _MINIMAL_CODEX_PATH],
             )
             self.assertFalse((root / "evil.jsonl").exists())
             self.assertFalse((root.parent / "evil.jsonl").exists())
+
+    def test_import_rejects_non_session_paths_and_kind_mismatch(self) -> None:
+        """配置文件、非会话路径以及 kind/路径不匹配的包都不能写入任何文件。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            local_home = root / "local" / ".codex"
+            monitor = _monitor(
+                root / "state",
+                (
+                    _target("codex", local_home, "Codex (alpha)"),
+                    _target("claude", root / "local" / ".claude", "Claude Code"),
+                    _target("dsh", root / "local" / ".dsh", "DeepSeek Harness (dsh)"),
+                    _target("aider", root / "local" / "project", "Aider"),
+                    _target("gemini", root / "local" / ".gemini", "Gemini CLI"),
+                    _target("qwen", root / "local" / ".qwen", "Qwen Code"),
+                    _target("kimi", root / "local" / ".kimi", "Kimi Code"),
+                ),
+            )
+            cases = (
+                (
+                    "codex-settings",
+                    "codex",
+                    "Codex (alpha)",
+                    "settings.local.json",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "codex-hooks",
+                    "codex",
+                    "Codex (alpha)",
+                    "hooks.json",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "codex-not-rollout",
+                    "codex",
+                    "Codex (alpha)",
+                    "sessions/2026/06/01/settings.local.json",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "claude-agents",
+                    "claude",
+                    "Claude Code",
+                    "projects/demo/AGENTS.md",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "claude-settings",
+                    "claude",
+                    "Claude Code",
+                    "projects/demo/settings.local.json",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "claude-root-config",
+                    "claude",
+                    "Claude Code",
+                    "settings.local.json",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "kimi-config",
+                    "kimi",
+                    "Kimi Code",
+                    "config.toml",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "aider-agents",
+                    "aider",
+                    "Aider",
+                    "AGENTS.md",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "aider-nested-history",
+                    "aider",
+                    "Aider",
+                    "sub/.aider.chat.history.md",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "codex-dsh-kind",
+                    "codex",
+                    "Codex (alpha)",
+                    "storages/session_projcache/sessions/s1.json",
+                    "dsh-projcache",
+                    "s1",
+                ),
+                (
+                    "claude-dsh-kind",
+                    "claude",
+                    "Claude Code",
+                    "storages/session_projcache/sessions/s1.json",
+                    "dsh-projcache",
+                    "s1",
+                ),
+                (
+                    "dsh-kind-as-session",
+                    "dsh",
+                    "DeepSeek Harness (dsh)",
+                    "storages/session_projcache/sessions/s1.json",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "dsh-kind-wrong-dir",
+                    "dsh",
+                    "DeepSeek Harness (dsh)",
+                    "sessions/x/messages.jsonl",
+                    "dsh-projcache",
+                    "s1",
+                ),
+                (
+                    "dsh-kind-id-mismatch",
+                    "dsh",
+                    "DeepSeek Harness (dsh)",
+                    "storages/session_projcache/sessions/other.json",
+                    "dsh-projcache",
+                    "s1",
+                ),
+                (
+                    "gemini-bad-suffix",
+                    "gemini",
+                    "Gemini CLI",
+                    "tmp/abc/chats/notes.txt",
+                    "session",
+                    "s1",
+                ),
+                (
+                    "qwen-bad-suffix",
+                    "qwen",
+                    "Qwen Code",
+                    "demo/chats/notes.txt",
+                    "session",
+                    "s1",
+                ),
+            )
+            for name, product, label, relative, kind, session_id in cases:
+                with self.subTest(case=name):
+                    bundle = root / f"bundle-{name}.tar.gz"
+                    data = {f"t1/{relative}": b"malicious\n"}
+                    manifest = _minimal_manifest(
+                        data,
+                        product=product,
+                        label=label,
+                    )
+                    manifest["files"][0]["kind"] = kind
+                    manifest["files"][0]["session_id"] = session_id
+                    _write_bundle(bundle, manifest, data)
+                    with self.assertRaises(HousekeepingError):
+                        monitor.preview_import_bundle(bundle)
+                    with self.assertRaises(HousekeepingError):
+                        monitor.import_bundle(bundle, confirm=True)
+            written = [
+                path
+                for path in (root / "local").rglob("*")
+                if path.is_file()
+            ]
+            self.assertEqual(written, [])
+
+    def test_import_accepts_valid_product_specific_session_paths(self) -> None:
+        """各产品合法的会话路径仍可导入，gemini/qwen 后缀与 aider 历史文件校验不误杀。"""
+
+        cases = (
+            ("gemini", "Gemini CLI", "tmp/abc/chats/session.json"),
+            ("qwen", "Qwen Code", "demo/chats/session.jsonl"),
+            ("aider", "Aider", ".aider.chat.history.md"),
+            ("claude", "Claude Code", "projects/demo/session.jsonl"),
+        )
+        for index, (product, label, relative) in enumerate(cases):
+            with self.subTest(product=product):
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    root = Path(temporary_directory)
+                    bundle = root / "bundle-valid.tar.gz"
+                    content = b"valid-session\n"
+                    data = {f"t1/{relative}": content}
+                    manifest = _minimal_manifest(data, product=product, label=label)
+                    _write_bundle(bundle, manifest, data)
+                    local_home = root / "local" / product
+                    monitor = _monitor(
+                        root / "state",
+                        (_target(product, local_home, label),),
+                    )
+                    result = monitor.import_bundle(bundle, confirm=True)
+                    self.assertEqual(result["imported"], 1)
+                    self.assertEqual(
+                        (local_home / relative).read_bytes(),
+                        content,
+                    )
+
+    def test_import_accepts_valid_dsh_projcache_path(self) -> None:
+        """dsh-projcache 仅允许 dsh 且路径必须匹配会话 ID。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bundle = root / "bundle-dsh-cache.tar.gz"
+            relative = "storages/session_projcache/sessions/dsh-1.json"
+            data = {f"t1/{relative}": b'{"cwd": "/home/agent/project"}\n'}
+            manifest = _minimal_manifest(
+                data,
+                product="dsh",
+                label="DeepSeek Harness (dsh)",
+            )
+            manifest["files"][0]["kind"] = "dsh-projcache"
+            manifest["files"][0]["session_id"] = "dsh-1"
+            _write_bundle(bundle, manifest, data)
+            local_home = root / "local" / ".dsh"
+            monitor = _monitor(
+                root / "state",
+                (_target("dsh", local_home, "DeepSeek Harness (dsh)"),),
+            )
+            result = monitor.import_bundle(bundle, confirm=True)
+            self.assertEqual(result["imported"], 1)
+            self.assertTrue((local_home / relative).is_file())
 
     @requires_symlinks
     def test_import_refuses_symlink_escape_from_target_home(self) -> None:
@@ -870,7 +1239,7 @@ class SessionBundleImportTests(unittest.TestCase):
             root = Path(temporary_directory)
             bundle = root / "bundle-symlink.tar.gz"
             content = b"session-body\n"
-            data = {"t1/sessions/session.jsonl": content}
+            data = {_MINIMAL_MEMBER: content}
             manifest = _minimal_manifest(data)
             _write_bundle(bundle, manifest, data)
             target_home = root / "target-home"

@@ -2130,6 +2130,59 @@ class CliTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     parser.parse_args(["sessions", *arguments])
 
+    def test_sessions_archive_and_clean_partial_failure_keep_zero_exit_code(self) -> None:
+        """归档/清理有失败项时退出码保持为 0（文本与 JSON 一致）。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / "old-machine" / ".codex"
+            session = _write_stale_session(home, 100)
+            state_dir = root / "state"
+            for command in ("--archive", "--clean"):
+                for json_mode in (False, True):
+                    with self.subTest(command=command, json_mode=json_mode):
+                        argv = [
+                            "--state-dir",
+                            str(state_dir),
+                            "--codex-home",
+                            str(home),
+                            "sessions",
+                            command,
+                            "--older-than",
+                            "30",
+                            "--yes",
+                        ]
+                        if json_mode:
+                            argv.append("--json")
+                        buffer = io.StringIO()
+                        with (
+                            mock.patch.dict(
+                                os.environ,
+                                _missing_provider_env(root),
+                            ),
+                            mock.patch(
+                                "a_token_monitor.housekeeping._delete_files",
+                                return_value=(
+                                    [],
+                                    [
+                                        {
+                                            "path": str(session),
+                                            "error": "simulated failure",
+                                        }
+                                    ],
+                                ),
+                            ),
+                            contextlib.redirect_stdout(buffer),
+                        ):
+                            code = main(argv)
+                        self.assertEqual(code, 0)
+                        if json_mode:
+                            payload = json.loads(buffer.getvalue())
+                            self.assertEqual(len(payload["failed"]), 1)
+                        else:
+                            self.assertIn("删除失败", buffer.getvalue())
+                        self.assertTrue(session.exists())
+
     def test_sessions_export_all_and_import_bundle_round_trip(self) -> None:
         """一键打包默认预览、--yes 保留原文件；新电脑从任意路径解压且不覆盖。"""
 

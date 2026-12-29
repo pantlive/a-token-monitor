@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import io
 import json
@@ -25,6 +26,8 @@ from .housekeeping import (
     CleanupCriteria,
     HousekeepingError,
     HousekeepingMonitor,
+    _CHAT_SUFFIXES,
+    _SESSION_SPECS,
     _UNKNOWN_PROJECT,
     _guard_member,
     _path_is_protected,
@@ -588,23 +591,33 @@ def _write_bundle_attempt(
                             ),
                         }
                     except (OSError, tarfile.TarError) as error:
-                        if reader is not None and reader.count < bundle_file.size:
+                        if _changed_from_recorded(
+                            bundle_file,
+                            signatures,
+                        ):
+                            skipped_changed_keys.add(unit.key)
+                            return {
+                                "status": "retry",
+                                "units": _remaining_records(
+                                    records,
+                                    skip=unit,
+                                ),
+                            }
+                        if reader is not None and reader.count != bundle_file.size:
                             raise HousekeepingError(
                                 f"读取会话文件被截断: {bundle_file.path}"
                             ) from error
-                        if isinstance(error, OSError):
-                            # 中文注释：读不到文件按会话变化跳过；其他 IO 失败中止。
-                            if not bundle_file.path.exists():
-                                skipped_changed_keys.add(unit.key)
-                                return {
-                                    "status": "retry",
-                                    "units": _remaining_records(
-                                        records,
-                                        skip=unit,
-                                    ),
-                                }
                         raise
                     if reader.count != bundle_file.size:
+                        if _changed_from_recorded(bundle_file, signatures):
+                            skipped_changed_keys.add(unit.key)
+                            return {
+                                "status": "retry",
+                                "units": _remaining_records(
+                                    records,
+                                    skip=unit,
+                                ),
+                            }
                         raise HousekeepingError(
                             f"读取会话文件被截断: {bundle_file.path}"
                         )
@@ -689,13 +702,13 @@ def _hash_unit(
             if not bundle_file.path.exists():
                 return None
             raise
+        after = _try_signature(bundle_file.path)
+        if after is None or after != before[bundle_file.path]:
+            return None
         if count != bundle_file.size:
             raise HousekeepingError(
                 f"读取会话文件被截断: {bundle_file.path}"
             )
-        after = _try_signature(bundle_file.path)
-        if after is None or after != before[bundle_file.path]:
-            return None
         entries.append(
             {
                 "target": unit.target_id,
@@ -741,6 +754,14 @@ def _try_signature(path: Path) -> tuple[int, ...] | None:
         return _session_file_signature(path)
     except (OSError, HousekeepingError):
         return None
+
+
+def _changed_from_recorded(
+    bundle_file: _BundleFile,
+    signatures: Mapping[Path, tuple[int, ...]],
+) -> bool:
+    current = _try_signature(bundle_file.path)
+    return current is None or current != signatures.get(bundle_file.path)
 
 
 def _unit_matches_sigs(
@@ -1270,6 +1291,12 @@ def _validate_manifest(
         if kind not in {"session", "dsh-projcache"}:
             raise HousekeepingError("迁移包 manifest 文件类型无效")
         target = targets[target_id]
+        _validate_bundle_file_path(
+            product=str(target["product"]),
+            kind=str(kind),
+            relative=relative,
+            session_id=session_id,
+        )
         entries.append(
             {
                 "target": target_id,
@@ -1287,6 +1314,84 @@ def _validate_manifest(
             }
         )
     return targets, entries
+
+
+def _validate_bundle_file_path(
+    *,
+    product: str,
+    kind: str,
+    relative: str,
+    session_id: str,
+) -> None:
+    """按产品与类型核对相对路径，防止解压写出会话目录之外的文件。"""
+
+    if kind == "dsh-projcache":
+        if product != "dsh":
+            raise HousekeepingError(
+                f"迁移包文件类型与 Agent 不符: {kind} / {product}"
+            )
+        if not _is_dsh_projcache_path(relative, session_id):
+            raise HousekeepingError(
+                f"迁移包包含不安全的 DSH 缓存路径: {relative}"
+            )
+        return
+    if not _is_session_path(product, relative):
+        raise HousekeepingError(
+            f"迁移包包含非会话文件或不安全的路径: {relative}"
+        )
+
+
+def _is_dsh_projcache_path(relative: str, session_id: str) -> bool:
+    parts = relative.split("/")
+    if len(parts) != 4:
+        return False
+    if parts[:3] != ["storages", "session_projcache", "sessions"]:
+        return False
+    if not session_id:
+        return False
+    return parts[3] == f"{session_id}.json"
+
+
+def _is_session_path(product: str, relative: str) -> bool:
+    spec = _SESSION_SPECS.get(product)
+    if spec is None:
+        return False
+    parts = tuple(relative.split("/"))
+    if spec.sessions_dir:
+        dir_parts = tuple(spec.sessions_dir.split("/"))
+        if len(parts) <= len(dir_parts) or parts[: len(dir_parts)] != dir_parts:
+            return False
+        remainder = parts[len(dir_parts) :]
+    else:
+        remainder = parts
+    if not _match_glob_parts(remainder, tuple(spec.pattern.split("/"))):
+        return False
+    if product in {"gemini", "qwen"}:
+        if PurePosixPath(relative).suffix not in _CHAT_SUFFIXES:
+            return False
+    return True
+
+
+def _match_glob_parts(
+    parts: tuple[str, ...],
+    pattern_parts: tuple[str, ...],
+) -> bool:
+    """按路径段匹配 glob，``**`` 匹配零个或多个完整目录段。"""
+
+    if not pattern_parts:
+        return not parts
+    head = pattern_parts[0]
+    tail = pattern_parts[1:]
+    if head == "**":
+        for index in range(len(parts) + 1):
+            if _match_glob_parts(parts[index:], tail):
+                return True
+        return False
+    if not parts:
+        return False
+    if not fnmatch.fnmatchcase(parts[0], head):
+        return False
+    return _match_glob_parts(parts[1:], tail)
 
 
 def _validate_relative_path(value: object) -> str:
