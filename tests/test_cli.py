@@ -2105,6 +2105,309 @@ class CliTests(unittest.TestCase):
         self.assertIn("未发现任何账号", buffer.getvalue())
 
 
+    def test_parser_accepts_bundle_options_and_rejects_conflicts(self) -> None:
+        """--export-all / --import-bundle 与归档、清理、恢复互斥。"""
+
+        parser = build_parser()
+        exported = parser.parse_args(["sessions", "--export-all", "--yes", "--json"])
+        self.assertTrue(exported.export_all)
+        self.assertIsNone(exported.import_bundle)
+        imported = parser.parse_args(
+            ["sessions", "--import-bundle", "/tmp/bundle-x.tar.gz", "--json"]
+        )
+        self.assertEqual(imported.import_bundle, Path("/tmp/bundle-x.tar.gz"))
+        self.assertFalse(imported.export_all)
+        conflicts = (
+            ["--export-all", "--archive"],
+            ["--export-all", "--clean"],
+            ["--export-all", "--restore", "/tmp/a.tar.gz"],
+            ["--import-bundle", "/tmp/bundle-x.tar.gz", "--archive"],
+            ["--import-bundle", "/tmp/bundle-x.tar.gz", "--clean"],
+            ["--export-all", "--import-bundle", "/tmp/bundle-x.tar.gz"],
+        )
+        for arguments in conflicts:
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(["sessions", *arguments])
+
+    def test_sessions_archive_and_clean_partial_failure_keep_zero_exit_code(self) -> None:
+        """归档/清理有失败项时退出码保持为 0（文本与 JSON 一致）。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / "old-machine" / ".codex"
+            session = _write_stale_session(home, 100)
+            state_dir = root / "state"
+            for command in ("--archive", "--clean"):
+                for json_mode in (False, True):
+                    with self.subTest(command=command, json_mode=json_mode):
+                        argv = [
+                            "--state-dir",
+                            str(state_dir),
+                            "--codex-home",
+                            str(home),
+                            "sessions",
+                            command,
+                            "--older-than",
+                            "30",
+                            "--yes",
+                        ]
+                        if json_mode:
+                            argv.append("--json")
+                        buffer = io.StringIO()
+                        with (
+                            mock.patch.dict(
+                                os.environ,
+                                _missing_provider_env(root),
+                            ),
+                            mock.patch(
+                                "a_token_monitor.housekeeping._delete_files",
+                                return_value=(
+                                    [],
+                                    [
+                                        {
+                                            "path": str(session),
+                                            "error": "simulated failure",
+                                        }
+                                    ],
+                                ),
+                            ),
+                            contextlib.redirect_stdout(buffer),
+                        ):
+                            code = main(argv)
+                        self.assertEqual(code, 0)
+                        if json_mode:
+                            payload = json.loads(buffer.getvalue())
+                            self.assertEqual(len(payload["failed"]), 1)
+                        else:
+                            self.assertIn("删除失败", buffer.getvalue())
+                        self.assertTrue(session.exists())
+
+    def test_sessions_export_all_and_import_bundle_round_trip(self) -> None:
+        """一键打包默认预览、--yes 保留原文件；新电脑从任意路径解压且不覆盖。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / "old-machine" / ".codex"
+            session = _write_stale_session(home, 100)
+            fresh = _write_stale_session(
+                home,
+                0,
+                session_id="88888888-8888-4888-8888-888888888888",
+                day="02",
+            )
+            state_dir = root / "state"
+            original_mtime = session.stat().st_mtime
+
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                preview_code = main(
+                    [
+                        "--state-dir",
+                        str(state_dir),
+                        "--codex-home",
+                        str(home),
+                        "sessions",
+                        "--export-all",
+                        "--json",
+                    ]
+                )
+            preview = json.loads(buffer.getvalue())
+            self.assertEqual(preview_code, 0)
+            self.assertEqual(preview["count"], 1)
+            self.assertEqual(preview["skipped_recent"], 1)
+            self.assertTrue(session.exists())
+            self.assertTrue(fresh.exists())
+            archives = state_dir / "archives"
+            self.assertFalse(archives.exists() and any(archives.glob("bundle-*.tar.gz")))
+
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                text_preview_code = main(
+                    [
+                        "--state-dir",
+                        str(state_dir),
+                        "--codex-home",
+                        str(home),
+                        "sessions",
+                        "--export-all",
+                    ]
+                )
+            self.assertEqual(text_preview_code, 0)
+            self.assertIn("加上 --yes", buffer.getvalue())
+            self.assertIn("原文件会保留", buffer.getvalue())
+
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                exported_code = main(
+                    [
+                        "--state-dir",
+                        str(state_dir),
+                        "--codex-home",
+                        str(home),
+                        "sessions",
+                        "--export-all",
+                        "--yes",
+                        "--json",
+                    ]
+                )
+            exported = json.loads(buffer.getvalue())
+            self.assertEqual(exported_code, 0)
+            bundle = Path(exported["bundle"])
+            self.assertTrue(bundle.is_file())
+            self.assertTrue(bundle.name.startswith("bundle-"))
+            self.assertTrue(session.exists())
+            self.assertTrue(fresh.exists())
+            self.assertEqual(exported["skipped_recent"], 1)
+
+            # 模拟复制到新电脑的任意路径，不受归档目录限制。
+            transfer = root / "transfer" / bundle.name
+            transfer.parent.mkdir(parents=True)
+            transfer.write_bytes(bundle.read_bytes())
+
+            new_home = root / "new-machine" / ".codex"
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                import_preview_code = main(
+                    [
+                        "--state-dir",
+                        str(root / "new-state"),
+                        "--codex-home",
+                        str(new_home),
+                        "sessions",
+                        "--import-bundle",
+                        str(transfer),
+                        "--json",
+                    ]
+                )
+            import_preview = json.loads(buffer.getvalue())
+            self.assertEqual(import_preview_code, 0)
+            self.assertEqual(import_preview["importable"], 1)
+            self.assertFalse(new_home.exists())
+
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                imported_code = main(
+                    [
+                        "--state-dir",
+                        str(root / "new-state"),
+                        "--codex-home",
+                        str(new_home),
+                        "sessions",
+                        "--import-bundle",
+                        str(transfer),
+                        "--yes",
+                        "--json",
+                    ]
+                )
+            imported = json.loads(buffer.getvalue())
+            self.assertEqual(imported_code, 0)
+            self.assertEqual(imported["imported"], 1)
+            restored = (
+                new_home
+                / session.relative_to(home)
+            )
+            self.assertTrue(restored.is_file())
+            self.assertEqual(restored.read_bytes(), session.read_bytes())
+            self.assertAlmostEqual(
+                restored.stat().st_mtime,
+                original_mtime,
+                places=6,
+            )
+
+            restored.write_text("user-edited\n", encoding="utf-8")
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                repeated_code = main(
+                    [
+                        "--state-dir",
+                        str(root / "new-state"),
+                        "--codex-home",
+                        str(new_home),
+                        "sessions",
+                        "--import-bundle",
+                        str(transfer),
+                        "--yes",
+                    ]
+                )
+            self.assertEqual(repeated_code, 0)
+            self.assertIn("已存在 1 个", buffer.getvalue())
+            self.assertEqual(restored.read_text(encoding="utf-8"), "user-edited\n")
+
+    def test_import_bundle_reports_failures_with_nonzero_exit(self) -> None:
+        """解压有文件失败时返回非零，并列出失败项。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            home = root / "old-machine" / ".codex"
+            session = _write_stale_session(home, 100)
+            state_dir = root / "state"
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = main(
+                    [
+                        "--state-dir",
+                        str(state_dir),
+                        "--codex-home",
+                        str(home),
+                        "sessions",
+                        "--export-all",
+                        "--yes",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            bundle = next((state_dir / "archives").glob("bundle-*.tar.gz"))
+
+            # 目标会话目录被普通文件占用，写入必然失败。
+            broken_home = root / "broken-machine" / ".codex"
+            broken_home.mkdir(parents=True)
+            (broken_home / "sessions").write_text("not a directory", encoding="utf-8")
+            buffer = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, _missing_provider_env(root)),
+                contextlib.redirect_stdout(buffer),
+            ):
+                failed_code = main(
+                    [
+                        "--state-dir",
+                        str(root / "broken-state"),
+                        "--codex-home",
+                        str(broken_home),
+                        "sessions",
+                        "--import-bundle",
+                        str(bundle),
+                        "--yes",
+                        "--json",
+                    ]
+                )
+            payload = json.loads(buffer.getvalue())
+            self.assertEqual(failed_code, 1)
+            self.assertEqual(payload["imported"], 0)
+            self.assertEqual(len(payload["failed"]), 1)
+            self.assertTrue(session.exists())
+
+
 def _write_stale_session(
     home: Path,
     days_old: float,

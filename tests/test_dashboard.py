@@ -6768,6 +6768,312 @@ assert.ok(html('project-usage-scan-note').includes('已请求取消扫描'));
         self.assertIn('<div class="sidebar-label">管理</div>', html)
 
 
+    def test_bundles_unavailable_and_export_import_through_the_api(self) -> None:
+        """GET/POST 返回 bundles；export_all/import_bundle 需要确认并走后台任务。"""
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            monitor, aggregator, registry = self._environment(root)
+            old_session = next(
+                (
+                    root / ".codex" / "sessions"
+                ).rglob("rollout-2026-06-01*.jsonl")
+            )
+            server = self._server(root, monitor, aggregator, registry)
+            base_url = f"http://{server.address[0]}:{server.address[1]}"
+            try:
+                with urlopen(
+                    f"{base_url}/api/housekeeping?days=30",
+                    timeout=5,
+                ) as response:
+                    initial = json.load(response)
+                with self.assertRaises(HTTPError) as unconfirmed:
+                    self._post(
+                        f"{base_url}/api/housekeeping",
+                        {"action": "export_all"},
+                    )
+                with self._post(
+                    f"{base_url}/api/housekeeping",
+                    {"action": "export_all", "confirm": True},
+                ) as response:
+                    exported = json.load(response)
+                task_id = exported["task"]["id"]
+                deadline = time.time() + 30
+                finished = None
+                while time.time() < deadline:
+                    with urlopen(
+                        f"{base_url}/api/housekeeping?task={task_id}",
+                        timeout=5,
+                    ) as response:
+                        status = json.load(response)
+                    if status["task"]["state"] != "running":
+                        finished = status["task"]
+                        break
+                    time.sleep(0.05)
+                with urlopen(
+                    f"{base_url}/api/housekeeping?days=30",
+                    timeout=5,
+                ) as response:
+                    after_export = json.load(response)
+                self.assertTrue(old_session.exists())
+                bundle_name = Path(finished["result"]["bundle"]).name
+
+                old_session.unlink()
+                with self.assertRaises(HTTPError) as bad_name:
+                    self._post(
+                        f"{base_url}/api/housekeeping",
+                        {
+                            "action": "import_bundle",
+                            "bundle": "../etc/passwd",
+                            "confirm": True,
+                        },
+                    )
+                with self.assertRaises(HTTPError) as bad_prefix:
+                    self._post(
+                        f"{base_url}/api/housekeeping",
+                        {
+                            "action": "import_bundle",
+                            "bundle": "sessions-not-a-bundle.tar.gz",
+                            "confirm": True,
+                        },
+                    )
+                with self.assertRaises(HTTPError) as restore_bundle:
+                    self._post(
+                        f"{base_url}/api/housekeeping",
+                        {"action": "restore", "archive": bundle_name},
+                    )
+                with self._post(
+                    f"{base_url}/api/housekeeping",
+                    {
+                        "action": "import_bundle",
+                        "bundle": bundle_name,
+                        "confirm": True,
+                    },
+                ) as response:
+                    imported = json.load(response)
+                import_task_id = imported["task"]["id"]
+                deadline = time.time() + 30
+                import_finished = None
+                while time.time() < deadline:
+                    with urlopen(
+                        f"{base_url}/api/housekeeping?task={import_task_id}",
+                        timeout=5,
+                    ) as response:
+                        status = json.load(response)
+                    if status["task"]["state"] != "running":
+                        import_finished = status["task"]
+                        break
+                    time.sleep(0.05)
+                with urlopen(
+                    f"{base_url}/api/housekeeping?days=30",
+                    timeout=5,
+                ) as response:
+                    after_import = json.load(response)
+                restored_exists = old_session.exists()
+            finally:
+                server.close()
+
+        self.assertEqual(initial["bundles"], [])
+        self.assertEqual(unconfirmed.exception.code, 400)
+        self.assertIn(exported["task"]["state"], {"running", "done"})
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished["action"], "export")
+        self.assertEqual(finished["state"], "done")
+        self.assertEqual(finished["progress"]["done"], finished["result"]["exported"])
+        self.assertEqual(finished["progress"]["total"], finished["result"]["count"])
+        self.assertGreaterEqual(finished["result"]["skipped_active"], 1)
+        self.assertEqual(len(after_export["bundles"]), 1)
+        self.assertEqual(after_export["bundles"][0]["name"], bundle_name)
+        self.assertEqual(after_export["bundles"][0]["count"], finished["result"]["count"])
+        self.assertEqual(after_export["archives"], [])
+        self.assertEqual(bad_name.exception.code, 400)
+        self.assertEqual(bad_prefix.exception.code, 400)
+        self.assertEqual(restore_bundle.exception.code, 400)
+        self.assertEqual(imported["action"], "import_bundle")
+        self.assertIsNotNone(import_finished)
+        self.assertEqual(import_finished["action"], "import")
+        self.assertEqual(import_finished["state"], "done")
+        self.assertEqual(import_finished["progress"]["done"], 1)
+        self.assertEqual(import_finished["progress"]["total"], 1)
+        self.assertEqual(import_finished["result"]["imported"], 1)
+        self.assertTrue(restored_exists)
+        self.assertEqual(len(after_import["bundles"]), 1)
+
+    def test_bundles_unavailable_payload_and_read_only_rejection(self) -> None:
+        """未接入磁盘管理时 bundles 为空；只读模式下打包和解压都返回 403。"""
+
+        with (
+            tempfile.TemporaryDirectory() as temporary_directory,
+            mock.patch(
+                "a_token_monitor.dashboard.server.dashboard_writable",
+                return_value=False,
+            ),
+        ):
+            root = Path(temporary_directory)
+            homes = {
+                "grok": (),
+                "kimi": (),
+                "dsh": (),
+                "commandcode": (),
+                "claude": (),
+                "opencode": (),
+                "cursor": (),
+                "gemini": (),
+                "qwen": (),
+                "aider": (),
+            }
+            plain = DashboardServer(
+                registry=MultiSessionRegistry(root / "monitor"),
+                config=DashboardConfig(port=0),
+                homes=homes,
+            )
+            plain.start()
+            base_url = f"http://{plain.address[0]}:{plain.address[1]}"
+            try:
+                with urlopen(
+                    f"{base_url}/api/housekeeping?days=30",
+                    timeout=5,
+                ) as response:
+                    payload = json.load(response)
+            finally:
+                plain.close()
+            self.assertFalse(payload["available"])
+            self.assertEqual(payload["bundles"], [])
+
+            monitor, aggregator, registry = self._environment(root / "ro")
+            readonly = self._server(root / "ro", monitor, aggregator, registry)
+            base_url = f"http://{readonly.address[0]}:{readonly.address[1]}"
+            try:
+                with self.assertRaises(HTTPError) as export_forbidden:
+                    self._post(
+                        f"{base_url}/api/housekeeping",
+                        {"action": "export_all", "confirm": True},
+                    )
+                with self.assertRaises(HTTPError) as import_forbidden:
+                    self._post(
+                        f"{base_url}/api/housekeeping",
+                        {
+                            "action": "import_bundle",
+                            "bundle": "bundle-x.tar.gz",
+                            "confirm": True,
+                        },
+                    )
+            finally:
+                readonly.close()
+        self.assertEqual(export_forbidden.exception.code, 403)
+        self.assertEqual(import_forbidden.exception.code, 403)
+
+    def test_page_contains_migration_bundle_section(self) -> None:
+        """页面包含迁移包区块、一键打包/解压按钮和限制说明。"""
+
+        html = _DASHBOARD_HTML
+        self.assertIn('id="housekeeping-bundles"', html)
+        self.assertIn('id="housekeeping-export-all-button"', html)
+        self.assertIn('id="housekeeping-bundles-list"', html)
+        self.assertIn('id="housekeeping-bundle-summary"', html)
+        self.assertIn("一键打包所有项目", html)
+        self.assertIn("解压到本机", html)
+        self.assertIn("原文件会保留", html)
+        self.assertIn("完整对话", html)
+        self.assertIn("OpenCode", html)
+        self.assertIn("项目源码目录", html)
+        self.assertIn("继续会话", html)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证迁移包脚本")
+    def test_migration_bundle_javascript_renders_cards_and_submits_import(self) -> None:
+        """迁移包列表渲染、转义、解压提交与完成/阶段文案。"""
+
+        def cut(start: str, end: str) -> str:
+            return _DASHBOARD_HTML[
+                _DASHBOARD_HTML.index(start) : _DASHBOARD_HTML.index(end)
+            ]
+
+        script = (
+            """
+import assert from 'node:assert/strict';
+const elements = {};
+const makeElement = (id) => ({
+  id, value: '', innerHTML: '', textContent: '', disabled: false,
+  classList: {add() {}, remove() {}},
+  querySelectorAll() { return []; }, addEventListener() {}, prepend() {}
+});
+elements['housekeeping-bundles-list'] = makeElement('housekeeping-bundles-list');
+elements['housekeeping-bundle-summary'] = makeElement('housekeeping-bundle-summary');
+let importButtons = [];
+elements['housekeeping-bundles-list'].querySelectorAll = () => importButtons;
+globalThis.document = {
+  getElementById(id) { return elements[id] || null; },
+  createElement() { return makeElement('created'); }
+};
+const confirmations = [];
+globalThis.window = {confirm(message) { confirmations.push(message); return true; }};
+const mutations = [];
+const mutateHousekeeping = (action, body) => { mutations.push({action, body}); };
+"""
+            + cut("  const escapeHtml =", "  const formatRelativeTime =")
+            + cut("  const formatNumber =", "  const formatTokens =")
+            + cut("  const formatDataSize =", "  const formatCredits =")
+            + cut("  const housekeepingActionLabel =", "  // 中文注释：归档结果带 saved_bytes")
+            + cut("  const housekeepingDoneText =", "  const pollHousekeepingTask =")
+            + """
+renderHousekeepingBundles({bundles: []});
+assert.equal(elements['housekeeping-bundle-summary'].textContent, '还没有迁移包');
+assert.ok(elements['housekeeping-bundles-list'].innerHTML.includes('一键打包所有项目'));
+renderHousekeepingBundles({bundles: [
+  {name: 'bundle-20260101-000000.tar.gz', created_at: 1767225600, count: 2, sessions: 1,
+    bytes: 120, original_bytes: 4096},
+  {name: '<img src=x>.tar.gz', created_at: null, count: null, sessions: null, bytes: 0}
+]});
+assert.ok(elements['housekeeping-bundle-summary'].textContent.includes('2 份迁移包'));
+const html = elements['housekeeping-bundles-list'].innerHTML;
+assert.ok(html.includes('bundle-20260101-000000.tar.gz'));
+assert.ok(html.includes('data-housekeeping-import="bundle-20260101-000000.tar.gz"'));
+assert.ok(html.includes('解压到本机'));
+assert.ok(html.includes('120 B'));
+assert.ok(html.includes('4.0 KiB'));
+assert.ok(!html.includes('<img src=x>'));
+assert.ok(html.includes('&lt;img src=x&gt;'));
+importButtons = [{
+  dataset: {housekeepingImport: 'bundle-20260101-000000.tar.gz'},
+  addEventListener(event, handler) { this.handler = handler; }
+}];
+renderHousekeepingBundles({bundles: [
+  {name: 'bundle-20260101-000000.tar.gz', created_at: 1767225600, count: 2, sessions: 1,
+    bytes: 120, original_bytes: 4096}
+]});
+importButtons[0].handler();
+assert.equal(confirmations.length, 1);
+assert.ok(confirmations[0].includes('bundle-20260101-000000.tar.gz'));
+assert.deepEqual(mutations, [{action: 'import_bundle', body: {bundle: 'bundle-20260101-000000.tar.gz'}}]);
+assert.equal(housekeepingActionLabel('archive'), '归档');
+assert.equal(housekeepingActionLabel('export_all'), '打包');
+assert.equal(housekeepingActionLabel('import_bundle'), '解压');
+assert.equal(housekeepingPhaseLabel('hash', 'export'), '计算校验摘要');
+assert.equal(housekeepingPhaseLabel('compress', 'export'), '打包压缩');
+assert.equal(housekeepingPhaseLabel('verify', 'import'), '校验迁移包');
+assert.equal(housekeepingPhaseLabel('extract', 'import'), '解压写入');
+const exportText = housekeepingDoneText('打包', {action: 'export', bundle: '/tmp/bundle-1.tar.gz', sessions: 2,
+  count: 3, bytes: 300, archive_bytes: 100, skipped_active: 1, skipped_recent: 2, skipped_changed: 1});
+assert.ok(exportText.includes('打包完成'));
+assert.ok(exportText.includes('bundle-1.tar.gz'));
+assert.ok(exportText.includes('跳过'));
+const importText = housekeepingDoneText('解压', {action: 'import', imported: 1, imported_bytes: 10,
+  skipped_existing: 2, skipped_active: 3, skipped_unmapped: 4, failed: [{path: 'x'}]});
+for (const part of ['解压完成', '成功 1 个文件', '已存在 2 个', '活动中 3 个', '未映射 4 个', '失败 1 个']) {
+  assert.ok(importText.includes(part), importText);
+}
+"""
+        )
+        result = subprocess.run(
+            [shutil.which("node"), "--input-type=module"],
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+
+
 class ScanDirsDashboardTests(unittest.TestCase):
     """验证扫描目录的查询与在线管理接口。"""
 

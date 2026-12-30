@@ -793,12 +793,13 @@ def _add_session_cleanup_options(parser: argparse.ArgumentParser) -> None:
         metavar="MB",
         help="只处理不小于该 MiB 的会话文件（默认: 0）",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--archive",
         action="store_true",
         help="把符合条件的会话压缩归档到归档目录，然后删除原文件",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--clean",
         action="store_true",
         help="直接删除符合条件的会话文件",
@@ -815,7 +816,7 @@ def _add_session_cleanup_options(parser: argparse.ArgumentParser) -> None:
             "与 --archive/--clean 一起使用时忽略 --older-than"
         ),
     )
-    parser.add_argument(
+    mode.add_argument(
         "--restore",
         type=Path,
         default=None,
@@ -829,10 +830,30 @@ def _add_session_cleanup_options(parser: argparse.ArgumentParser) -> None:
         metavar="DIR",
         help="恢复时的目标根目录（默认恢复到原始绝对路径）",
     )
+    mode.add_argument(
+        "--export-all",
+        dest="export_all",
+        action="store_true",
+        help=(
+            "把所有项目的可处理会话打包成迁移包（不删除原文件；"
+            "默认只预览，需 --yes）"
+        ),
+    )
+    mode.add_argument(
+        "--import-bundle",
+        dest="import_bundle",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help=(
+            "把迁移包解压到本机各 Agent 目录（不覆盖已有文件；"
+            "默认只预览，需 --yes）"
+        ),
+    )
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="确认真正执行归档或清理；缺省只预览",
+        help="确认真正执行归档、清理、打包或解压；缺省只预览",
     )
 
 

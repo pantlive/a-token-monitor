@@ -3120,6 +3120,7 @@
       renderHousekeepingProjects(housekeepingState.projects);
       if (latestState) renderHousekeeping(latestState);
       renderHousekeepingActions();
+      if (typeof renderHousekeepingBundles === 'function') renderHousekeepingBundles(housekeepingState);
       refreshPackages(true);
       refreshFresh();
     } catch (error) {
@@ -3148,12 +3149,84 @@
     note.textContent = text;
     return note;
   };
+  const housekeepingActionLabel = (action) => {
+    if (action === 'archive') return '归档';
+    if (action === 'clean') return '清理';
+    if (action === 'export' || action === 'export_all') return '打包';
+    if (action === 'import' || action === 'import_bundle') return '解压';
+    return action || '任务';
+  };
+  const housekeepingPhaseLabel = (phase, action) => {
+    const exporting = action === 'export' || action === 'export_all';
+    const importing = action === 'import' || action === 'import_bundle';
+    if (phase === 'hash') return '计算校验摘要';
+    if (phase === 'compress') return exporting ? '打包压缩' : '压缩';
+    if (phase === 'verify') return importing || exporting ? '校验迁移包' : '校验归档';
+    if (phase === 'extract') return '解压写入';
+    if (phase === 'delete') return '删除原文件';
+    return '准备文件清单';
+  };
+  const housekeepingExportAllConfirm = () => '确认把所有项目中可处理的会话打包成迁移包？原文件会保留，不会被删除或修改；包内包含完整对话正文，请妥善保管。活动会话和 10 分钟内写入的文件会跳过；OpenCode 和项目源码目录不包含在内。打包在后台执行。';
+  const housekeepingImportConfirm = (name) => `确认把迁移包 ${name} 解压到本机对应的 Agent 目录？已有文件和活动中的文件会跳过、不覆盖，会话里的工作目录不会被改写；本机没有对应目标或无法唯一匹配的 Agent 会跳过并报告。`;
+  const renderHousekeepingBundles = (payload) => {
+    const container = document.getElementById('housekeeping-bundles-list');
+    const summary = document.getElementById('housekeeping-bundle-summary');
+    if (!container) return;
+    const bundles = Array.isArray(payload && payload.bundles) ? payload.bundles : [];
+    if (summary) {
+      summary.textContent = bundles.length
+        ? `${formatNumber(bundles.length)} 份迁移包`
+        : '还没有迁移包';
+    }
+    if (!bundles.length) {
+      container.innerHTML = '<div class="empty-state"><span class="empty-title">还没有迁移包</span><span class="empty-hint">点击「一键打包所有项目」生成迁移包，原文件会保留。</span></div>';
+      return;
+    }
+    const cards = bundles.map((item) => {
+      const name = String(item.name || item.bundle || '').split(/[\\/]/).pop() || '';
+      const count = item.count === null || item.count === undefined ? '—' : formatNumber(item.count);
+      const sessions = item.sessions === null || item.sessions === undefined ? '—' : formatNumber(item.sessions);
+      return `<article class="mini-card">
+        <div class="mini-card-head">
+          <div><div class="mini-card-title">${escapeHtml(name)}</div><div class="mini-card-path">${escapeHtml(item.created_at ? formatTime(item.created_at) : '时间未知')}</div></div>
+          <button class="btn mini warn" type="button" data-housekeeping-import="${escapeHtml(name)}">解压到本机</button>
+        </div>
+        <div class="mini-card-metrics">
+          <div><div class="metric-label">文件数</div><div class="metric-value">${escapeHtml(count)}</div></div>
+          <div><div class="metric-label">会话数</div><div class="metric-value">${escapeHtml(sessions)}</div></div>
+          <div><div class="metric-label">包大小</div><div class="metric-value">${escapeHtml(formatDataSize(item.bytes || 0))}</div></div>
+        </div>
+        ${typeof item.original_bytes === 'number' ? `<div class="usage-note">原始 ${escapeHtml(formatDataSize(item.original_bytes))} → 迁移包 ${escapeHtml(formatDataSize(item.bytes || 0))}</div>` : ''}
+      </article>`;
+    }).join('');
+    container.innerHTML = `<div class="card-grid compact-grid">${cards}</div>`;
+    container.querySelectorAll('[data-housekeeping-import]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const name = button.dataset.housekeepingImport || '';
+        if (!name) return;
+        if (!window.confirm(housekeepingImportConfirm(name))) return;
+        mutateHousekeeping('import_bundle', { bundle: name });
+      });
+    });
+  };
   // 中文注释：归档结果带 saved_bytes 时报告实际减少的占用；清理和旧响应沿用「释放」文案。
   const housekeepingDoneText = (label, result) => {
     const failed = Array.isArray(result.failed) ? result.failed : [];
     const failedNote = failed.length
       ? `；${failed.length} 个文件失败，已保留：${failed.slice(0, 3).map((item) => item.path).join('、')}${failed.length > 3 ? '…' : ''}`
       : '';
+    if (result.action === 'export') {
+      const skipped = [];
+      if (Number(result.skipped_active || 0)) skipped.push(`活动 ${formatNumber(result.skipped_active)} 个`);
+      if (Number(result.skipped_recent || 0)) skipped.push(`过新 ${formatNumber(result.skipped_recent)} 个`);
+      if (Number(result.skipped_changed || 0)) skipped.push(`打包期间变化 ${formatNumber(result.skipped_changed)} 个`);
+      const skippedNote = skipped.length ? `，跳过 ${skipped.join('、')}` : '';
+      if (!result.bundle) return `打包完成：没有可打包的会话文件，未生成迁移包${skippedNote}。`;
+      return `打包完成：${result.sessions || 0} 个会话 / ${result.count || 0} 个文件（原始 ${formatDataSize(result.bytes || 0)}），生成迁移包 ${String(result.bundle).split('/').pop()}（${formatDataSize(result.archive_bytes || 0)}），原文件已保留${skippedNote}。`;
+    }
+    if (result.action === 'import') {
+      return `解压完成：成功 ${result.imported || 0} 个文件（${formatDataSize(result.imported_bytes || 0)}），已存在 ${result.skipped_existing || 0} 个，活动中 ${result.skipped_active || 0} 个，未映射 ${result.skipped_unmapped || 0} 个，失败 ${failed.length} 个。`;
+    }
     if (result.action === 'archive' && result.archive && typeof result.saved_bytes === 'number') {
       const ratio = result.deleted_bytes ? Math.round(((result.archive_bytes || 0) / result.deleted_bytes) * 100) : 0;
       return `归档完成：实际删除 ${result.deleted || 0} 个文件（计划 ${result.count || 0} 个），原始 ${formatDataSize(result.deleted_bytes || 0)}，压缩后 ${formatDataSize(result.archive_bytes || 0)}，实际减少磁盘占用 ${formatDataSize(result.saved_bytes)}（压缩率 ${ratio}%），归档 ${String(result.archive).split('/').pop()}${failedNote}。`;
@@ -3161,7 +3234,7 @@
     return `${label}完成：实际删除 ${result.deleted || 0} 个文件（计划 ${result.count || 0} 个），实际释放 ${formatDataSize(result.deleted_bytes || 0)}${result.archive ? `，归档 ${String(result.archive).split('/').pop()}` : ''}${failedNote}。`;
   };
   const pollHousekeepingTask = async (taskId, action, report) => {
-    const label = action === 'archive' ? '归档' : '清理';
+    const label = housekeepingActionLabel(action);
     const show = report || housekeepingNote;
     const deadline = Date.now() + 30 * 60 * 1000;
     while (Date.now() < deadline) {
@@ -3183,10 +3256,7 @@
       }
       const progress = task.progress || {};
       if (task.state === 'running') {
-        const phase = progress.phase === 'compress' ? '压缩'
-          : progress.phase === 'verify' ? '校验归档'
-            : progress.phase === 'delete' ? '删除原文件'
-              : '准备文件清单';
+        const phase = housekeepingPhaseLabel(progress.phase, action);
         const percent = progress.total ? Math.round((progress.done / progress.total) * 100) : 0;
         show(`${label}进行中：${phase} ${progress.done}/${progress.total}（${percent}%），已处理 ${formatDataSize(progress.bytes_done || 0)} / ${formatDataSize(progress.total_bytes || 0)}。`, 'info');
         continue;
@@ -3208,7 +3278,7 @@
   const mutateHousekeeping = async (action, body) => {
     const criteria = housekeepingCriteria();
     const container = document.getElementById('housekeeping-actions');
-    const background = action === 'archive' || action === 'clean';
+    const background = action === 'archive' || action === 'clean' || action === 'export_all' || action === 'import_bundle';
     try {
       const response = await fetch('/api/housekeeping', {
         method: 'POST',
@@ -3218,14 +3288,16 @@
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
       if (background && payload.task) {
-        housekeepingNote(`${action === 'archive' ? '归档' : '清理'}已提交到后台执行…`);
-        await pollHousekeepingTask(payload.task.id, action);
+        const label = housekeepingActionLabel(payload.task.action || action);
+        housekeepingNote(`${label}已提交到后台执行…`);
+        await pollHousekeepingTask(payload.task.id, payload.task.action || action);
         return;
       }
       housekeepingState = { ...payload };
       renderHousekeepingProjects(housekeepingState.projects);
       if (latestState) renderHousekeeping(latestState);
       renderHousekeepingActions();
+      if (typeof renderHousekeepingBundles === 'function') renderHousekeepingBundles(housekeepingState);
       if (action === 'restore') {
         const skipped = (payload.result.skipped || []).length;
         const failed = (payload.result.failed || []).length;
@@ -4345,6 +4417,10 @@
   document.getElementById('housekeeping-scan-button')?.addEventListener('click', refreshHousekeeping);
   document.getElementById('housekeeping-preview-button')?.addEventListener('click', refreshHousekeeping);
   document.getElementById('housekeeping-archive-button')?.addEventListener('click', requestHousekeepingArchive);
+  document.getElementById('housekeeping-export-all-button')?.addEventListener('click', () => {
+    if (!window.confirm(housekeepingExportAllConfirm())) return;
+    mutateHousekeeping('export_all', {});
+  });
   document.getElementById('housekeeping-clean-button')?.addEventListener('click', () => {
     const criteria = housekeepingCriteria();
     if (!window.confirm(housekeepingConfirm('clean', criteria))) return;

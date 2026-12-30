@@ -1683,3 +1683,92 @@ EN.update({
     "位于虚拟环境或子仓库内": "Inside a virtual environment or nested repository",
     "嵌套目录不需要标记": "Nested directories do not need marking",
 })
+
+# 中文注释：迁移包（全部项目一键打包与解压）。
+EN.update({
+    '迁移包': 'Migration bundles',
+    '还没有迁移包': 'No migration bundles yet',
+    '一键把所有项目中可处理的会话打包成 tar.gz 迁移包，原文件会保留、不会被删除或修改。包内有完整对话正文，请妥善保管；换电脑时把包复制到新机的归档目录后再点「解压到本机」，会按 Agent 映射到本机目录，不覆盖已有文件和活动会话，也不改写会话里的工作目录。迁移包不包含 OpenCode（整库数据库）和项目源码目录；新旧电脑的项目路径不同时，会话可以查看和统计，但 agent 自带的「继续会话」不保证可用。': 'Pack the processable sessions from all projects into a tar.gz migration bundle in one click; the original files stay, untouched and undeleted. The bundle contains full conversations, so keep it safe. On a new machine, copy the bundle into its archive directory and click “Extract to this machine”; files are mapped to each Agent directory, existing and active files are not overwritten, and the working directory recorded inside sessions is not rewritten. OpenCode (a single whole library database) and project source directories are not included. When project paths differ between machines, sessions remain viewable and countable, but the agent built-in “resume session” is not guaranteed to work.',
+    '一键打包所有项目': 'Bundle all projects',
+    '点击「一键打包所有项目」生成迁移包，原文件会保留。': 'Click “Bundle all projects” to create a migration bundle; original files are kept.',
+    '打包': 'Bundle',
+    '解压': 'Extract',
+    '任务': 'Task',
+    '计算校验摘要': 'Computing checksums',
+    '打包压缩': 'Bundling',
+    '校验迁移包': 'Verifying bundle',
+    '解压写入': 'Extracting files',
+    '确认把所有项目中可处理的会话打包成迁移包？原文件会保留，不会被删除或修改；包内包含完整对话正文，请妥善保管。活动会话和 10 分钟内写入的文件会跳过；OpenCode 和项目源码目录不包含在内。打包在后台执行。': 'Bundle the processable sessions from all projects into a migration bundle? Original files are kept, never deleted or modified. The bundle contains full conversation text, so keep it safe. Active sessions and files written within the last 10 minutes are skipped; OpenCode and project source directories are not included. Bundling runs in the background.',
+    '确认把迁移包 ${name} 解压到本机对应的 Agent 目录？已有文件和活动中的文件会跳过、不覆盖，会话里的工作目录不会被改写；本机没有对应目标或无法唯一匹配的 Agent 会跳过并报告。': 'Extract migration bundle ${name} into the matching Agent directories on this machine? Existing and active files are skipped without overwriting, and the working directory recorded inside sessions is not rewritten; Agents with no local target or no unique match are skipped and reported.',
+    '${formatNumber(bundles.length)} 份迁移包': '${formatNumber(bundles.length)} migration bundles',
+    '解压到本机': 'Extract to this machine',
+    '会话数': 'Sessions',
+    '包大小': 'Bundle size',
+    '原始 ${escapeHtml(formatDataSize(item.original_bytes))} → 迁移包 ${escapeHtml(formatDataSize(item.bytes || 0))}': 'Original ${escapeHtml(formatDataSize(item.original_bytes))} → bundle ${escapeHtml(formatDataSize(item.bytes || 0))}',
+    '活动 ${formatNumber(result.skipped_active)} 个': '${formatNumber(result.skipped_active)} active',
+    '过新 ${formatNumber(result.skipped_recent)} 个': '${formatNumber(result.skipped_recent)} too recent',
+    '打包期间变化 ${formatNumber(result.skipped_changed)} 个': '${formatNumber(result.skipped_changed)} changed during bundling',
+    "，跳过 ${skipped.join('、')}": ", skipped ${skipped.join(', ')}",
+    '打包完成：没有可打包的会话文件，未生成迁移包${skippedNote}。': 'Bundling finished: no sessions to bundle; no migration bundle was created${skippedNote}.',
+    "打包完成：${result.sessions || 0} 个会话 / ${result.count || 0} 个文件（原始 ${formatDataSize(result.bytes || 0)}），生成迁移包 ${String(result.bundle).split('/').pop()}（${formatDataSize(result.archive_bytes || 0)}），原文件已保留${skippedNote}。": "Bundling finished: ${result.sessions || 0} sessions / ${result.count || 0} files (original ${formatDataSize(result.bytes || 0)}), created migration bundle ${String(result.bundle).split('/').pop()} (${formatDataSize(result.archive_bytes || 0)}); original files were kept${skippedNote}.",
+    '解压完成：成功 ${result.imported || 0} 个文件（${formatDataSize(result.imported_bytes || 0)}），已存在 ${result.skipped_existing || 0} 个，活动中 ${result.skipped_active || 0} 个，未映射 ${result.skipped_unmapped || 0} 个，失败 ${failed.length} 个。': 'Extraction finished: ${result.imported || 0} files succeeded (${formatDataSize(result.imported_bytes || 0)}), ${result.skipped_existing || 0} already existed, ${result.skipped_active || 0} active, ${result.skipped_unmapped || 0} unmapped, ${failed.length} failed.',
+    # CLI 参数帮助
+    '把所有项目的可处理会话打包成迁移包（不删除原文件；默认只预览，需 --yes）': 'Bundle processable sessions from all projects into a migration bundle (originals are not deleted; preview only unless --yes)',
+    '把迁移包解压到本机各 Agent 目录（不覆盖已有文件；默认只预览，需 --yes）': 'Extract a migration bundle into the local Agent directories (existing files are not overwritten; preview only unless --yes)',
+    '确认真正执行归档、清理、打包或解压；缺省只预览': 'Confirm the actual archive, cleanup, bundle or extract operation; without it only a preview is shown',
+})
+
+# 中文注释：CLI 迁移包预览、执行与未映射汇总。
+EN.update({
+    '原文件会保留；包内包含完整对话，请妥善保管。': 'Original files are kept; the bundle contains full conversations, so keep it safe.',
+    '以上只是预览；确认后重新执行并加上 --yes 才会生成迁移包。': 'This is only a preview; rerun with --yes to create the migration bundle.',
+    '以上只是预览；确认后重新执行并加上 --yes 才会解压到本机各 Agent 目录。': 'This is only a preview; rerun with --yes to extract into the local Agent directories.',
+    '本机没有对应目标': 'No matching target on this machine',
+    '同产品有多个目标，无法按 label 区分': 'Multiple targets share this product and cannot be distinguished by label',
+    '未映射': 'Unmapped',
+})
+
+PATTERNS = PATTERNS + (
+    (
+        r"^将打包全部项目的可处理会话：(?P<count>\d+) 个文件（(?P<sessions>\d+) 个会话），"
+        r"约 (?P<size>.+?)（跳过活动 (?P<active>\d+) 个、10 分钟内写入 (?P<recent>\d+) 个）。$",
+        r"Will bundle processable sessions from all projects: \g<count> files "
+        r"(\g<sessions> sessions), about \g<size> (skipping \g<active> active, "
+        r"\g<recent> written within 10 minutes).",
+    ),
+    (
+        r"^已生成迁移包 (?P<bundle>.+?)：(?P<sessions>\d+) 个会话 / (?P<count>\d+) 个文件，"
+        r"原始 (?P<bytes>.+?)，包大小 (?P<size>.+?)（跳过活动 (?P<active>\d+) 个、过新 "
+        r"(?P<recent>\d+) 个、打包期间变化 (?P<changed>\d+) 个）。原文件未删除。$",
+        r"Created migration bundle \g<bundle>: \g<sessions> sessions / \g<count> files, "
+        r"original \g<bytes>, bundle size \g<size> (skipping \g<active> active, "
+        r"\g<recent> too recent, \g<changed> changed during bundling). Original files were not deleted.",
+    ),
+    (
+        r"^没有可打包的会话文件，未生成迁移包（跳过活动 (?P<active>\d+) 个、过新 "
+        r"(?P<recent>\d+) 个、打包期间变化 (?P<changed>\d+) 个）。$",
+        r"No sessions to bundle; no migration bundle was created (skipping \g<active> active, "
+        r"\g<recent> too recent, \g<changed> changed during bundling).",
+    ),
+    (
+        r"^迁移包预览：共 (?P<total>\d+) 个文件（(?P<sessions>\d+) 个会话），约 (?P<bytes>.+?)；"
+        r"可导入 (?P<importable>\d+) 个，已存在 (?P<existing>\d+) 个，活动中 (?P<active>\d+) 个，"
+        r"未映射 (?P<unmapped>\d+) 个。$",
+        r"Bundle preview: \g<total> files (\g<sessions> sessions), about \g<bytes>; "
+        r"\g<importable> importable, \g<existing> already existed, \g<active> active, "
+        r"\g<unmapped> unmapped.",
+    ),
+    (
+        r"^  未映射 (?P<labels>.+?)（(?P<product>.+?)）：(?P<files>\d+) 个文件 / "
+        r"(?P<sessions>\d+) 个会话（(?P<reason>.+?)）$",
+        r"  Unmapped \g<labels> (\g<product>): \g<files> files / \g<sessions> sessions (\g<reason>)",
+    ),
+    (
+        r"^已解压迁移包 (?P<name>.+?)：成功 (?P<imported>\d+) 个文件（(?P<bytes>.+?)），"
+        r"已存在 (?P<existing>\d+) 个，活动中 (?P<active>\d+) 个，未映射 (?P<unmapped>\d+) 个，"
+        r"失败 (?P<failed>\d+) 个。$",
+        r"Extracted migration bundle \g<name>: \g<imported> files succeeded (\g<bytes>), "
+        r"\g<existing> already existed, \g<active> active, \g<unmapped> unmapped, "
+        r"\g<failed> failed.",
+    ),
+)
